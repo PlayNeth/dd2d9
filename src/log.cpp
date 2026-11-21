@@ -543,6 +543,9 @@ static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c, const UL
     const auto* base = static_cast<const ULONG_PTR*>(tib->StackBase);
     const auto* limit = static_cast<const ULONG_PTR*>(tib->StackLimit);
     Log(1, "  thread stack %p-%p", static_cast<const void*>(limit), static_cast<const void*>(base));
+    // (A crash with ESP off the thread's stack runs this handler there too: then nothing on the
+    // stack is the handler's, and none of it is left out.)
+    if (frames < limit || frames >= base) frames = limit - 1;
     char line[16 * 80];
     char where[24];
     size_t used = 0;

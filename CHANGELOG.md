@@ -3,6 +3,21 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.1.3
+- **YV12 and I420 blits within one surface, overlapping, are copied exactly.** They went
+  through A8R8G8B8 and back, which rounded their colours; `CopyPlanar` now copies rows in the
+  order that keeps the source intact, so these take the plain copy as other planar copies do.
+- **The crash log's whole stack and exception handlers are kept when the crash left ESP off
+  the thread's stack.** The cutoff at the crash handler's own frames (2.1.2) assumed the
+  handler ran on the thread's stack; with ESP elsewhere (a return through a broken stack
+  can leave it anywhere) the whole-stack line came out empty and every handler record was
+  skipped.
+- **An export forwarder is read only within its DLL's export directory.** A forwarder name
+  with no end there was read past it.
+- **`tools/san_pixels.sh` checks overlapping copies against a reference:** self-blits in
+  every direction (mirrored too), and DXT block and YV12/I420 plane copies, each compared
+  with the same copy made from a copy of the surface.
+
 ## 2.1.2
 - **The crash log's whole-stack line no longer shows made-up entries** (such as
   `ddraw.dll+0x8623e610`). It went on into the crash handler's own stack, which changes while

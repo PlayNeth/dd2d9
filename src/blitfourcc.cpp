@@ -42,11 +42,9 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
     const RECT sr = srcRect ? *srcRect : RECT{0, 0, sb->w, sb->h};
     const bool plainCopy = sb->fmt == db->fmt && !(flags & ~DWORD(DDBLT_WAIT | DDBLT_ASYNC | DDBLT_DONOTWAIT)) &&
                            !(useClipper && clipper);
-    // Planar (YV12, I420): by 2x2 block, within one surface only apart (overlapping blocks
-    // would copy in the wrong order).
-    RECT overlap;
-    if (plainCopy && db->fmt.Planar() && WholeBlocks(dr, db, sr, sb, 2, 2) &&
-        (sb != db || (dr.left == sr.left && dr.top == sr.top) || !IntersectRect(&overlap, &dr, &sr))) {
+    // Planar (YV12, I420): by 2x2 block, overlapping within one surface too (CopyPlanar copies
+    // its rows in the order that keeps the source intact; through ARGB the colours were rounded).
+    if (plainCopy && db->fmt.Planar() && WholeBlocks(dr, db, sr, sb, 2, 2)) {
         src->CpuAccess(false);
         CpuAccess(true, &dr);
         CopyPlanar(db, dr, sb, sr);

@@ -73,6 +73,14 @@ struct OwnedBuf {
 
 static int g_checks = 0;
 
+static void Expect(bool ok, const char* what, DWORD bpp, int a, int b) {
+    if (!ok) {
+        fprintf(stderr, "FAIL %s bpp=%u (%d, %d)\n", what, bpp, a, b);
+        std::abort();
+    }
+    g_checks++;
+}
+
 static void TestRowConverters(uint32_t& seed) {
     PALETTEENTRY pal[256];
     for (int i = 0; i < 256; i++) {
@@ -110,7 +118,7 @@ static void TestRowConverters(uint32_t& seed) {
                 RowPacker rp;
                 rp.Prepare(f);
                 std::vector<uint8_t> packed(f.RowBytes(DWORD(w)));
-                rp.Run(dst.data(), packed.data(), w, f.a ? 0 : 0);
+                rp.Run(dst.data(), packed.data(), w, 0);
                 // Verify RowPacker matches scalar One() pixel-for-pixel
                 for (int x = 0; x < w; x++) {
                     uint32_t got = ReadPixel(packed.data() + x * f.Bytes(), f.Bytes());
@@ -180,20 +188,25 @@ static void TestBlitCore(uint32_t& seed) {
                 g_checks++;
             }
         }
-        // Overlapping self-blit (same memory, all directions + mirror)
-        OwnedBuf self(37, 29, sf, 3);
-        self.FillRand(seed);
+        // Overlapping self-blit (same memory, all directions + mirror), checked against the
+        // same blit from a copy of the surface taken before it
         BlitParams bp;
         bp.spal = pal; bp.dpal = pal;
         for (int dy = -3; dy <= 3; dy += 3) {
             for (int dx = -3; dx <= 3; dx += 3) {
+                OwnedBuf self(37, 29, sf, 3);
+                self.FillRand(seed);
+                OwnedBuf before(37, 29, sf, 3), want(37, 29, sf, 3);
+                before.mem = self.mem;
+                want.mem = self.mem;
                 RECT sr = {4, 4, 30, 22};
                 RECT dr = {4 + dx, 4 + dy, 30 + dx, 22 + dy};
                 std::vector<RECT> clips = {dr};
                 bp.mirrorX = dx < 0;
                 bp.mirrorY = dy < 0;
                 DrawBlit(&self.b, dr, &self.b, sr, bp, clips);
-                g_checks++;
+                DrawBlit(&want.b, dr, &before.b, sr, bp, clips);
+                Expect(self.mem == want.mem, "overlapping self-blit", sf.bpp, dx, dy);
             }
         }
     }
@@ -211,7 +224,7 @@ static void TestFourCC(uint32_t& seed) {
         MakeFourCC(MAKEFOURCC('Y', 'V', '1', '2'), 12),
         MakeFourCC(MAKEFOURCC('I', '4', '2', '0'), 12),
     };
-    const int sizes[][2] = {{4, 4}, {6, 6}, {12, 8}, {17, 13}, {36, 28}};
+    const int sizes[][2] = {{4, 4}, {6, 6}, {12, 8}, {17, 13}, {20, 16}, {36, 28}};
     for (const Format& f : fmts) {
         for (const auto& sz : sizes) {
             int w = sz[0], h = sz[1];
@@ -230,17 +243,26 @@ static void TestFourCC(uint32_t& seed) {
             }
             RECT all = {0, 0, w, h};
             EncodeFourCC(win, &b.b, all);
-            // Sub-rect decode/encode and self-copy
-            if (w >= 8 && h >= 8) {
-                OwnedBuf b2(w, h, f);
-                b2.FillRand(seed);
-                RECT r1 = {0, 0, 8, 8}, r2 = {4, 4, 12 <= w ? 12 : 8, 12 <= h ? 12 : 8};
-                if (f.BlockCompressed() && r2.right - r2.left == 8 && r2.bottom - r2.top == 8) {
-                    CopyBlocks(&b2.b, r2, &b.b, r1);
-                    CopyBlocks(&b2.b, r2, &b2.b, r1);
-                } else if (f.Planar() && r2.right - r2.left == 8 && r2.bottom - r2.top == 8) {
-                    CopyPlanar(&b2.b, r2, &b.b, r1);
-                    CopyPlanar(&b2.b, r2, &b2.b, r1);
+            // Block and plane copies, from another surface and overlapping within one (each
+            // direction, checked against the same copy from a copy of the surface)
+            if (w >= 16 && h >= 16 && (f.BlockCompressed() || f.Planar())) {
+                const int step = f.BlockCompressed() ? 4 : 2;
+                for (int dy = -step; dy <= step; dy += step) {
+                    for (int dx = -step; dx <= step; dx += step) {
+                        OwnedBuf self(w, h, f), before(w, h, f), want(w, h, f);
+                        self.FillRand(seed);
+                        before.mem = self.mem;
+                        want.mem = self.mem;
+                        const RECT s = {4, 4, 12, 12}, d = {4 + dx, 4 + dy, 12 + dx, 12 + dy};
+                        if (f.BlockCompressed()) {
+                            CopyBlocks(&self.b, d, &self.b, s);
+                            CopyBlocks(&want.b, d, &before.b, s);
+                        } else {
+                            CopyPlanar(&self.b, d, &self.b, s);
+                            CopyPlanar(&want.b, d, &before.b, s);
+                        }
+                        Expect(self.mem == want.mem, "overlapping block or plane copy", f.bpp, dx, dy);
+                    }
                 }
             }
             g_checks++;

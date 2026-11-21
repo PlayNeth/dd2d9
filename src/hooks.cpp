@@ -194,6 +194,8 @@ void* OwnExport(HMODULE m, const char* name, int depth = 0) {
     // and later, which GetModuleHandle resolves to its host). Only a DLL already loaded:
     // this may run in DllMain.
     const char* fwd = reinterpret_cast<const char*>(base + rva);
+    const size_t room = dirRva + dirSize - rva;  // (the string ends within the directory, read whole)
+    if (!memchr(fwd, 0, room)) return nullptr;
     const char* dot = strrchr(fwd, '.');
     if (!dot || dot == fwd || size_t(dot - fwd) >= MAX_PATH) return nullptr;
     char dll[MAX_PATH + 4];
