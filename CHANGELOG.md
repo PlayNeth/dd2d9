@@ -3,6 +3,29 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.11.2
+- **The crash log finds a crash's cause where the stack was broken.** Mega Man X5 crashed as
+  it switched to fullscreen on an AMD card: a return through a broken stack, which left the
+  stack pointer in old data, so the log's stack line showed only text from it and pointed at
+  AMD's Direct3D 9 driver. The crash was in AMD's hook DLL (`amdihk32.dll`, which Radeon
+  Software injects into games), and a newer driver fixed it. A crash now logs:
+  - the registers;
+  - the stack as return addresses only (a value right after a call instruction in a module's
+    code), so text and data left on the stack no longer show as calls. The `ExitProcess` and
+    `TerminateProcess` lines' stacks too;
+  - for a crash in another module (a driver) whose own calls fill that line, what called into
+    it, past them;
+  - the thread's whole stack, by its own limits rather than the stack pointer's: the calls
+    into the game and dd2d9 found on it, outermost first, each with its place from the stack
+    pointer;
+  - the thread's exception handler chain.
+
+  When AMD's hook DLL is in the crash, the log says so, and to update the driver. The modules
+  are taken once per stack from the loader's list, instead of a lookup (and the loader lock)
+  for every value on it; in a crash the loader lock is only tried, so a thread holding it
+  can't hang the crash log.
+- README: AMD's hook DLL in Troubleshooting.
+
 ## 1.11.1
 - **Another wrapper can bring dd2d9's GDI fullscreen in under the name it calls:** `ddraw.dll`
   exports `WinmmProxyAttach` too, the same as `DD2D9_GdiFullscreen`. reAL's `winmm.dll` has to

@@ -233,6 +233,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 - **The mouse is off in a scaled or windowed mode:** please report it with `dd2d9.log` (`log=2`); the translation can't be turned off since 1.3.0.
 - **Z-fighting (hatched light maps or decals):** try `wbuffer=force` or a higher `overlaybias`, and `depth24=on`.
 - **A game that draws with GDI stays a small window in the middle of the screen** (it asks for 640x480 and doesn't get it): put dd2d9's `winmm.dll` next to it, see [Games that draw with GDI](#games-that-draw-with-gdi-no-directdraw).
+- **A game crashes on an AMD card as it switches to fullscreen, or as it changes the display mode,** and `dd2d9.log` names AMD's hook DLL (`amdihk32.dll`): update the graphics driver. An older driver's hook crashed Mega Man X5 that way; a newer one doesn't.
 - **Display mode switches are a problem:** `display=borderless` or `display=window` avoid them.
 - **Under a tiling window manager, the game's mouse stops after switching workspaces:** set `minimize=off` (i3 and sway have it by default).
 - **Under Wine with DXVK in the game's folder:** `d3d9=system`, the default, presents through the prefix's own Direct3D 9; `d3d9=game` uses the game folder's.
