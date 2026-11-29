@@ -94,6 +94,7 @@ void LogInit() {
         g_config.overlayBias, g_config.overlays ? "on" : "off", g_config.palTextures ? "on" : "off",
         g_config.heapZero ? "on" : "off", g_config.fairLocks ? "on" : "off", g_config.safeTimers ? "on" : "off", g_config.joyPoll ? "on" : "off", g_config.selfSuspend ? "on" : "off", g_config.noBuffering ? "on" : "off", g_config.safeTerminate ? "on" : "off",
         kAutoOnOff[g_config.flipCopy], kAutoOnOff[g_config.gdiFullscreen]);
+    if (g_config.drawTrace) Log(1, "settings: drawtrace=on (a frame's Direct3D draws logged every 600 scenes: a large log)");
     if (LoadedBehindWrapper()) Log(1, "loaded behind a wrapper (as %s)", Utf8(BaseName(g_dllPath)).c_str());
     FindLoaderLock();
     g_crashHandler = AddVectoredExceptionHandler(0, CrashLogger);  // 0: after the handlers registered first
@@ -209,6 +210,13 @@ void AddModule(const BYTE* base, const UNICODE_STRING& path) {
     g_moduleCount++;
 }
 
+// NtCurrentTeb, out of line: inlined, the compiler's bounds check takes its read of fs:[0x18]
+// for one of address 0x18 and warns at every use.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+__attribute__((noinline)) TEB* CurrentTeb() { return NtCurrentTeb(); }
+#pragma GCC diagnostic pop
+
 // The loaded modules, sorted by address. `tryLock`: in the crash handler (see above).
 void TakeModules(bool tryLock) {
     ULONG disposition = 0;
@@ -216,7 +224,7 @@ void TakeModules(bool tryLock) {
     bool locked = false;
     if (g_ldrLock) locked = g_ldrLock(tryLock ? 2 : 0, &disposition, &cookie) >= 0 && disposition == 1;
     g_moduleCount = 0;
-    const PEB* peb = NtCurrentTeb()->ProcessEnvironmentBlock;
+    const PEB* peb = CurrentTeb()->ProcessEnvironmentBlock;
     const LIST_ENTRY* head = peb && peb->Ldr ? &peb->Ldr->InMemoryOrderModuleList : nullptr;
     // (Bounded: unlocked, a list changing meanwhile could loop.)
     int steps = 0;
@@ -316,7 +324,7 @@ const char* FromEsp(char* out, size_t size, const ULONG_PTR* p, ULONG_PTR esp) {
 // The stack holding `sp`, [low, top): the thread's own by its limits when `sp` is in it, else
 // the committed region around `sp`. False when `sp` is in neither.
 bool StackAround(const ULONG_PTR* sp, const ULONG_PTR*& low, const ULONG_PTR*& top) {
-    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(CurrentTeb());
     low = static_cast<const ULONG_PTR*>(tib->StackLimit);
     top = static_cast<const ULONG_PTR*>(tib->StackBase);
     if (sp >= low && sp < top) return true;
@@ -394,7 +402,7 @@ static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c) {
     // stack, as in Mega Man X5 with AMD's hook DLL, ESP is anywhere): the calls into the game
     // and dd2d9 found on it, outermost first, each with its place from ESP. The live chain,
     // then older leftovers.
-    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(CurrentTeb());
     const auto* base = static_cast<const ULONG_PTR*>(tib->StackBase);
     const auto* limit = static_cast<const ULONG_PTR*>(tib->StackLimit);
     Log(1, "  thread stack %p-%p", static_cast<const void*>(limit), static_cast<const void*>(base));
@@ -527,6 +535,22 @@ void LogFlush(bool processExit) {
         g_logFile = nullptr;
     }
     LeaveCriticalSection(&g_logLock);
+}
+
+void NoteInterface(bool direct3d, int directx, const char* name) {
+    static volatile LONG newest[2];
+    volatile LONG* at = &newest[direct3d ? 1 : 0];
+    for (LONG seen = *at;;) {
+        if (directx <= seen) return;
+        const LONG was = InterlockedCompareExchange(at, directx, seen);
+        if (was == seen) break;
+        seen = was;
+    }
+    if (LogLevel() < 1) return;
+    const std::wstring path = ModulePath(nullptr);
+    const size_t slash = path.find_last_of(L"\\/");
+    Log(1, "%s is running %s %d (%s)", Utf8(slash == std::wstring::npos ? path : path.substr(slash + 1)).c_str(),
+        direct3d ? "Direct3D" : "DirectDraw", directx, name);
 }
 
 const char* GuidName(REFIID r) {

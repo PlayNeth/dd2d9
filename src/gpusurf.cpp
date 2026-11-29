@@ -140,6 +140,7 @@ GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth) {
             // Starts as the surface's memory says (DirectDraw zero-fills a new one, which
             // Wine's test_multiple_devices relies on: nothing passes; or what a fill on the
             // CPU copy made it), not as the driver leaves it.
+            b->FlushClear();
             g->fills.assign(1, GpuSurf::Fill{RECT{0, 0, b->w, b->h}, ZToFloat(b->fmt, ReadPixel(b->Row(0), b->fmt.Bytes()))});
         }
     } else {
@@ -395,6 +396,7 @@ void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
 void GpuCpuAccess(Surface* s, bool write, const RECT* area) {
     Buffer* b = s->buf;
     GpuSurf* g = b->gpu;
+    b->FlushClear();
     // An antialiased Z buffer the GPU can't resolve (no RESZ), read or written by DirectDraw:
     // antialiasing goes off (MultisamplingOff), this one made again readable (its depth until
     // now lost: the CPU copy's, as after a device loss).

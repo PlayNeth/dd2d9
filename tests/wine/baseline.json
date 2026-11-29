@@ -2,11 +2,11 @@
  "note": "per sub-test failure counts of a Wine ddraw test run (see compare.py)",
  "tests": {
   "d3d:test_get_caps1": {
-   "nfail": 1,
+   "nfail": 0,
    "crash": false
   },
   "d3d:test_get_caps7": {
-   "nfail": 1,
+   "nfail": 0,
    "crash": false
   },
   "ddraw1:test_alphatest": {
@@ -1510,7 +1510,7 @@
    "crash": false
   },
   "ddraw7:test_rt_caps": {
-   "nfail": 28,
+   "nfail": 0,
    "crash": false
   },
   "ddraw7:test_set_render_state": {

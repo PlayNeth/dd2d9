@@ -75,6 +75,25 @@ struct Buffer {
     // counter for every buffer: a buffer made where a freed one was can't match its value.
     unsigned cpuSerial = NextCpuSerial();
     bool cpuStale = false;  // the GPU copy changed since the CPU copy was read back
+    // A Z buffer's whole clear by Direct3D not yet in the CPU copy (its stencil bits; its
+    // depth too where the GPU's can't be read back): every word w becomes
+    // (w & clearKeep) | clearBits once something reads or writes the copy (FlushClear), not
+    // with each clear (a game clears every frame and locks its Z buffer seldom or never).
+    // g_lock.
+    bool clearPending = false;
+    DWORD clearKeep = ~DWORD(0), clearBits = 0;
+    void QueueClear(DWORD keep, DWORD value) {  // (after an earlier one: both, in order)
+        if (!clearPending) clearKeep = ~DWORD(0), clearBits = 0;
+        clearBits = (clearBits & keep) | value;
+        clearKeep &= keep;
+        clearPending = true;
+    }
+    void FlushClear() {
+        if (clearPending) ApplyClear();
+    }
+    void ApplyClear();
+    // (w & keep) | value into every word of `r` (inside the buffer).
+    void MaskFill(const RECT& r, DWORD keep, DWORD value);
 };
 
 // ---------------------------------------------------------------- Palette

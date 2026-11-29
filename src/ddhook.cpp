@@ -272,8 +272,7 @@ void CALLBACK RestoreTick(void*, BOOLEAN) {
     // but under i3 Wine still gave it no keyboard focus, and Need for Speed III's mouse stood
     // still until the game's workspace was switched away and back. Only under Wine, and only
     // where the user had switched away (on Windows nothing leaves a window minimized in front).
-    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
-    if (wine && g_foregroundLeft.load() && g_config.minimize == kMinimizeAuto && !g_tilingWm) {
+    if (UnderWine() && g_foregroundLeft.load() && g_config.minimize == kMinimizeAuto && !g_tilingWm) {
         g_tilingWm = "a window manager that left the window minimized";  // (one aligned pointer: read whole)
         DD2D9_LOG("minimize=auto: the fullscreen window isn't minimized from now on, under %s", g_tilingWm);
     }

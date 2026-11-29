@@ -14,7 +14,9 @@
 
 #include <tlhelp32.h>
 
-extern "C" HRESULT WINAPI DD2D9_DirectDrawCreate(GUID* guid, LPDIRECTDRAW* out, IUnknown* outer);  // (main.cpp)
+namespace dd2d9 {
+HRESULT CreateDDraw(REFIID riid, void** out, bool initialized, const GUID* guid, bool ownUse);  // (main.cpp)
+}
 
 namespace dd2d9 {
 
@@ -39,14 +41,24 @@ struct GdiScreen {
 };
 GdiScreen g_screen;
 bool g_changing;  // (g_screenLock) a change under way: one made from inside it is answered at once
-// The game draws with OpenGL, Glide or Direct3D 8: its picture isn't GDI's, and a mode of
-// dd2d9's would cover it. Its display changes are left to Windows then. Told by the game's own
-// modules importing one of them, or looking a function of one up (GetProcAddress: Quake II loads
-// opengl32 itself) before it asks for a mode; not by the DLL being loaded, which Wine loads
-// opengl32 for itself. Decided when the game first asks for a mode.
-const char* const kOtherApis[] = {"opengl32.dll", "glide.dll", "glide2x.dll", "glide3x.dll", "d3d8.dll"};
-int g_otherApi = -1;              // (g_screenLock) -1 not decided yet, 0 GDI, 1 another API
+// The game draws with OpenGL, Glide, Direct3D 8 or later, or Vulkan: its picture isn't GDI's,
+// and a mode of dd2d9's would cover it. Its display changes are left to Windows then. Told by
+// the game's own modules importing one of them, or looking a function of one up
+// (GetProcAddress: Quake II loads opengl32 itself) before it asks for a mode; not by the DLL
+// being loaded, which Wine loads opengl32 for itself (and dd2d9 d3d9: its own module isn't the
+// game's). Decided when the game first asks for a mode. Direct3D 9 and later: another wrapper
+// (reAL) brings dd2d9 into games of any kind, and one of those that switches the display with
+// ChangeDisplaySettings for its own fullscreen would have had dd2d9's mode over its picture.
+const char* const kOtherApis[] = {"opengl32.dll", "glide.dll",  "glide2x.dll", "glide3x.dll",  "d3d8.dll",    "d3d9.dll",
+                                  "d3d10.dll",    "d3d10_1.dll", "d3d11.dll",  "d3d12.dll",    "vulkan-1.dll"};
+volatile LONG g_otherApi = -1;     // -1 not decided yet, 0 GDI, 1 another API (written under g_screenLock)
 volatile LONG g_otherApiLookedUp;  // the game's GetProcAddress on one (GdiFullscreenProcLookup)
+// Modules the game looked functions up in that are none of them (GdiFullscreenProcLookup):
+// the last few, so each lookup doesn't ask Windows for all of kOtherApis' handles again.
+// Racing writers only cost a slot. (A handle one of them is loaded at later, after the module
+// seen there was unloaded, is missed while it is among the last few: its imports still tell.)
+HMODULE g_notOtherApi[8];
+volatile LONG g_notOtherApiNext;
 
 // A module of the game's importing one of kOtherApis (its import directory, read in memory).
 bool ImportsOtherApi(HMODULE m) {
@@ -70,8 +82,8 @@ bool OtherApi() {
     if (g_otherApi >= 0) return g_otherApi == 1;
     g_otherApi = 0;
     if (g_otherApiLookedUp) {
-        DD2D9_LOG("gdifullscreen: the game looked up OpenGL, Glide or Direct3D 8 functions: its display changes left to "
-                  "Windows");
+        DD2D9_LOG("gdifullscreen: the game looked up functions of another graphics API (OpenGL, Glide, Direct3D 8 or "
+                  "later, Vulkan): its display changes left to Windows");
         g_otherApi = 1;
         return true;
     }
@@ -83,7 +95,8 @@ bool OtherApi() {
     for (BOOL more = Module32FirstW(snap, &me); more; more = Module32NextW(snap, &me)) {
         // (Windows' modules and dd2d9's own aren't the game's.)
         if (CalledFromWindows(me.modBaseAddr) || !ImportsOtherApi(me.hModule)) continue;
-        DD2D9_LOG("gdifullscreen: %ls imports OpenGL, Glide or Direct3D 8: the game's display changes left to Windows",
+        DD2D9_LOG("gdifullscreen: %ls imports another graphics API (OpenGL, Glide, Direct3D 8 or later, Vulkan): the "
+                  "game's display changes left to Windows",
                   me.szExePath);
         g_otherApi = 1;
         break;
@@ -159,7 +172,7 @@ bool Enter(DWORD w, DWORD h) {
     if (g_screen.dd && g_screen.hwnd != hwnd) Leave();
     HRESULT hr = S_OK;
     if (!g_screen.dd) {
-        hr = DD2D9_DirectDrawCreate(nullptr, &g_screen.dd, nullptr);
+        hr = CreateDDraw(IID_IDirectDraw, reinterpret_cast<void**>(&g_screen.dd), true, nullptr, true);
         if (SUCCEEDED(hr)) {
             g_screen.hwnd = hwnd;
             hr = g_screen.dd->SetCooperativeLevel(hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN);
@@ -272,12 +285,16 @@ bool GdiFullscreenChange(bool hasMode, bool sized, DWORD w, DWORD h, DWORD flags
 }
 
 void GdiFullscreenProcLookup(HMODULE m) {
-    if (g_otherApiLookedUp || !m || !Enabled()) return;
+    // (Nothing to tell once it's told or decided: most lookups end here.)
+    if (g_otherApiLookedUp || g_otherApi >= 0 || !m || !Enabled()) return;
+    for (HMODULE known : g_notOtherApi)
+        if (known == m) return;
     for (const char* api : kOtherApis)
         if (GetModuleHandleA(api) == m) {
             InterlockedExchange(&g_otherApiLookedUp, 1);
             return;
         }
+    g_notOtherApi[ULONG(InterlockedIncrement(&g_notOtherApiNext)) % 8] = m;
 }
 
 bool GdiFullscreenYield(const DDraw* taker) {

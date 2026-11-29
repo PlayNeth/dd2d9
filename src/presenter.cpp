@@ -461,6 +461,7 @@ void Presenter::Loop() {
                 stagingStale_ = true;
             }
             gpu.SetWindowHint(hwnd);
+            gpu.PresenterThreadHere();
             IDirect3DDevice9* d = gpu.Ensure();
             ready = d && gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync()) && EnsureStaging(d, sw, sh);
         }

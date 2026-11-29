@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '1.11.2',
+  version : '1.11.3',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -50,16 +50,27 @@ shared_library('winmm', 'loader/winmm.cpp', 'loader/stubs.cpp',
 
 # Test program; links against the system ddraw.dll import library, so it runs
 # with whichever ddraw.dll sits next to it.
-executable('ddtest', 'tests/ddtest.cpp',
+executable('ddtest', 'tests/ddtest.cpp', 'tests/ddtest_unit.cpp', 'tests/ddtest_screen.cpp', 'tests/ddtest_d3d.cpp',
+  'tests/ddtest_surfaces.cpp', 'tests/ddtest_fuzz.cpp', 'tests/ddtest_mouse.cpp', 'tests/ddtest_overlay.cpp',
+  'tests/ddtest_window.cpp', 'tests/ddtest_measured.cpp', 'tests/ddtest_input8.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32'), cpp.find_library('winmm'), cpp.find_library('vfw32'),
-                  cpp.find_library('dinput')],
+                  cpp.find_library('dinput'), cpp.find_library('dinput8')],
   link_args : static_link + ['-mwindows'],
   install : false)
 # ddtest's stand-in for a Windows module calling a dd2d9 hook (copied into the Windows folder).
 shared_library('wincaller', 'tests/wincaller.cpp',
   name_prefix : '',
   link_args : static_link + ['-Wl,--kill-at'],
+  install : false)
+
+# di8mouse: a mouse read through DirectInput 8 (or 7) once a frame, as a game reads it, for
+# mousemerge: by hand with a real mouse, or "di8mouse auto" (see its first lines).
+executable('di8mouse', 'tests/di8mouse.cpp',
+  dependencies : [cpp.find_library('ddraw'), cpp.find_library('dinput8'), cpp.find_library('dinput'),
+                  cpp.find_library('dxguid'), cpp.find_library('winmm'), cpp.find_library('ole32'),
+                  cpp.find_library('user32'), cpp.find_library('gdi32')],
+  link_args : static_link + ['-mwindows'],
   install : false)
 
 # GDI fullscreen test: a GDI game going fullscreen with ChangeDisplaySettings, dd2d9 brought in by
@@ -95,10 +106,11 @@ executable('d3d7test', 'tests/d3d7test.cpp',
   link_args : static_link + ['-mwindows'],
   install : false)
 
-# What a ddraw.dll and its driver answer (see the two files' comments). Built
+# What a ddraw.dll and its driver answer (see the comments of fmtprobe.cpp and fmtprobe2.cpp). Built
 # without SSE (the project's -msse2 undone): it is run on machines of the time, a Pentium II
 # among them, where dd2d9 itself doesn't run.
-executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp',
+executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp', 'tests/fmtprobe_exclusive.cpp',
+  'tests/fmtprobe_tries.cpp', 'tests/fmtprobe_surfaces.cpp', 'tests/fmtprobe_screen.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('advapi32')],
   cpp_args : ['-march=pentium', '-mno-sse2', '-mno-sse', '-mno-mmx', '-mfpmath=387'],

@@ -147,6 +147,9 @@ HRESULT Device::InnerQuery(REFIID r, void** out) {
         p = static_cast<IDirect3DDevice3*>(&f3);
     }
     if (!p) return E_NOINTERFACE;
+    if (p == &f1) NoteInterface(true, 3, "IDirect3DDevice");
+    else if (p == &f2) NoteInterface(true, 5, "IDirect3DDevice2");
+    else NoteInterface(true, 6, "IDirect3DDevice3");
     AddRef();
     *out = p;
     return S_OK;

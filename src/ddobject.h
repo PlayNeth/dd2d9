@@ -175,6 +175,7 @@ public:
     void* d3d7 = nullptr;       // dd2d9's own Direct3D 7 object (d3d7obj.cpp), while it lives
     void* d3dLegacy = nullptr;  // dd2d9's own Direct3D 3-6 object (d3d6obj.cpp), while it lives
     bool dd7 = false;           // made by DirectDrawCreateEx (ddraw.dll's DDRAWILCL_DIRECTDRAW7)
+    bool ownUse = false;        // dd2d9's own (gdifullscreen's screen): not what the game runs on (NoteInterface)
     DWORD CoopFlags() const { return coop_; }
     bool alive = true;
     bool initialized = true;

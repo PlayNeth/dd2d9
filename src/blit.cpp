@@ -205,7 +205,10 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     // them (GpuDepthFill). (Nor is it a Z lock: an antialiased one stays so, see GpuCpuAccess.)
     const bool zfill = (flags & DDBLT_DEPTHFILL) && GpuDepthFillable(buf);
     if (!zfill) CpuAccess(true, dstRect ? dstRect : &bounds);  // (the rectangle before clipping: at most that)
-    else if (buf->gpuStale) buf->MarkGpuStale(dstRect ? dstRect : &bounds);
+    else {
+        buf->FlushClear();  // (Direct3D's clear before it, in the CPU copy too)
+        if (buf->gpuStale) buf->MarkGpuStale(dstRect ? dstRect : &bounds);
+    }
 
     if (flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL)) {
         const DWORD value = (flags & DDBLT_COLORFILL) ? fx->dwFillColor : fx->dwFillDepth;

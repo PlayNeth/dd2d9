@@ -87,6 +87,8 @@ HRESULT DDraw::QueryInterface(REFIID r, void** out, int fromVersion) {
     else if (IsEqualGUID(r, IID_IDirectDraw4)) v = 4;
     else if (IsEqualGUID(r, IID_IDirectDraw7)) v = 7;
     if (v) {
+        static const char* const kNames[] = {"IDirectDraw", "IDirectDraw2", "IDirectDraw4", "IDirectDraw7"};
+        if (!ownUse) NoteInterface(false, v == 4 ? 6 : v, kNames[v == 1 ? 0 : v == 2 ? 1 : v == 4 ? 2 : 3]);
         AddRef(v);
         *out = Iface(v);
         return S_OK;

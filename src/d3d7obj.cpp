@@ -214,6 +214,7 @@ HRESULT D3D7Query(DDraw* dd, REFIID riid, void** out, int ddVersion) {
         dd->d3d7 = d3d;
         DD2D9_LOG("Direct3D 7 object created (dd2d9's own)");
     }
+    NoteInterface(true, 7, "IDirect3D7");
     d3d->AddRef();
     *out = static_cast<IDirect3D7*>(d3d);
     return S_OK;

@@ -475,27 +475,19 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
         }
     }
     if (keep != ~DWORD(0)) {
-        const Format& zf = p.z->buf->fmt;
         const RECT view = {LONG(p.vp.X), LONG(p.vp.Y), LONG(p.vp.X + p.vp.Width), LONG(p.vp.Y + p.vp.Height)};
         const RECT all = {0, 0, p.z->buf->w, p.z->buf->h};
-        const DWORD bytes = zf.Bytes();
-        for (DWORD i = 0; i < std::max<DWORD>(n, 1); i++) {
-            RECT r;
-            if (!IntersectRect(&r, n ? &rects[i] : &view, &all)) continue;
-            const size_t count = size_t(r.right - r.left);
-            for (LONG y = r.top; y < r.bottom; y++) {
-                uint8_t* px = p.z->buf->Row(y) + size_t(r.left) * bytes;
-                if (bytes == 4) {  // (the usual buffers, 24 bits with 8 of stencil, every frame)
-                    auto* q = reinterpret_cast<uint32_t*>(px);
-                    for (size_t x = 0; x < count; x++) q[x] = (q[x] & keep) | bits;
-                } else if (bytes == 2) {  // (a 16-bit one the GPU can't give back, every frame too)
-                    auto* q = reinterpret_cast<uint16_t*>(px);
-                    const uint16_t k = uint16_t(keep), v = uint16_t(bits);
-                    for (size_t x = 0; x < count; x++) q[x] = uint16_t((q[x] & k) | v);
-                } else {
-                    for (size_t x = 0; x < count; x++, px += bytes) WritePixel(px, bytes, (ReadPixel(px, bytes) & keep) | bits);
-                }
-            }
+        // The whole buffer (a frame's clear, usually): left for whoever looks at the CPU copy
+        // next (Buffer::FlushClear), most often nobody before the next frame's clear replaces
+        // it. Parts of it: now, after any such clear before them; and memory the game gave
+        // the surface (which it may read without a lock) always now.
+        RECT r;
+        if (p.z->buf->ownsMemory && n <= 1 && IntersectRect(&r, n ? &rects[0] : &view, &all) && EqualRect(&r, &all)) {
+            p.z->buf->QueueClear(keep, bits);
+        } else {
+            p.z->buf->FlushClear();
+            for (DWORD i = 0; i < std::max<DWORD>(n, 1); i++)
+                if (IntersectRect(&r, n ? &rects[i] : &view, &all)) p.z->buf->MaskFill(r, keep, bits);
         }
     }
     p.dev->Clear(n, reinterpret_cast<const D3DRECT*>(rects), flags, color, z, stencil);

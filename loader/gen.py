@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 # Generates winmm.def and stubs.cpp from winmm.exports ("ordinal name" per line, the name
 # empty for an export by ordinal only): winmm.dll's exports as Wine has them (11.22), with
-# their ordinals. Run it after changing winmm.exports; both outputs are kept in the tree.
+# their ordinals, then the names only Windows' own has (those of mingw-w64's import library
+# that Wine lacks, from 191 on: a game importing one wouldn't start without it; under Wine
+# they lead nowhere, as without the loader). Run it after changing winmm.exports; both outputs
+# are kept in the tree.
 import os
 here = os.path.dirname(os.path.abspath(__file__))
 exports = []

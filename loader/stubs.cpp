@@ -2,8 +2,8 @@
 // winmm.cpp looked up in the next winmm.dll.
 #include "loader.h"
 
-extern "C" void* dd2d9_next[189];
-void* dd2d9_next[189];
+extern "C" void* dd2d9_next[205];
+void* dd2d9_next[205];
 const LoaderExport kLoaderExports[] = {
     {2, nullptr},
     {3, nullptr},
@@ -194,8 +194,24 @@ const LoaderExport kLoaderExports[] = {
     {188, "waveOutSetVolume"},
     {189, "waveOutUnprepareHeader"},
     {190, "waveOutWrite"},
+    {191, "NotifyCallbackData"},
+    {192, "WOW32DriverCallback"},
+    {193, "WOW32ResolveMultiMediaHandle"},
+    {194, "WOWAppExit"},
+    {195, "aux32Message"},
+    {196, "joy32Message"},
+    {197, "mci32Message"},
+    {198, "mid32Message"},
+    {199, "mmDrvInstall"},
+    {200, "mod32Message"},
+    {201, "mxd32Message"},
+    {202, "tid32Message"},
+    {203, "wid32Message"},
+    {204, "winmmDbgOut"},
+    {205, "winmmSetDebugLevel"},
+    {206, "wod32Message"},
 };
-const unsigned kLoaderExportCount = 189;
+const unsigned kLoaderExportCount = 205;
 
 asm(".text\n"
     ".globl _dd2d9_stub0\n_dd2d9_stub0: jmp *_dd2d9_next+0\n"
@@ -387,4 +403,20 @@ asm(".text\n"
     ".globl _dd2d9_stub186\n_dd2d9_stub186: jmp *_dd2d9_next+744\n"
     ".globl _dd2d9_stub187\n_dd2d9_stub187: jmp *_dd2d9_next+748\n"
     ".globl _dd2d9_stub188\n_dd2d9_stub188: jmp *_dd2d9_next+752\n"
+    ".globl _dd2d9_stub189\n_dd2d9_stub189: jmp *_dd2d9_next+756\n"
+    ".globl _dd2d9_stub190\n_dd2d9_stub190: jmp *_dd2d9_next+760\n"
+    ".globl _dd2d9_stub191\n_dd2d9_stub191: jmp *_dd2d9_next+764\n"
+    ".globl _dd2d9_stub192\n_dd2d9_stub192: jmp *_dd2d9_next+768\n"
+    ".globl _dd2d9_stub193\n_dd2d9_stub193: jmp *_dd2d9_next+772\n"
+    ".globl _dd2d9_stub194\n_dd2d9_stub194: jmp *_dd2d9_next+776\n"
+    ".globl _dd2d9_stub195\n_dd2d9_stub195: jmp *_dd2d9_next+780\n"
+    ".globl _dd2d9_stub196\n_dd2d9_stub196: jmp *_dd2d9_next+784\n"
+    ".globl _dd2d9_stub197\n_dd2d9_stub197: jmp *_dd2d9_next+788\n"
+    ".globl _dd2d9_stub198\n_dd2d9_stub198: jmp *_dd2d9_next+792\n"
+    ".globl _dd2d9_stub199\n_dd2d9_stub199: jmp *_dd2d9_next+796\n"
+    ".globl _dd2d9_stub200\n_dd2d9_stub200: jmp *_dd2d9_next+800\n"
+    ".globl _dd2d9_stub201\n_dd2d9_stub201: jmp *_dd2d9_next+804\n"
+    ".globl _dd2d9_stub202\n_dd2d9_stub202: jmp *_dd2d9_next+808\n"
+    ".globl _dd2d9_stub203\n_dd2d9_stub203: jmp *_dd2d9_next+812\n"
+    ".globl _dd2d9_stub204\n_dd2d9_stub204: jmp *_dd2d9_next+816\n"
 );

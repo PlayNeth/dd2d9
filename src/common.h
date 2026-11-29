@@ -82,6 +82,8 @@ inline bool MinimizeOnFocusLoss() {
 }
 // dd2d9 was loaded under another name than ddraw.dll (behind a wrapper).
 bool LoadedBehindWrapper();
+// The process runs under Wine (its ntdll.dll says so).
+bool UnderWine();
 
 // ---------------------------------------------------------------- logging
 void LogInit();
@@ -95,6 +97,11 @@ void CrashLoggerRemove();  // before the DLL is unloaded (FreeLibrary)
 void DescribeAddress(const void* addr, char* out, size_t size);
 void LogStack(const void* from);
 const char* GuidName(REFIID riid);
+// The game was handed an interface of DirectDraw's or Direct3D's that came with DirectX
+// `directx`: logged when it is newer than any before it, so that the log says which
+// DirectDraw and which Direct3D the game runs on ("game.exe is running Direct3D 5
+// (IDirect3DDevice2)"). Not for objects dd2d9 makes for itself.
+void NoteInterface(bool direct3d, int directx, const char* name);
 
 #define DD2D9_LOG(...) do { if (::dd2d9::LogLevel() >= 1) ::dd2d9::Log(1, __VA_ARGS__); } while (0)
 #define DD2D9_TRACE(...) do { if (::dd2d9::LogLevel() >= 2) ::dd2d9::Log(2, __VA_ARGS__); } while (0)
@@ -335,8 +342,8 @@ class DDraw;
 // (CreateSurface) while dd2d9's gdifullscreen mode is shown: that mode makes way for it (true:
 // it did). Holding none of dd2d9's locks.
 bool GdiFullscreenYield(const DDraw* taker);
-// The game's GetProcAddress on module `m` (compat.cpp): one of OpenGL's, Glide's or Direct3D 8's
-// tells gdifullscreen= the game doesn't draw with GDI.
+// The game's GetProcAddress on module `m` (compat.cpp): one of another graphics API's (OpenGL,
+// Glide, Direct3D 8 or later, Vulkan) tells gdifullscreen= the game doesn't draw with GDI.
 void GdiFullscreenProcLookup(HMODULE m);
 // fpslimit=: waits until the next frame is due (the game shows a frame: Flip, or a blit
 // covering most of the primary). Called without g_lock.

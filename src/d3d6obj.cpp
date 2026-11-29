@@ -196,6 +196,9 @@ HRESULT D3D::InnerQuery(REFIID r, void** out) {
     else if (IsEqualGUID(r, IID_IDirect3D2)) p = static_cast<IDirect3D2*>(&f2);
     else if (IsEqualGUID(r, IID_IDirect3D3)) p = static_cast<IDirect3D3*>(&f3);
     if (!p) return E_NOINTERFACE;
+    if (p == &f1) NoteInterface(true, 3, "IDirect3D");
+    else if (p == &f2) NoteInterface(true, 5, "IDirect3D2");
+    else NoteInterface(true, 6, "IDirect3D3");
     dd->AddRef(outer);
     *out = p;
     return S_OK;

@@ -8,11 +8,13 @@
 // (but keeping the moves and the buttons in the order they came). Immediate reads
 // (GetDeviceState) need nothing: DirectInput adds the moves up for them itself.
 //
-// dd2d9 points the game's imports of DirectInputCreateA/W/Ex at its own, and in the
-// interfaces those return, CreateDevice (and IDirectInput7's CreateDeviceEx); a device made
-// for the system mouse gets GetDeviceData, SetProperty, GetProperty, SetDataFormat and
-// Release patched in its interfaces' tables, which other devices of the same kind share:
-// they pass straight through. DirectInput 1-7 (dinput.dll); DirectInput 8 is left alone.
+// dd2d9 points the game's imports of DirectInputCreateA/W/Ex and DirectInput8Create at its
+// own, and in the interfaces those return, CreateDevice (and IDirectInput7's CreateDeviceEx);
+// a device made for the system mouse gets GetDeviceData, SetProperty, GetProperty,
+// SetDataFormat and Release patched in its interfaces' tables, which other devices of the
+// same kind share: they pass straight through. DirectInput 1-7 (dinput.dll) and 8
+// (dinput8.dll: the same places in its tables, entries of 20 bytes for 16), and either made
+// through COM: the game's CoCreateInstance of CLSID_DirectInput or CLSID_DirectInput8.
 #define DIRECTINPUT_VERSION 0x0700
 #include <dinput.h>
 
@@ -26,9 +28,10 @@ namespace dd2d9 {
 
 namespace {
 
-// IDirectInputDevice(2, 7)A/W: the same slots in every version.
+// IDirectInputDevice(2, 7, 8)A/W: the same slots in every version.
 enum { kRelease = 2, kGetProperty = 5, kSetProperty = 6, kGetDeviceData = 10, kSetDataFormat = 11, kSlots = 12 };
-// IDirectInput(2, 7)A/W.
+// IDirectInput(2, 7, 8)A/W; CreateDeviceEx is IDirectInput7's alone (IDirectInput8 has
+// another function there).
 enum { kCreateDevice = 3, kCreateDeviceEx = 9 };
 
 const DWORD kMinBuffer = 128;  // DirectInput's own buffer at least this many entries
@@ -36,10 +39,11 @@ const DWORD kMinBuffer = 128;  // DirectInput's own buffer at least this many en
 struct PatchedTable {  // a function table patched, and its functions before
     void** table;
     void* orig[kSlots];
+    bool eight;  // an IDirectInput8's (for the log)
 };
 
 struct Mouse {
-    void* ifaces[6] = {};           // the device's interfaces (the game may call through any)
+    void* ifaces[9] = {};           // the device's interfaces (the game may call through any)
     LONG ofs[3] = {-1, -1, -1};     // X, Y, Z in the game's data format (-1: none)
     DWORD asked = 0;                // the buffer size the game set
     DWORD rec = 0;                  // the size of its entries (16: DirectInput 3-7's; 20: 8's)
@@ -74,24 +78,31 @@ Mouse* FindMouse(void* self) {  // (g_cs held)
     return nullptr;
 }
 
-// Points `slots` of `table` at `hooks` (once per table: a table noted whose first slot isn't
-// dd2d9's any more belonged to a dinput.dll since unloaded, and is patched anew).
-void PatchTable(void** table, const int* slots, void* const* hooks, int n) {  // (g_cs held)
-    for (auto t = g_tables->begin(); t != g_tables->end(); ++t)
-        if (t->table == table) {
-            if (table[slots[0]] == hooks[0]) return;
-            g_tables->erase(t);
+// Points `slots` of `table` at `hooks`. A table known already gets the slots it lacks: one
+// table serves IDirectInput, 2 and 7 alike, and the first two ask for CreateDevice alone
+// (CreateDeviceEx was left unpatched that way: a DirectInput 7 game's mouse made with it went
+// unmerged). A table noted whose first slot isn't dd2d9's any more belonged to a dinput.dll
+// since unloaded, and is patched anew.
+void PatchTable(void** table, const int* slots, void* const* hooks, int n, bool eight = false) {  // (g_cs held)
+    PatchedTable* t = nullptr;
+    for (auto it = g_tables->begin(); it != g_tables->end(); ++it)
+        if (it->table == table) {
+            if (table[slots[0]] == hooks[0]) t = &*it;
+            else g_tables->erase(it);
             break;
         }
-    PatchedTable t = {table, {}};
+    if (!t) {
+        g_tables->push_back(PatchedTable{table, {}, eight});
+        t = &g_tables->back();
+    }
     for (int i = 0; i < n; i++) {
+        if (t->orig[slots[i]]) continue;
         DWORD old;
         if (!VirtualProtect(&table[slots[i]], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) continue;
-        t.orig[slots[i]] = table[slots[i]];
+        t->orig[slots[i]] = table[slots[i]];
         table[slots[i]] = hooks[i];
         VirtualProtect(&table[slots[i]], sizeof(void*), old, &old);
     }
-    g_tables->push_back(t);
 }
 
 // ---- the mouse device's functions
@@ -195,9 +206,18 @@ void Merge(Mouse* m, const BYTE* rec) {
     if (axis >= 0) m->into[axis] = int(count);
 }
 
+// (A DirectInput whose ANSI interface calls its Unicode one through the table, as Wine's
+// does, comes here again from inside `orig`: that call is DirectInput's own, passed on.)
+int g_reading;  // g_cs
+
 HRESULT WINAPI HookGetDeviceData(void* self, DWORD size, DIDEVICEOBJECTDATA* out, DWORD* inOut, DWORD flags) {
     Lock l;
     const auto orig = reinterpret_cast<GetDataFn>(Original(self, kGetDeviceData));
+    if (g_reading) return orig(self, size, out, inOut, flags);
+    struct Reading {
+        Reading() { g_reading++; }
+        ~Reading() { g_reading--; }
+    } reading;
     Mouse* m = FindMouse(self);
     if (!m || !inOut || (size != 16 && size != 20) || (m->ofs[0] < 0 && m->ofs[1] < 0 && m->ofs[2] < 0))
         return orig(self, size, out, inOut, flags);
@@ -249,14 +269,17 @@ HRESULT WINAPI HookGetDeviceData(void* self, DWORD size, DIDEVICEOBJECTDATA* out
 }
 
 // A device made for the system mouse: its interfaces' tables patched, it noted.
-void AddMouse(IUnknown* dev) {
+void AddMouse(IUnknown* dev, bool eight) {
     static const IID* const kIids[] = {&IID_IDirectInputDeviceA,  &IID_IDirectInputDeviceW,  &IID_IDirectInputDevice2A,
-                                       &IID_IDirectInputDevice2W, &IID_IDirectInputDevice7A, &IID_IDirectInputDevice7W};
+                                       &IID_IDirectInputDevice2W, &IID_IDirectInputDevice7A, &IID_IDirectInputDevice7W,
+                                       &IID_IDirectInputDevice8A, &IID_IDirectInputDevice8W};
     static const int kPatched[] = {kRelease, kGetProperty, kSetProperty, kGetDeviceData, kSetDataFormat};
     static void* const kHooks[] = {reinterpret_cast<void*>(HookRelease), reinterpret_cast<void*>(HookGetProperty),
                                    reinterpret_cast<void*>(HookSetProperty), reinterpret_cast<void*>(HookGetDeviceData),
                                    reinterpret_cast<void*>(HookSetDataFormat)};
     Lock l;
+    // (Made already: CreateDevice of one interface calling another's through the table.)
+    if (FindMouse(dev)) return;
     Mouse* m = new Mouse;
     int k = 0;
     m->ifaces[k++] = dev;
@@ -265,13 +288,14 @@ void AddMouse(IUnknown* dev) {
         IUnknown* i = nullptr;
         if (FAILED(dev->QueryInterface(*iid, reinterpret_cast<void**>(&i))) || !i) continue;
         got.push_back(i);
-        if (std::find(m->ifaces, m->ifaces + k, i) == m->ifaces + k && k < 6) m->ifaces[k++] = i;
+        if (std::find(m->ifaces, m->ifaces + k, i) == m->ifaces + k && k < 9) m->ifaces[k++] = i;
     }
     for (int i = 0; i < k; i++) PatchTable(*static_cast<void***>(m->ifaces[i]), kPatched, kHooks, 5);
     m->since = GetTickCount();
     g_mice->push_back(m);
     for (IUnknown* i : got) i->Release();  // (through HookRelease now: the device lives on)
-    DD2D9_LOG("mousemerge: the game's DirectInput mouse %p: its buffered moves merged", static_cast<void*>(dev));
+    DD2D9_LOG("mousemerge: the game's DirectInput%s mouse %p: its buffered moves merged", eight ? " 8" : "",
+              static_cast<void*>(dev));
 }
 
 bool IsMouse(REFGUID g) {
@@ -285,12 +309,15 @@ using CreateDeviceExFn = HRESULT(WINAPI*)(void*, REFGUID, REFIID, void**, IUnkno
 
 HRESULT WINAPI HookCreateDevice(void* self, REFGUID g, IUnknown** out, IUnknown* outer) {
     CreateDeviceFn orig;
+    bool eight = false;
     {
         Lock l;
         orig = reinterpret_cast<CreateDeviceFn>(Original(self, kCreateDevice));
+        for (const PatchedTable& t : *g_tables)
+            if (t.table == *static_cast<void***>(self)) eight = t.eight;
     }
     const HRESULT hr = orig(self, g, out, outer);
-    if (SUCCEEDED(hr) && out && *out && IsMouse(g)) AddMouse(*out);
+    if (SUCCEEDED(hr) && out && *out && IsMouse(g)) AddMouse(*out, eight);
     return hr;
 }
 
@@ -301,7 +328,7 @@ HRESULT WINAPI HookCreateDeviceEx(void* self, REFGUID g, REFIID riid, void** out
         orig = reinterpret_cast<CreateDeviceExFn>(Original(self, kCreateDeviceEx));
     }
     const HRESULT hr = orig(self, g, riid, out, outer);
-    if (SUCCEEDED(hr) && out && *out && IsMouse(g)) AddMouse(static_cast<IUnknown*>(*out));
+    if (SUCCEEDED(hr) && out && *out && IsMouse(g)) AddMouse(static_cast<IUnknown*>(*out), false);
     return hr;
 }
 
@@ -309,17 +336,24 @@ void PatchDirectInput(IUnknown* di) {
     struct Kind {
         const IID* iid;
         bool seven;  // IDirectInput7: CreateDeviceEx too
+        bool eight;  // IDirectInput8
     };
-    static const Kind kKinds[] = {{&IID_IDirectInputA, false},  {&IID_IDirectInputW, false},
-                                  {&IID_IDirectInput2A, false}, {&IID_IDirectInput2W, false},
-                                  {&IID_IDirectInput7A, true},  {&IID_IDirectInput7W, true}};
+    static const Kind kKinds[] = {{&IID_IDirectInput8A, false, true},  {&IID_IDirectInput8W, false, true},
+                                  {&IID_IDirectInputA, false, false},  {&IID_IDirectInputW, false, false},
+                                  {&IID_IDirectInput2A, false, false}, {&IID_IDirectInput2W, false, false},
+                                  {&IID_IDirectInput7A, true, false},  {&IID_IDirectInput7W, true, false}};
     static const int kSlotsAll[] = {kCreateDevice, kCreateDeviceEx};
     static void* const kHooksAll[] = {reinterpret_cast<void*>(HookCreateDevice), reinterpret_cast<void*>(HookCreateDeviceEx)};
     Lock l;
+    bool isEight = false;
     for (const Kind& k : kKinds) {
+        // An IDirectInput8 is that alone: its table has another function where IDirectInput7's
+        // has CreateDeviceEx, whatever else the object answers to.
+        if (isEight && !k.eight) break;
         IUnknown* i = nullptr;
         if (FAILED(di->QueryInterface(*k.iid, reinterpret_cast<void**>(&i))) || !i) continue;
-        PatchTable(*reinterpret_cast<void***>(i), kSlotsAll, kHooksAll, k.seven ? 2 : 1);
+        if (k.eight) isEight = true;
+        PatchTable(*reinterpret_cast<void***>(i), kSlotsAll, kHooksAll, k.seven ? 2 : 1, k.eight);
         i->Release();
     }
 }
@@ -349,9 +383,31 @@ HRESULT WINAPI HookDirectInputCreateEx(HINSTANCE inst, DWORD version, REFIID rii
     return Created(DD2D9_NEXT(g_createEx)(inst, version, riid, out, outer), out);
 }
 
+// dinput8.dll's.
+using Create8Fn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, void**, IUnknown*);
+Create8Fn g_create8;
+HRESULT WINAPI HookDirectInput8Create(HINSTANCE inst, DWORD version, REFIID riid, void** out, IUnknown* outer) {
+    DD2D9_PASS_WINDOWS(g_create8, inst, version, riid, out, outer);
+    return Created(DD2D9_NEXT(g_create8)(inst, version, riid, out, outer), out);
+}
+
+// A DirectInput made through COM (CoCreateInstance, then its Initialize); every other class
+// passes through.
+using CoCreateFn = HRESULT(WINAPI*)(REFCLSID, IUnknown*, DWORD, REFIID, void**);
+CoCreateFn g_coCreate;
+HRESULT WINAPI HookCoCreateInstance(REFCLSID clsid, IUnknown* outer, DWORD context, REFIID riid, void** out) {
+    DD2D9_PASS_WINDOWS(g_coCreate, clsid, outer, context, riid, out);
+    const HRESULT hr = DD2D9_NEXT(g_coCreate)(clsid, outer, context, riid, out);
+    if (SUCCEEDED(hr) && out && *out && (IsEqualGUID(clsid, CLSID_DirectInput) || IsEqualGUID(clsid, CLSID_DirectInput8)))
+        PatchDirectInput(static_cast<IUnknown*>(*out));
+    return hr;
+}
+
 }  // namespace
 
 ImportHook kMouseMergeHooks[] = {
+    {"ole32", "CoCreateInstance", reinterpret_cast<void*>(HookCoCreateInstance), reinterpret_cast<void**>(&g_coCreate)},
+    {"dinput8", "DirectInput8Create", reinterpret_cast<void*>(HookDirectInput8Create), reinterpret_cast<void**>(&g_create8)},
     {"dinput", "DirectInputCreateA", reinterpret_cast<void*>(HookDirectInputCreateA), reinterpret_cast<void**>(&g_createA)},
     {"dinput", "DirectInputCreateW", reinterpret_cast<void*>(HookDirectInputCreateW), reinterpret_cast<void**>(&g_createW)},
     {"dinput", "DirectInputCreateEx", reinterpret_cast<void*>(HookDirectInputCreateEx),

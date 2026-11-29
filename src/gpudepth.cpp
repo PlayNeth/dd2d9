@@ -68,6 +68,7 @@ static bool ResolveDepth(QuadPass& pass, Gpu& gpu, IDirect3DDevice9* d, GpuSurf*
 // the rest of the CPU copy left as it was (still behind). false: not read. Gpu lock held.
 bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part) {
     Buffer* b = g->buf;
+    b->FlushClear();
     if (!g->Readable() || !ZTargets(d, g)) return false;
     const RECT all = {0, 0, b->w, b->h};
     RECT src = all;  // (a Blt's rectangle comes here before Blt checks it: kept inside)
@@ -145,6 +146,7 @@ bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part) 
 // with a shader writing depth. gpuStale stays set if it can't be. Gpu lock held.
 void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     Buffer* b = g->buf;
+    b->FlushClear();
     const RECT bounds = {0, 0, b->w, b->h};
     RECT rc;
     if (!IntersectRect(&rc, &b->gpuDirty, &bounds)) {

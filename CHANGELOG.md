@@ -3,6 +3,91 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.11.3
+- **gdifullscreen makes way for Direct3D 9 and later, and Vulkan.** Another wrapper (reAL)
+  brings dd2d9 into games of any kind, and gdifullscreen stood aside only for OpenGL, Glide
+  and Direct3D 8: a Direct3D 9 game that switches the display with `ChangeDisplaySettings`
+  for its own fullscreen would have had dd2d9's GDI mode over its picture. A game whose
+  modules import `d3d9.dll`, `d3d10.dll`, `d3d10_1.dll`, `d3d11.dll`, `d3d12.dll` or
+  `vulkan-1.dll`, or that looked a function of one up, now gets its display changes from
+  Windows too (dd2d9's own use of Direct3D 9 doesn't count: its module isn't the game's).
+- **A fullscreen window sized smaller by someone else than the game is covered again under
+  Wine only.** 1.11.0's fix for i3 shrinking Pajama Sam 2's window took every such change
+  that didn't come through the game's own imports for a window manager's. On Windows nothing
+  but the game sizes its window, and a change made for it by a Windows module (MFC, a
+  runtime) is the game going windowed: left alone there, as before 1.11.0.
+- **The loader passes on the names only Windows' winmm.dll has.** Its exports were Wine's;
+  the 16 more of Windows' own (`mmDrvInstall`, `NotifyCallbackData`, the `WOW32` and
+  `*32Message` ones, `winmmDbgOut`, `winmmSetDebugLevel`) are there now: a game importing
+  one wouldn't have started with the loader in its folder.
+- **The loader loads a ddraw.dll only when it is dd2d9.** It loaded whichever was beside it,
+  else the system's, and let go of one that wasn't dd2d9: Windows' own `ddraw.dll`, loaded
+  and unloaded at every start of a game that had the loader without dd2d9. It reads the
+  file's exports first (mapped as an image, not loaded).
+- **The game's `GetProcAddress` calls cost less under gdifullscreen.** Each asked Windows
+  for the handles of every other graphics API's DLL until the game's first display change;
+  now not once that is decided, nor for a module already seen to be none of them.
+- **A lost Direct3D 9 device is reset on the thread that made it.** Direct3D 9 resets a
+  device only on the thread that created it: from any other, `Reset` fails with
+  `D3DERR_INVALIDCALL`. The game's thread and dd2d9's presenter both use the device, and
+  whichever came first after a loss (a mode change with `display=switch`, Alt+Tab) tried.
+  From the wrong one the reset failed and the device was made again, with every texture and
+  render target on it: the log's `Reset failed: 0x8876086c; making a new device`, each
+  time a game changed its resolution in its options. The other thread now leaves the reset
+  to the maker's, for up to 200 ms (logged). If the maker has ended, doesn't come in time,
+  or is neither the presenter's thread nor one that used the device in the last 200 ms
+  (Need for Speed III makes it on a thread that only sets the display up), the device is
+  made again at once on the thread that found it lost, which resets it from then on.
+- **Clearing a stencil buffer no longer writes the Z buffer's memory every time.** Direct3D's
+  `Clear` put the cleared stencil bits into the surface's memory at once (the depth too
+  where the GPU's can't be read back), so that a lock shows them: every word of the buffer,
+  each frame, 0.6 ms at 2560x1440 for a game that clears its stencil. A clear of the whole
+  buffer is now kept and written when the memory is next read or written (a lock, a blit, a
+  DC, a clear or depth fill of a part); several in a row count as one. What a lock shows is
+  the same.
+- **The log says which DirectDraw and which Direct3D the game runs on**: a line each time
+  the game is handed an interface newer than any before it, by the DirectX it came with,
+  such as `game.exe is running DirectDraw 5 (IDirectDrawSurface3)` and `game.exe is running
+  Direct3D 5 (IDirect3DDevice2)`. The last such line of each kind is the game's. (The
+  object gdifullscreen makes for itself isn't counted.)
+- **`mousemerge` reaches DirectInput 8.** It merged the buffered moves of a mouse read
+  through DirectInput 1 to 7 (`dinput.dll`); a game that calls `DirectInput8Create`
+  (`dinput8.dll`) gets the same: the same functions patched in `IDirectInput8`'s and
+  `IDirectInputDevice8`'s tables, its entries 20 bytes long. The log names it: `the game's
+  DirectInput 8 mouse`. A DirectInput of either kind made through COM (`CoCreateInstance`
+  and `Initialize`) is merged too.
+- **`mousemerge` reaches a DirectInput 7 mouse made with `CreateDeviceEx`.** Where one table
+  of functions serves `IDirectInput`, 2 and 7 (Wine's `dinput.dll`), it was patched for the
+  first of them, `CreateDevice` alone, and taken for done: a mouse made with
+  `IDirectInput7::CreateDeviceEx` went unmerged. And where the ANSI interface calls the
+  Unicode one through that table (Wine's again), the mouse was noted twice and a read came
+  back into dd2d9 from inside itself: noted once, and the inner read passed on.
+- **The log's settings show `drawtrace=on`** (it wasn't among them: a log grown to megabytes
+  by a forgotten `drawtrace=on` didn't say why).
+- One function says whether dd2d9 runs under Wine (three places asked `ntdll.dll`
+  themselves), and the crash logger's reads of the thread's block compile without warnings.
+- Tests: `tools/runtests.sh` runs the test programs under Wine, each in a folder of its own
+  with the `dd2d9.ini` it needs, and counts what passed and failed. `ddtest.cpp` and
+  `fmtprobe2.cpp` are split into files by subject (`ddtest_*.cpp` with `ddtest.h`,
+  `fmtprobe_*.cpp` with `fmtprobe2.h`), the checks and their order unchanged. gditest runs a
+  game of its own that looks Direct3D 9 up and switches the display: no mode of dd2d9's. Its
+  check of a window sized by someone else runs under Wine only. ddtest clears a Z buffer
+  with stencil several times, whole and in part, with a depth fill, and locks it only at the
+  end. `tools/runtests.sh` also runs ddtest and d3d7test with `dfshim.dll` in front of
+  Direct3D 9, as three other GPUs: DF24/DF16 depth textures instead of `INTZ`, no depth
+  texture at all, and no pixel shaders. For the last two, `dfshim.dll` takes its `DFSHIM`
+  environment variable (`nodepth`, `nops`), and d3d7test asks Direct3D 9 whether a Z buffer
+  can be read back before it expects that. `tools/runprobe.sh` runs fmtprobe with a build
+  and compares what it wrote with an earlier run's. `di8mouse` reads the mouse through
+  DirectInput 8 (or 7, or either made through COM) once a frame with a buffer of 16 entries,
+  as a game does: by hand with a real mouse, or `di8mouse auto`, which sends 3000 moves at
+  1000 a second and passes when they come merged, a few entries a frame with no overflow
+  (with `mousemerge=off` it shows the 15 entries a frame and the overflows). ddtest reads 64
+  moves through DirectInput 8 as it does through 7. The baseline of Wine's ddraw tests is
+  recorded again, from 1.11.3 (it dated from 1.1.0): `test_rt_caps` and the two
+  `test_get_caps` have passed since `SetRenderTarget` returns `DDERR_INVALIDCAPS`, and the
+  list of expected failures says so.
+
 ## 1.11.2
 - **The crash log finds a crash's cause where the stack was broken.** Mega Man X5 crashed as
   it switched to fullscreen on an AMD card: a return through a broken stack, which left the
@@ -207,8 +292,8 @@ so a later change doesn't undo it without knowing why.
 - **The hooks of overlay and capture tools are left alone.** dd2d9 answers the game's modules
   for Windows (the mode's sizes for the window and the cursor, `ram=`, `cpu=`, ...), and left
   out Windows' own modules and other graphics, sound and input wrappers. A tool's hook loaded
-  into the game was answered as the game: RivaTuner Statistics Server's `RTSSHooks.dll`, which
-  draws over the real screen, was given the game's sizes and cursor. Now left alone, by name:
+  into the game was answered as the game too, RivaTuner Statistics Server's `RTSSHooks.dll`
+  among them, though such a tool works on the real screen. Now left alone, by name:
   RivaTuner's and MSI Afterburner's, Steam's, Discord's, OBS's, Fraps's, Bandicam's, Origin's
   and Epic's overlays, and ReShade and Special K where injected under their own names. A mod's
   DLL in the game's folder is still answered as the game.

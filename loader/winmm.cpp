@@ -13,6 +13,7 @@
 // dd2d9's own start does. Nothing here if dd2d9 isn't there: winmm.dll only.
 #include "loader.h"
 
+#include <cstring>
 #include <cwchar>
 
 namespace {
@@ -51,6 +52,44 @@ HMODULE LoadNext(const wchar_t* folder) {
     return Join(path, MAX_PATH, sys, L"winmm.dll") ? LoadLibraryW(path) : nullptr;
 }
 
+// Whether the DLL file at `path` is dd2d9: a 32-bit image exporting DD2D9_GdiFullscreen. Read
+// from the file mapped as an image, without loading it: Windows' own ddraw.dll, or another
+// wrapper's, was loaded and let go again at every start of a game that had the loader but no
+// dd2d9 beside it.
+bool IsDd2d9(const wchar_t* path) {
+    const HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr);
+    CloseHandle(file);
+    if (!map) return false;
+    const auto* base = static_cast<const BYTE*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0));
+    CloseHandle(map);
+    if (!base) return false;
+    bool found = false;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 0x1000 &&
+        nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT) {
+        const DWORD size = nt->OptionalHeader.SizeOfImage;
+        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        // (Every offset checked against the image's size: the file is whatever is there.)
+        if (dir.VirtualAddress && dir.VirtualAddress < size && sizeof(IMAGE_EXPORT_DIRECTORY) <= size - dir.VirtualAddress) {
+            const auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+            const DWORD names = ed->AddressOfNames, count = ed->NumberOfNames;
+            static const char kName[] = "DD2D9_GdiFullscreen";
+            if (names < size && count <= (size - names) / sizeof(DWORD)) {
+                const auto* rva = reinterpret_cast<const DWORD*>(base + names);
+                for (DWORD i = 0; i < count && !found; i++)
+                    found = rva[i] < size && sizeof(kName) <= size - rva[i] &&
+                            !memcmp(base + rva[i], kName, sizeof(kName));
+            }
+        }
+    }
+    UnmapViewOfFile(base);
+    return found;
+}
+
 }  // namespace
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, void*) {
@@ -66,13 +105,15 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, void*) {
             GetProcAddress(next, e.name ? e.name : reinterpret_cast<LPCSTR>(static_cast<ULONG_PTR>(e.ordinal))));
     }
     // dd2d9, after the table above is filled: it imports winmm itself, which is this DLL. The
-    // ddraw.dll beside this one, else the one the system loads (a Wine prefix dd2d9 was
-    // installed in with install.sh); one that isn't dd2d9 (no DD2D9_GdiFullscreen) let go.
+    // ddraw.dll beside this one, else the one the system would load (a Wine prefix dd2d9 was
+    // installed in with install.sh); one that isn't dd2d9 (IsDd2d9) isn't loaded at all.
     wchar_t path[MAX_PATH];
     HMODULE dd = nullptr;
-    if (folder[0] && Join(path, MAX_PATH, folder, L"ddraw.dll") && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES)
-        dd = LoadLibraryW(path);
-    if (!dd) dd = LoadLibraryW(L"ddraw.dll");
+    if (folder[0] && Join(path, MAX_PATH, folder, L"ddraw.dll") && IsDd2d9(path)) dd = LoadLibraryW(path);
+    if (!dd) {
+        const DWORD n = SearchPathW(nullptr, L"ddraw.dll", nullptr, MAX_PATH, path, nullptr);
+        if (n && n < MAX_PATH && IsDd2d9(path)) dd = LoadLibraryW(path);
+    }
     if (dd) {
         if (FARPROC f = GetProcAddress(dd, "DD2D9_GdiFullscreen")) reinterpret_cast<void(WINAPI*)()>(f)();
         else FreeLibrary(dd);

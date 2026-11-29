@@ -103,7 +103,7 @@ const Dwm& DwmFunctions() {
     static const Dwm dwm = [] {
         Dwm r;
         if (g_config.vsync == kVSyncOff) return r;
-        if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) return r;
+        if (UnderWine()) return r;
         wchar_t path[MAX_PATH];
         const UINT n = GetSystemDirectoryW(path, MAX_PATH);
         if (!n || n >= MAX_PATH - 12) return r;
@@ -283,14 +283,52 @@ IDirect3DDevice9* Gpu::Ensure() {
                       static_cast<unsigned long>(caps.PixelShaderVersion & 0xFF), devW_, devH_);
         }
         immediateRefused_ = false;  // (a new device may present at once)
+        // Whose device it is: Direct3D 9 resets a device on the thread that made it only.
+        if (creator_) CloseHandle(creator_);
+        creatorId_ = GetCurrentThreadId();
+        creator_ = OpenThread(SYNCHRONIZE, FALSE, creatorId_);
+        creatorSeenAt_ = GetTickCount();
+        resetWaiting_ = false;
         generation_++;
         DeviceStateChanged();
         inScene_ = false;
         return dev_;
     }
+    const DWORD thread = GetCurrentThreadId();
+    if (thread == creatorId_) creatorSeenAt_ = GetTickCount();
     const HRESULT coop = dev_->TestCooperativeLevel();
+    if (coop != D3DERR_DEVICENOTRESET) resetWaiting_ = false;
     if (coop == D3DERR_DEVICELOST) return nullptr;  // until Windows gives it back
     if (coop == D3DERR_DEVICENOTRESET) {
+        // Reset is refused (D3DERR_INVALIDCALL) on any thread but the one that made the device,
+        // and the game's and the presenter's both come here. The other one leaves it to the
+        // maker for a moment, if the maker is the presenter's thread (which comes back even
+        // after the pause of a mode change) or has used the device lately. A maker that has
+        // ended, that doesn't draw (Need for Speed III makes its device on a thread that only
+        // sets the display up) or that doesn't come in time, and the device is made again,
+        // on this thread and now: it is this thread's to reset from then on.
+        if (thread != creatorId_) {
+            const DWORD now = GetTickCount();
+            const bool gone = !creator_ || WaitForSingleObject(creator_, 0) != WAIT_TIMEOUT;
+            const bool idle = !resetWaiting_ && creatorId_ != presenterId_ && now - creatorSeenAt_ >= kResetWaitMs;
+            if (!gone && !idle) {
+                if (!resetWaiting_) {
+                    resetWaiting_ = true;
+                    resetWaitingSince_ = now;
+                    DD2D9_LOG("device lost: left to the thread that made it (%04lx) to reset", static_cast<unsigned long>(creatorId_));
+                }
+                if (now - resetWaitingSince_ < kResetWaitMs) return nullptr;
+            }
+            DD2D9_LOG("device lost and the thread that made it (%04lx) %s; making a new one on this thread",
+                      static_cast<unsigned long>(creatorId_),
+                      gone ? "has ended" : idle ? "isn't drawing" : "hasn't reset it");
+            resetWaiting_ = false;
+            ReleaseResources();
+            dev_->Release();
+            dev_ = nullptr;
+            return Ensure();
+        }
+        resetWaiting_ = false;
         ReleaseResources();  // D3DPOOL_DEFAULT resources must go before a Reset
         D3DPRESENT_PARAMETERS pp = DeviceParams(DeviceWindow(), devW_, devH_);
         const HRESULT hr = dev_->Reset(&pp);
@@ -477,6 +515,10 @@ void Gpu::Release() {
     DropSwapChain();
     if (dev_) dev_->Release();
     dev_ = nullptr;
+    if (creator_) CloseHandle(creator_);
+    creator_ = nullptr;
+    creatorId_ = 0;
+    resetWaiting_ = false;
     if (d3d_) d3d_->Release();
     d3d_ = nullptr;
     if (window_) {

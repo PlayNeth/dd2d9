@@ -143,7 +143,7 @@ Set `log=1` in `dd2d9.ini` and start the game. `dd2d9.log` appears next to the g
 - **A second DirectDraw object takes exclusive mode over** from a first one that has lost activation, or whose window is gone or hidden.
 - **Each DirectDraw object in normal mode keeps its own display mode.** In `ddraw.dll` the display mode is one for all: a mode one object sets shows in the others' `GetDisplayMode` and makes their `TestCooperativeLevel` return `DDERR_WRONGMODE`. In dd2d9 only an exclusive object's mode is shown to the others.
 - **Alt+Tab's and Alt+Esc's key-up and a suspend request set the game aside only where a focus loss minimizes its window:** left as it is (`minimize=off`, i3 and sway, `DDSCL_NOWINDOWCHANGES`), it would stay set aside in front, with nothing to restore it from.
-- **A DirectInput mouse's buffered moves come merged** (`mousemerge=on`): `dinput.dll` gives one entry per move the mouse reported, a thousand or more a second today.
+- **A DirectInput mouse's buffered moves come merged** (`mousemerge=on`): `dinput.dll` and `dinput8.dll` give one entry per move the mouse reported, a thousand or more a second today.
 - **The process handles the display's scaling itself** (`dpiaware=on`): `ddraw.dll` left that to Windows, which on a scaled display tells the game a smaller screen and stretches its picture.
 - **Direct3D 3–6 checks what `d3dim.dll` used blindly:** unknown handles, a draw with no viewport, bad vertex types, execute-buffer offsets past the buffer and NULL pointers give errors instead of crashes.
 
@@ -179,7 +179,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 | `d3d9` | `system` (Windows' or the prefix's `d3d9.dll`, even when the game folder has DXVK's), `game` (the one the game loads) |
 | `fpslimit` | `0` (off); frames per second at most |
 | `gdifullscreen` | `auto`: on when dd2d9 was loaded by its `winmm.dll` or another wrapper that asks for it (a game that loads no `ddraw.dll`); `on`; `off`. A game with no DirectDraw object of its own that switches the display with `ChangeDisplaySettings` gets a display mode of dd2d9's own (always 32-bit), in exclusive mode on its window, and its GDI blits to that window are drawn into it; a switch back to the desktop's mode, or to none, ends it |
-| `mousemerge` | `on`: a DirectInput 1–7 mouse's buffered moves (`GetDeviceData`) merged, one entry per axis between two button changes, its buffer made 128 entries or more (a 1000–8000 Hz mouse made Need for Speed III stutter); `off`: as DirectInput gives them |
+| `mousemerge` | `on`: a DirectInput mouse's buffered moves (`GetDeviceData`; DirectInput 1–8) merged, one entry per axis between two button changes, its buffer made 128 entries or more (a 1000–8000 Hz mouse made Need for Speed III stutter); `off`: as DirectInput gives them |
 | `antialiasing` | `0` (off); `2`, `4` or `8` samples |
 | `antialias2d` | `off`: with `antialiasing`, 2D drawn through Direct3D (HUDs, menus: screen-aligned, the depth test off or always passing, no depth written) stays pixel-sharp; `on`: antialiased like the 3D |
 | `anisotropy` | `0` (off); `2`, `4`, `8` or `16`, on textures the game filters smoothly |
@@ -263,11 +263,11 @@ The output is `build/ddraw.dll`, statically linked, with no MinGW runtime to ins
 | `tests/` | The test programs below. |
 | `tests/wine/` | Runs Wine's own ddraw test suite against a build and compares it with a baseline (see its README). |
 | `re/` | Reverse-engineering notes (below). |
-| `tools/` | `ddtrace/`: a separate `ddraw.dll` that logs a game's DirectDraw and Direct3D calls in front of any `ddraw.dll` (Windows' own, dd2d9 or another wrapper), for comparing them call for call (see its README). |
+| `tools/` | `runtests.sh`: runs the test programs under Wine and counts their results (below). `runprobe.sh`: runs fmtprobe with a build and compares what it wrote with an earlier run's. `ddtrace/`: a separate `ddraw.dll` that logs a game's DirectDraw and Direct3D calls in front of any `ddraw.dll` (Windows' own, dd2d9 or another wrapper), for comparing them call for call (see its README). |
 
 ### Tests
 
-`build/ddtest.exe` writes its results to `ddtest.txt`:
+`build/ddtest.exe` (`tests/ddtest.cpp` and the `ddtest_*.cpp` files beside it) writes its results to `ddtest.txt`:
 - with no argument, pixel-exact checks of blits, keys and their ranges, conversion, GDI (`DDSCAPS_OWNDC` too), YUV surfaces, interface versions, palettes, object lifetimes, cooperative levels and activation, gamma ramps (and the gamma calibrator, with `fmtcal.dll` beside it and the registry writable), the modules the hooks reach (with `hooktool.dll` beside it), and an 8-bit texture Direct3D draws into;
 - `ddtest overlay` checks overlays (keys and their ranges, alpha, bob and field flips, colour controls on them and on the primary, the video port container) and `DDSCL_CREATEDEVICEWINDOW`'s window;
 - `ddtest fs8` runs a 640×480×8 exclusive-mode flip-chain animation and checks the pacing;
@@ -282,9 +282,11 @@ The output is `build/ddraw.dll`, statically linked, with no MinGW runtime to ins
 
 `build/d3d7test.exe [w h [bpp]] [3d] [gamma]` renders a Direct3D 7 triangle with DirectDraw fills and GDI text on top (`3d`: without), then flips; `gamma` sets an inverting gamma ramp. It writes `d3d7test.txt`.
 
-All checks pass under Wine 11 (wined3d, Xvfb).
+`build/di8mouse.exe` reads the mouse as a game does, through DirectInput 8 (`di8mouse 7`: DirectInput 7; `com`: made through COM) with a buffer of 16 entries read once a frame, and writes each second's entries, distance and overflows to `di8mouse.txt`: move a 1000 Hz mouse fast for its 10 seconds, with `mousemerge=on` and `off`, to see the difference. `di8mouse auto` needs no hand: it sends 3000 moves at 1000 a second itself and passes when they come merged.
 
-`build/dfshim.dll`, copied beside a test as `d3d9.dll` (with `d3d9=game`, and under Wine `WINEDLLOVERRIDES=d3d9=n,b`), is a Direct3D 9 without `INTZ` but with `DF24` and `DF16`, as older Radeons and Intel's GPUs have them: the system's, its `INTZ` hidden and those two made as `INTZ`. It adds the depth textures it made to `dfshim.txt`. `d3d7test` and `ddtest` pass through it (`d3d7test` at 16 and 32 bits, with antialiasing and `depth24=on` too).
+All checks pass under Wine 11 (wined3d, Xvfb). `tools/runtests.sh [build folder]` runs them all that way (ddtest's modes, d3d7test in 16 and 32 bits, gditest, shimtest, di8mouse), each in a fresh folder with the `dd2d9.ini` it needs, and prints each run's passes and failures; see the script's first lines for its settings. It then runs ddtest and d3d7test three more times behind `dfshim.dll` (next paragraph), for the paths of GPUs unlike the machine's own.
+
+`build/dfshim.dll`, copied beside a test as `d3d9.dll` (with `d3d9=game`, and under Wine `WINEDLLOVERRIDES=d3d9=n,b`), is a Direct3D 9 without `INTZ` but with `DF24` and `DF16`, as older Radeons and Intel's GPUs have them: the system's, its `INTZ` hidden and those two made as `INTZ`. It adds the depth textures it made to `dfshim.txt`. `d3d7test` and `ddtest` pass through it (`d3d7test` at 16 and 32 bits, with antialiasing and `depth24=on` too). With the `DFSHIM` environment variable set to `nodepth` it has no depth texture at all (no Z buffer DirectDraw can read back), and with `nops` no pixel shaders; both words together, separated by a comma, for both.
 
 `tests/wine/` runs Wine's own ddraw tests (expectations confirmed on Windows) against a build and compares the result with a baseline; see `tests/wine/README.md`.
 

@@ -636,8 +636,11 @@ bool DDraw::FitCover(HWND h, WINDOWPOS* wp) {
         // Smaller: the game going windowed, when it's the game's own change. One it didn't make
         // is the window manager's: i3 shrank Pajama Sam 2's window to 75x50 in the middle of
         // the screen (its smallest floating size) when the game's quit prompt came up, and the
-        // game stayed that small. Covered again, a few tries at most, as CheckCover.
-        if (GameSizingWindow()) return false;
+        // game stayed that small. Covered again, a few tries at most, as CheckCover. Under
+        // Wine only: on Windows nothing but the game sizes its window, and a change that comes
+        // from a Windows module on the game's behalf (MFC's, a runtime's: not through the
+        // game's own imports) is the game going windowed all the same.
+        if (!UnderWine() || GameSizingWindow()) return false;
         const DWORD now = GetTickCount();
         if (now - recoverStart_ > 2000) recoverCount_ = 0;
         recoverStart_ = now;

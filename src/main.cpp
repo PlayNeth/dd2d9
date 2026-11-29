@@ -9,10 +9,11 @@
 
 using namespace dd2d9;
 
-namespace {
+namespace dd2d9 {
 
+// (gdiscreen.cpp makes its own with this too: ownUse.)
 // guid: DDCREATE_HARDWAREONLY / DDCREATE_EMULATIONONLY limit the caps reported to one side.
-HRESULT CreateDDraw(REFIID riid, void** out, bool initialized, const GUID* guid = nullptr) {
+HRESULT CreateDDraw(REFIID riid, void** out, bool initialized, const GUID* guid, bool ownUse) {
     InstallCompatHooks(false);
     if (initialized) ReadPrintScreenSetting();  // (Initialize reads it for the class factory's)
     DDraw* dd;
@@ -22,6 +23,7 @@ HRESULT CreateDDraw(REFIID riid, void** out, bool initialized, const GUID* guid 
         return DDERR_OUTOFMEMORY;
     }
     dd->initialized = initialized;
+    dd->ownUse = ownUse;
     // Direct3D 7 (not 1-6) belongs to DirectDrawCreateEx's objects; the class factory's are
     // decided by the interface Initialize is called on (DDraw::Initialize).
     dd->dd7 = IsEqualGUID(riid, IID_IDirectDraw7);
@@ -35,6 +37,10 @@ HRESULT CreateDDraw(REFIID riid, void** out, bool initialized, const GUID* guid 
     }
     return hr;
 }
+
+}  // namespace dd2d9
+
+namespace {
 
 class ClassFactory final : public IClassFactory {
 public:
@@ -71,7 +77,7 @@ public:
             c->Release();
             return hr;
         }
-        return CreateDDraw(r, out, false);
+        return CreateDDraw(r, out, false, nullptr, false);
     }
     STDMETHOD(LockServer)(WINBOOL) override { return S_OK; }
 
@@ -114,7 +120,7 @@ HRESULT WINAPI DD2D9_DirectDrawCreate(GUID* guid, LPDIRECTDRAW* out, IUnknown* o
     DD2D9_LOG("DirectDrawCreate(%p)", static_cast<void*>(guid));
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!out) return DDERR_INVALIDPARAMS;
-    return CreateDDraw(IID_IDirectDraw, reinterpret_cast<void**>(out), true, guid);
+    return CreateDDraw(IID_IDirectDraw, reinterpret_cast<void**>(out), true, guid, false);
 }
 
 HRESULT WINAPI DD2D9_DirectDrawCreateEx(GUID* guid, LPVOID* out, REFIID riid, IUnknown* outer) {
@@ -122,7 +128,7 @@ HRESULT WINAPI DD2D9_DirectDrawCreateEx(GUID* guid, LPVOID* out, REFIID riid, IU
     if (outer) return CLASS_E_NOAGGREGATION;
     if (!IsEqualGUID(riid, IID_IDirectDraw7)) return DDERR_INVALIDPARAMS;
     if (!out) return DDERR_INVALIDPARAMS;
-    return CreateDDraw(riid, out, true, guid);
+    return CreateDDraw(riid, out, true, guid, false);
 }
 
 HRESULT WINAPI DD2D9_DirectDrawCreateClipper(DWORD flags, LPDIRECTDRAWCLIPPER* out, IUnknown* outer) {

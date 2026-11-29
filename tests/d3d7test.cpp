@@ -43,6 +43,28 @@ static bool GpuResolvesDepth() {
     return has;
 }
 
+// Whether dd2d9 can read a 16-bit Z buffer back from this GPU, asked of Direct3D 9 the same
+// way: a depth texture to make it as (INTZ, or DF16) and pixel shaders 2.0 to read it with.
+// Not so with dfshim.dll's "nodepth" and "nops" in front (and on a GPU that old).
+static bool GpuReadsDepth16() {
+    HMODULE m = LoadLibraryA("d3d9.dll");
+    using Create = void*(WINAPI*)(UINT);
+    const auto create = m ? reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(m, "Direct3DCreate9"))) : nullptr;
+    void* d3d = create ? create(32) : nullptr;  // (D3D_SDK_VERSION)
+    if (!d3d) return false;
+    void** vt = *static_cast<void***>(d3d);
+    using Check = HRESULT(WINAPI*)(void*, UINT, DWORD, DWORD, DWORD, DWORD, DWORD);
+    using Caps = HRESULT(WINAPI*)(void*, UINT, DWORD, void*);
+    const auto check = reinterpret_cast<Check>(vt[10]);
+    // (Adapter 0, HAL, X8R8G8B8, as depth-stencil textures.)
+    const bool texture = SUCCEEDED(check(d3d, 0, 1, 22, 2, 3, MAKEFOURCC('I', 'N', 'T', 'Z'))) ||
+                         SUCCEEDED(check(d3d, 0, 1, 22, 2, 3, MAKEFOURCC('D', 'F', '1', '6')));
+    DWORD caps[76] = {};  // D3DCAPS9: 304 bytes, PixelShaderVersion at 204
+    const bool shaders = SUCCEEDED(reinterpret_cast<Caps>(vt[14])(d3d, 0, 1, caps)) && (caps[51] & 0xFFFF) >= 0x0200;
+    reinterpret_cast<ULONG(WINAPI*)(void*)>(vt[2])(d3d);
+    return texture && shaders;
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) PostQuitMessage(0);
     return DefWindowProcA(h, m, w, l);
@@ -1204,7 +1226,7 @@ static int Run(int w, int h, int bpp) {
                 char za[16] = "";
                 GetPrivateProfileStringA("dd2d9", "zaccess", "on", za, sizeof(za), ".\\dd2d9.ini");
                 const bool antialiased = GetPrivateProfileIntA("dd2d9", "antialiasing", 0, ".\\dd2d9.ini") >= 2;
-                const bool readable = (!antialiased || GpuResolvesDepth()) &&
+                const bool readable = GpuReadsDepth16() && (!antialiased || GpuResolvesDepth()) &&
                                       !(!_stricmp(za, "off") || !strcmp(za, "0") || !_stricmp(za, "false") || !_stricmp(za, "no"));
                 DDSURFACEDESC2 l = {};
                 l.dwSize = sizeof(l);
@@ -1225,7 +1247,7 @@ static int Run(int w, int h, int bpp) {
                 CHECK(ok || !readable,
                       "Z buffer through DirectDraw%s: 8x8 locks read %d and %d, written 0 blocks 0x%06lx (beside 0x%06lx), whole "
                       "lock reads %d, %d, %d",
-                      readable ? "" : " (not readable here: antialiasing without RESZ, or zaccess=off)", zq, zc, blocked, passed, wq,
+                      readable ? "" : " (not readable here: no depth texture or pixel shaders, antialiasing without RESZ, or zaccess=off)", zq, zc, blocked, passed, wq,
                       wf, wz);
             }
             // A 2D label drawn with the depth test passing always but writing depth, then a

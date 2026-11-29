@@ -1,4 +1,4 @@
-// fmtprobe's two parts (fmtprobe.cpp, fmtprobe2.cpp).
+// fmtprobe's two parts (fmtprobe.cpp; fmtprobe2.cpp and the files beside it, see fmtprobe2.h).
 #pragma once
 #include <windows.h>
 

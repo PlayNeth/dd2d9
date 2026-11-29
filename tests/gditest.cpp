@@ -79,9 +79,42 @@ void* RealExport(HMODULE m, const char* name) {
     return nullptr;
 }
 
+// "gditest otherapi": a game that draws with Direct3D 9 (it looks Direct3DCreate9 up, as a game
+// loading d3d9.dll itself does) and switches the display with ChangeDisplaySettings: dd2d9's
+// GDI mode isn't for it, and the change goes on to Windows. Exits 0 when the screen it is told
+// of afterwards is still the real one (whatever Windows answered), 1 when dd2d9 showed its mode.
+int OtherApiGame(HINSTANCE inst) {
+    timeGetTime();
+    const int realW = GetSystemMetrics(SM_CXSCREEN);
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = Proc;
+    wc.hInstance = inst;
+    wc.lpszClassName = "dd2d9gditest9";
+    RegisterClassA(&wc);
+    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "gditest", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, nullptr, nullptr,
+                                inst, nullptr);
+    Pump(100);
+    const HMODULE d3d9 = LoadLibraryA("d3d9.dll");
+    if (!d3d9 || !GetProcAddress(d3d9, "Direct3DCreate9")) return 3;
+    using CdsFn = LONG(WINAPI*)(DEVMODEA*, DWORD);
+    const auto cds = reinterpret_cast<CdsFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("USER32.DLL"), "ChangeDisplaySettingsA")));
+    DEVMODEA dm = {};
+    dm.dmSize = sizeof(dm);
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    dm.dmPelsWidth = 640;
+    dm.dmPelsHeight = 480;
+    const LONG r = cds ? cds(&dm, 0) : -100;
+    Pump(200);
+    const bool shown = r == DISP_CHANGE_SUCCESSFUL && GetSystemMetrics(SM_CXSCREEN) == 640 && realW != 640;
+    if (r == DISP_CHANGE_SUCCESSFUL) cds(nullptr, 0);
+    DestroyWindow(hwnd);
+    return shown ? 1 : 0;
+}
+
 }  // namespace
 
-int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
+    if (cmd && strstr(cmd, "otherapi")) return OtherApiGame(inst);
     g_out = fopen("gditest.txt", "w");
     if (!g_out) return 2;
     timeGetTime();  // (winmm imported, as the game does)
@@ -245,8 +278,13 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     // The window manager shrinking the window (i3 floated Pajama Sam 2's to 75x50, its smallest
     // floating size, when the game's quit prompt came up): user32's own SetWindowPos, not
     // through the game's imports. The window covers the screen again; the picture is still there.
-    if (const auto real = reinterpret_cast<BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT)>(
-            RealExport(GetModuleHandleA("user32.dll"), "SetWindowPos"))) {
+    // (Under Wine: on Windows a window sized smaller while fullscreen is the game going windowed,
+    // whoever's call it came through.)
+    const bool wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
+    if (!wine) fprintf(g_out, "SKIP sized by someone else than the game: a window manager's doing, under Wine only\n");
+    if (const auto real = wine ? reinterpret_cast<BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT)>(
+                                     RealExport(GetModuleHandleA("user32.dll"), "SetWindowPos"))
+                               : nullptr) {
         real(hwnd, nullptr, (realW - 75) / 2, (realH - 50) / 2, 75, 50, SWP_NOZORDER | SWP_NOACTIVATE);
         Pump(300);
         const COLORREF after = at(160, 240);
@@ -299,6 +337,27 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         Check(hr == 0, line);
         reinterpret_cast<CoopFn>(vt(dd)[20])(dd, hwnd, DDSCL_NORMAL_);
         reinterpret_cast<ReleaseFn>(vt(dd)[2])(dd);
+    }
+
+    // A game of another graphics API, in a process of its own (see OtherApiGame).
+    {
+        char exe[MAX_PATH + 16];
+        GetModuleFileNameA(nullptr, exe + 1, MAX_PATH);
+        exe[0] = '"';
+        strcat(exe, "\" otherapi");
+        STARTUPINFOA si = {};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi = {};
+        DWORD code = 99;
+        if (CreateProcessA(nullptr, exe, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 30000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        snprintf(line, sizeof(line), "a game that looked Direct3D 9 up: its display change left to Windows, no mode of dd2d9's (%lu)",
+                 code);
+        Check(code == 0, line);
     }
 
     DestroyWindow(hwnd);

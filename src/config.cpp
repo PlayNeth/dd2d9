@@ -415,6 +415,11 @@ void LoadConfig(HMODULE self) {
     }
 }
 
+bool UnderWine() {
+    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    return wine;
+}
+
 bool LoadedBehindWrapper() {
     return _wcsicmp(BaseName(g_dllPath).c_str(), L"ddraw.dll") != 0;
 }

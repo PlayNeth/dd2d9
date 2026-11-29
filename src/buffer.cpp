@@ -1,5 +1,6 @@
 // Surface memory (Buffer) and the DCs GetDC puts on it.
 #include "objects.h"
+#include "convert.h"
 #include "gpures.h"
 
 #include <new>
@@ -96,6 +97,30 @@ Buffer* Buffer::Create(int w, int h, const Format& f) {
     b->bits = b->base + before;
     b->ownsMemory = true;
     return b;
+}
+
+void Buffer::MaskFill(const RECT& r, DWORD keep, DWORD value) {
+    if (!bits) return;
+    const DWORD bytes = fmt.Bytes();
+    const size_t count = size_t(r.right - r.left);
+    for (LONG y = r.top; y < r.bottom; y++) {
+        uint8_t* px = Row(y) + size_t(r.left) * bytes;
+        if (bytes == 4) {  // (the usual Z buffers: 24 bits with 8 of stencil)
+            auto* q = reinterpret_cast<uint32_t*>(px);
+            for (size_t x = 0; x < count; x++) q[x] = (q[x] & keep) | value;
+        } else if (bytes == 2) {
+            auto* q = reinterpret_cast<uint16_t*>(px);
+            const uint16_t k = uint16_t(keep), v = uint16_t(value);
+            for (size_t x = 0; x < count; x++) q[x] = uint16_t((q[x] & k) | v);
+        } else {
+            for (size_t x = 0; x < count; x++, px += bytes) WritePixel(px, bytes, (ReadPixel(px, bytes) & keep) | value);
+        }
+    }
+}
+
+void Buffer::ApplyClear() {
+    clearPending = false;
+    MaskFill(RECT{0, 0, w, h}, clearKeep, clearBits);
 }
 
 Buffer* Buffer::CreateLayout(int w, int h, const Format& f) {

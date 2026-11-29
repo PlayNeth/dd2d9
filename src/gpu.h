@@ -95,6 +95,10 @@ public:
     // nullptr while it is lost or can't be created. Lock held.
     IDirect3DDevice9* Ensure();
     // The game's window: the device's window when it is made (see Ensure). Any thread.
+    // The calling thread is the presenter's: one that comes back for the device as long as
+    // it lives, even after a pause (a mode change), so a lost device made on it is left to
+    // it to reset (Ensure). Lock held.
+    void PresenterThreadHere() { presenterId_ = GetCurrentThreadId(); }
     void SetWindowHint(HWND h) { InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&hint_), h); }
     // The device as it is, not made, reset or checked (it may be lost): for calls that must
     // not reset it. Lock held.
@@ -180,6 +184,15 @@ private:
     bool drew_ = false;
     bool failed_ = false;  // creation failed: not retried every frame
     DWORD failedAt_ = 0;
+    // The thread that made the device (the only one Direct3D 9 lets reset it), and since when
+    // another thread has been waiting for it to (Ensure).
+    DWORD creatorId_ = 0;
+    HANDLE creator_ = nullptr;
+    DWORD creatorSeenAt_ = 0;  // when that thread last asked for the device
+    DWORD presenterId_ = 0;    // (PresenterThreadHere)
+    bool resetWaiting_ = false;
+    DWORD resetWaitingSince_ = 0;
+    static constexpr DWORD kResetWaitMs = 200;
 };
 
 // Holds a Gpu's lock for a scope.

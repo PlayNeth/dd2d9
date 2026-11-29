@@ -140,6 +140,9 @@ HRESULT Surface::QueryInterface(REFIID r, void** out, int version) {
     else if (IsEqualGUID(r, IID_IDirectDrawSurface7)) v = 7;
     if (v) {
         DD2D9_TRACE("QueryInterface %p -> IDirectDrawSurface v%d", static_cast<void*>(this), v);
+        // (IDirectDrawSurface3 came with DirectX 5, whose IDirectDraw is still the second.)
+        static const char* const kNames[] = {"IDirectDrawSurface2", "IDirectDrawSurface3", "IDirectDrawSurface4", "IDirectDrawSurface7"};
+        if (v >= 2 && !(dd && dd->ownUse)) NoteInterface(false, v == 2 ? 2 : v == 3 ? 5 : v == 4 ? 6 : 7, kNames[v == 7 ? 3 : v - 2]);
         AddRef(SlotFor(v));
         *out = Iface(v);
         return S_OK;
@@ -676,6 +679,7 @@ HRESULT Surface::FreePrivateData(REFGUID tag) {
 }
 
 void Surface::CpuAccess(bool write, const RECT* area) {
+    buf->FlushClear();  // a Z buffer's clear by Direct3D still to come
     if (dcKept) SyncKeptDc();  // GDI's drawing on an OWNDC surface's DC in the memory first
     if (buf->gpu) GpuCpuAccess(this, write, area);  // reads back what Direct3D drew, if newer
     else if (write) buf->MarkGpuStale(area);
