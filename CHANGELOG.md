@@ -3,6 +3,45 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.11.4
+- **A lost device isn't waited for at a game's start.** A thread that finds the Direct3D 9
+  device lost leaves its reset to the thread that made it (1.11.3) if that thread used the
+  device in the last 200 ms. A thread that only sets the display up, as Need for Speed
+  III's, had made the device a moment before its first loss: it was waited for, 200 ms at
+  each start, and never came. The wait is now for a thread that has drawn with the device
+  (or the presenter's); any other, and the device is made again at once.
+- **The log's `module:` line gives the DLL's size and CRC-32** (`1629696 bytes, crc
+  ef579009`, as `crc32` and zip tools print it): two builds of one version are told apart
+  by it.
+- **A 32-bit render target without alpha reads back with its spare byte set on every
+  Direct3D 9.** A hardware device leaves that byte set on XP, and dd2d9 handed the game the
+  GPU's copy as it came, which most drivers return that way. DXVK returns the alpha that was
+  cleared or drawn into it (a target cleared to 0x40c02010 read back as that, not
+  0xffc02010): the byte is now set as the rows are copied back (d3d7test on DXVK).
+- **A game DLL that releases DirectDraw as it is unloaded no longer waits 3 seconds on
+  DXVK.** The presenter's thread releases the Direct3D 9 device as it stops, and DXVK waits
+  there for threads of its own to end, which they can't while the unloading thread holds
+  the loader lock: dd2d9 waited its whole 3 seconds for the presenter at every such unload.
+  Inside a `DllMain` it now waits half a second (Direct3D 9s that don't wait for threads
+  are done in a few milliseconds); the presenter finishes once the lock is free, as it did
+  after the 3 seconds (ddtest's lifetime check on DXVK).
+- Tests: `dfshim.dll` loses its Direct3D 9 devices when told to and refuses a `Reset` on
+  another thread than the device's, as Windows does and Wine doesn't; `losstest loss` loses
+  the device under games that use their threads in different ways (one thread; set up on a
+  thread that never draws, lost before the first frame and later; that thread changing the
+  mode; a game that only blits). 1.11.2 fails two of its checks with the refused resets
+  that were seen on Windows, 1.11.3 one with its 200 ms wait.
+- Tests: `losstest threads` (four threads at DirectDraw at once while another draws and
+  flips, also with the device lost on the way) and `losstest cpus N` (the processors a
+  program is told of with `cpus=`, where its threads really run, and that Direct3D's, the
+  sound's and dd2d9's own threads are left on every processor).
+- Tests: `tools/runtests.sh` runs those (the lost-device and thread tests on one processor
+  too), and takes `D3D9DLL=` (the tests on another Direct3D 9: DXVK) and `DPI=` (at a
+  scaling: 144 for 150%). `tests/wine/run.py --retry` runs a sub-test that came out worse
+  than the baseline again. `tools/github-tests.yml` is a GitHub Actions workflow for the
+  build and `runtests.sh`, to be copied to `.github/workflows/`.
+- Tests: `di8mouse` writes its last second's line too (10 seconds gave 9 lines).
+
 ## 1.11.3
 - **gdifullscreen makes way for Direct3D 9 and later, and Vulkan.** Another wrapper (reAL)
   brings dd2d9 into games of any kind, and gdifullscreen stood aside only for OpenGL, Glide

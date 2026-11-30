@@ -8,6 +8,13 @@
 // The DFSHIM environment variable makes it other GPUs, for dd2d9's other paths (words
 // separated by commas): "nodepth", no DF24 or DF16 either (no Z buffer DirectDraw can read
 // back); "nops", no pixel shaders (the caps say version 0.0 and CreatePixelShader fails).
+//
+// It also loses devices, as Windows does at a mode change or Alt+Tab and Wine never does:
+// DfshimLose(1) makes every device lost (TestCooperativeLevel and Present answer
+// D3DERR_DEVICELOST), DfshimLose(2) makes them ready for a reset (D3DERR_DEVICENOTRESET)
+// until Reset, and Reset is refused with D3DERR_INVALIDCALL on any thread but the one that
+// made the device, as Windows refuses it. DfshimCounts gives what happened since the last
+// DfshimLose(0): tests/losstest.cpp.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d9.h>
@@ -27,6 +34,8 @@ constexpr D3DFORMAT kDf16 = D3DFORMAT(MAKEFOURCC('D', 'F', '1', '6'));
 // IDirect3DDevice9's CreateTexture.
 constexpr int kCheckDeviceFormat = 10, kGetDeviceCaps = 14, kCreateDevice = 16, kCreateTexture = 23;
 constexpr int kDeviceGetDeviceCaps = 7, kCreatePixelShader = 106;
+constexpr int kRelease = 2, kTestCooperativeLevel = 3, kCreateAdditionalSwapChain = 13, kReset = 16, kPresent = 17;
+constexpr int kSwapChainPresent = 3;
 bool g_noDepth, g_noShaders;  // DFSHIM
 
 using CheckFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT);
@@ -87,6 +96,103 @@ HRESULT WINAPI CreateTexture(IDirect3DDevice9* d, UINT w, UINT h, UINT levels, D
     return g_createTexture(d, w, h, levels, usage, f, pool, out, shared);
 }
 
+// ---- lost devices (see the top). The devices alive, each with the thread that made it and
+// where it stands: 0 working, 1 lost, 2 to be reset.
+struct Device {
+    IDirect3DDevice9* dev;
+    DWORD thread;
+    int state;
+};
+CRITICAL_SECTION g_cs;
+Device g_devices[8];
+struct Counts {  // (DfshimCounts' answer, as tests/losstest.cpp declares it)
+    LONG devicesMade, resets, resetsRefused, resetsFailed;
+    LONG waitMs;  // from the first "to be reset" answer to the Reset or the next CreateDevice (-1: neither yet)
+} g_counts;
+DWORD g_askedAt;  // (that first answer; 0: none since DfshimLose(2))
+
+using TestFn = HRESULT(WINAPI*)(IDirect3DDevice9*);
+using ResetFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using PresentFn = HRESULT(WINAPI*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+using ReleaseFn = ULONG(WINAPI*)(IUnknown*);
+using CreateSwapFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*, IDirect3DSwapChain9**);
+using SwapPresentFn = HRESULT(WINAPI*)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
+TestFn g_test;
+ResetFn g_reset;
+PresentFn g_present;
+ReleaseFn g_release;
+CreateSwapFn g_createSwap;
+SwapPresentFn g_swapPresent;
+
+Device* Find(IDirect3DDevice9* d) {  // (g_cs held)
+    for (Device& e : g_devices)
+        if (e.dev == d) return &e;
+    return nullptr;
+}
+
+void Waited() {  // (g_cs held) the answer to "to be reset" has come: a Reset, or a new device
+    if (g_askedAt && g_counts.waitMs < 0) g_counts.waitMs = LONG(GetTickCount() - g_askedAt);
+}
+
+int StateOf(IDirect3DDevice9* d) {
+    EnterCriticalSection(&g_cs);
+    Device* e = Find(d);
+    const int state = e ? e->state : 0;
+    if (state == 2 && !g_askedAt) g_askedAt = GetTickCount() | 1;
+    LeaveCriticalSection(&g_cs);
+    return state;
+}
+
+HRESULT WINAPI TestCooperativeLevel(IDirect3DDevice9* d) {
+    const int state = StateOf(d);
+    return state == 1 ? D3DERR_DEVICELOST : state == 2 ? D3DERR_DEVICENOTRESET : g_test(d);
+}
+
+HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
+    EnterCriticalSection(&g_cs);
+    Device* e = Find(d);
+    const bool wrongThread = e && e->thread != GetCurrentThreadId();
+    if (wrongThread) InterlockedIncrement(&g_counts.resetsRefused);
+    else Waited();
+    LeaveCriticalSection(&g_cs);
+    if (wrongThread) return D3DERR_INVALIDCALL;
+    const HRESULT hr = g_reset(d, pp);
+    EnterCriticalSection(&g_cs);
+    e = Find(d);
+    if (SUCCEEDED(hr)) {
+        g_counts.resets++;
+        if (e) e->state = 0;
+    } else {
+        g_counts.resetsFailed++;
+    }
+    LeaveCriticalSection(&g_cs);
+    return hr;
+}
+
+HRESULT WINAPI Present(IDirect3DDevice9* d, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty) {
+    return StateOf(d) ? D3DERR_DEVICELOST : g_present(d, src, dst, h, dirty);
+}
+
+HRESULT WINAPI SwapPresent(IDirect3DSwapChain9* s, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty, DWORD flags) {
+    IDirect3DDevice9* d = nullptr;
+    int state = 0;
+    if (SUCCEEDED(s->GetDevice(&d)) && d) {
+        state = StateOf(d);
+        g_release(d);
+    }
+    return state ? D3DERR_DEVICELOST : g_swapPresent(s, src, dst, h, dirty, flags);
+}
+
+ULONG WINAPI DeviceRelease(IUnknown* d) {
+    const ULONG left = g_release(d);
+    if (!left) {
+        EnterCriticalSection(&g_cs);
+        if (Device* e = Find(reinterpret_cast<IDirect3DDevice9*>(d))) *e = Device{};
+        LeaveCriticalSection(&g_cs);
+    }
+    return left;
+}
+
 // A vtable entry replaced (once: the vtable is shared by the objects of its kind).
 template <typename Fn>
 void Patch(void* object, int slot, Fn fn, Fn* old) {
@@ -99,10 +205,32 @@ void Patch(void* object, int slot, Fn fn, Fn* old) {
     VirtualProtect(entry, sizeof(void*), prot, &prot);
 }
 
+HRESULT WINAPI CreateSwapChain(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp, IDirect3DSwapChain9** out) {
+    const HRESULT hr = g_createSwap(d, pp, out);
+    if (SUCCEEDED(hr) && out && *out) Patch(*out, kSwapChainPresent, &SwapPresent, &g_swapPresent);
+    return hr;
+}
+
 HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                             D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
+    EnterCriticalSection(&g_cs);
+    Waited();
+    LeaveCriticalSection(&g_cs);
     const HRESULT hr = g_createDevice(d, adapter, type, focus, flags, pp, out);
     if (SUCCEEDED(hr)) {
+        Patch(*out, kTestCooperativeLevel, &TestCooperativeLevel, &g_test);
+        Patch(*out, kReset, &Reset, &g_reset);
+        Patch(*out, kPresent, &Present, &g_present);
+        Patch(*out, kCreateAdditionalSwapChain, &CreateSwapChain, &g_createSwap);
+        Patch(reinterpret_cast<IUnknown*>(*out), kRelease, &DeviceRelease, &g_release);
+        EnterCriticalSection(&g_cs);
+        g_counts.devicesMade++;
+        for (Device& e : g_devices)
+            if (!e.dev) {
+                e = Device{*out, GetCurrentThreadId(), 0};
+                break;
+            }
+        LeaveCriticalSection(&g_cs);
         Patch(*out, kCreateTexture, &CreateTexture, &g_createTexture);
         if (g_noShaders) {
             Patch(*out, kDeviceGetDeviceCaps, &DeviceGetDeviceCaps, &g_deviceCaps);
@@ -115,6 +243,8 @@ HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND f
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
     if (reason == DLL_PROCESS_ATTACH) {
+        InitializeCriticalSection(&g_cs);
+        g_counts.waitMs = -1;
         GetModuleFileNameA(inst, g_dir, MAX_PATH);
         if (char* slash = strrchr(g_dir, '\\')) slash[1] = 0;
         char mode[64] = "";
@@ -131,6 +261,28 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         }
     }
     return TRUE;
+}
+
+// stage 1: every device lost; 2: to be reset; 0: the counts start again (the devices stay as
+// they are).
+extern "C" __declspec(dllexport) void WINAPI DfshimLose(int stage) {
+    EnterCriticalSection(&g_cs);
+    if (stage == 0) {
+        g_counts = Counts{};
+        g_counts.waitMs = -1;
+        g_askedAt = 0;
+    } else {
+        if (stage == 2) g_askedAt = 0, g_counts.waitMs = -1;
+        for (Device& e : g_devices)
+            if (e.dev) e.state = stage;
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+extern "C" __declspec(dllexport) void WINAPI DfshimCounts(void* out) {
+    EnterCriticalSection(&g_cs);
+    memcpy(out, &g_counts, sizeof(g_counts));
+    LeaveCriticalSection(&g_cs);
 }
 
 extern "C" __declspec(dllexport) IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {

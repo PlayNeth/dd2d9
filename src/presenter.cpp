@@ -142,7 +142,11 @@ bool Presenter::Stop() {
     // The thread releases the device on its way out, and D3D9 may then send
     // messages to the game window, possibly owned by this thread.
     // (Or for its end: at the process's exit the thread is gone already, with nothing set.)
-    const bool stopped = WaitPumping(thread_, 3000, threadHold_ ? doneEvent_ : nullptr);
+    // Under the loader lock (a game DLL releasing DirectDraw as it is unloaded) a Direct3D 9
+    // that waits for threads of its own to end as its device is released can't finish until
+    // this thread is out of the lock (DXVK: the whole 3 s went by at every such unload). One
+    // that doesn't is done in well under the half second waited there.
+    const bool stopped = WaitPumping(thread_, HoldsLoaderLock() ? 500 : 3000, threadHold_ ? doneEvent_ : nullptr);
     if (!stopped) DD2D9_LOG("presenter thread did not stop in time; keeping its objects alive");
     CloseHandle(thread_);
     thread_ = nullptr;

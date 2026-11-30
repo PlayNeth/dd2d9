@@ -1,6 +1,8 @@
 // The global locks, work deferred until g_lock is released, writable interface tables.
 #include "common.h"
 
+#include <winternl.h>
+
 #include <vector>
 
 namespace dd2d9 {
@@ -30,6 +32,17 @@ bool WaitPumping(HANDLE h, DWORD timeoutMs, HANDLE other) {
         PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);  // dispatches the sent messages
     }
 }
+
+// Whether this thread holds the loader lock (it is in some DLL's DllMain): the PEB's
+// LoaderLock, a critical section, names its owner. No thread can start or end meanwhile.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"  // mingw's NtCurrentTeb reads fs:[0x18]
+bool HoldsLoaderLock() {
+    const auto* peb = reinterpret_cast<const BYTE*>(NtCurrentTeb()->ProcessEnvironmentBlock);
+    const RTL_CRITICAL_SECTION* lock = *reinterpret_cast<RTL_CRITICAL_SECTION* const*>(peb + (sizeof(void*) == 4 ? 0xA0 : 0x110));
+    return lock && lock->OwningThread == reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentThreadId()));
+}
+#pragma GCC diagnostic pop
 
 volatile LONG g_deferredCount = 0;
 

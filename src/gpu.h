@@ -99,6 +99,11 @@ public:
     // it lives, even after a pause (a mode change), so a lost device made on it is left to
     // it to reset (Ensure). Lock held.
     void PresenterThreadHere() { presenterId_ = GetCurrentThreadId(); }
+    // The calling thread drew primitives with the device (GpuContext::Draw): if it is the
+    // one that made the device, it is a thread that comes back for it (Ensure). Lock held.
+    void NoteDraw() {
+        if (!creatorDrew_ && GetCurrentThreadId() == creatorId_) creatorDrew_ = true;
+    }
     void SetWindowHint(HWND h) { InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&hint_), h); }
     // The device as it is, not made, reset or checked (it may be lost): for calls that must
     // not reset it. Lock held.
@@ -189,6 +194,7 @@ private:
     DWORD creatorId_ = 0;
     HANDLE creator_ = nullptr;
     DWORD creatorSeenAt_ = 0;  // when that thread last asked for the device
+    bool creatorDrew_ = false;  // it has drawn with it (NoteDraw)
     DWORD presenterId_ = 0;    // (PresenterThreadHere)
     bool resetWaiting_ = false;
     DWORD resetWaitingSince_ = 0;

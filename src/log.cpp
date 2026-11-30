@@ -25,6 +25,30 @@ static void DebugMsg(const std::wstring& msg) {
     OutputDebugStringW((L"dd2d9: " + msg + L"\n").c_str());
 }
 
+// The CRC-32 (zlib's, PKZIP's) of a file, and its size; 0 and no size when it can't be read.
+static DWORD FileCrc(const std::wstring& path, DWORD* size) {
+    *size = 0;
+    const HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD table[256];
+    for (DWORD i = 0; i < 256; i++) {
+        DWORD c = i;
+        for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        table[i] = c;
+    }
+    DWORD crc = 0xFFFFFFFFu, total = 0, got = 0;
+    static BYTE buf[1 << 16];  // (LogInit runs once)
+    bool ok = true;
+    while ((ok = ReadFile(f, buf, sizeof(buf), &got, nullptr) != 0) && got) {
+        for (DWORD i = 0; i < got; i++) crc = table[(crc ^ buf[i]) & 0xFF] ^ (crc >> 8);
+        total += got;
+    }
+    CloseHandle(f);
+    if (!ok) return 0;
+    *size = total;
+    return ~crc;
+}
+
 void LogInit() {
     InitializeCriticalSection(&g_logLock);
     std::wstring found = g_iniLoaded.empty() ? L"no dd2d9.ini found" : L"config: " + g_iniLoaded.back();
@@ -74,7 +98,12 @@ void LogInit() {
     static const char* kStretch[] = {"aspect", "fill", "integer"};
     Log(1, "dd2d9 " DD2D9_VERSION);
     Log(1, "process: %s", Utf8(ModulePath(nullptr)).c_str());
-    Log(1, "module:  %s", Utf8(g_dllPath).c_str());
+    // (Its size and CRC-32, as `crc32` and zip tools print it: which build a log is of, two of
+    // one version apart. With the log on only: the file is read for it.)
+    DWORD size = 0;
+    const DWORD crc = g_logLevel >= 1 ? FileCrc(g_dllPath, &size) : 0;
+    if (size) Log(1, "module:  %s (%lu bytes, crc %08lx)", Utf8(g_dllPath).c_str(), size, crc);
+    else Log(1, "module:  %s", Utf8(g_dllPath).c_str());
     if (g_iniLoaded.empty()) Log(1, "config:  none found");
     for (const auto& f : g_iniLoaded) Log(1, "config:  %s", Utf8(f).c_str());
     for (const auto& e : g_iniErrors) Log(1, "config:  %s", Utf8(e).c_str());

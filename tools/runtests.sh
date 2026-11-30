@@ -8,12 +8,18 @@
 # XVFB=1, each run gets an X server of its own from xvfb-run (1280x720, 24 bits: the screen
 # the checks were written on; SCREEN=WxHxD for another). T: seconds a run may take (400).
 # ONLY="name ..." runs just those (the names in the first column of the output).
+# D3D9DLL=/path/to/d3d9.dll runs the tests on that Direct3D 9 in place of Wine's (DXVK's 32-bit
+# d3d9.dll, with a Vulkan driver for it: VK_ICD_FILENAMES and the like are passed on); the
+# runs behind dfshim.dll are left out then. DPI=144 runs them at that scaling (150%): the
+# prefix's LogPixels is set for the runs and put back after.
 # Exit code: 0 when nothing failed and every run wrote its results.
 #
 # The runs named df-, nodepth- and nops- put build/dfshim.dll in front of Direct3D 9 (as
 # d3d9.dll beside the test, d3d9=game): a GPU with DF24/DF16 depth textures instead of INTZ,
 # one with no depth texture at all, and one without pixel shaders (see tests/dfshim.cpp).
-# They take dd2d9 down the paths this machine's own GPU doesn't.
+# They take dd2d9 down the paths this machine's own GPU doesn't. The runs named loss and
+# threads have it lose the Direct3D 9 devices as Windows does (tests/losstest.cpp), and the
+# cpus- ones run that program with cpus= set.
 #
 # Not run here: ddtest fs8 and focustest (timing, and a person to switch away), ddbench and
 # d3dimbench (measurements), fmtprobe (questions, not checks), tests/wine and tests/sdk
@@ -31,6 +37,22 @@ if [ -z "${DISPLAY:-}" ] || [ "${XVFB:-0}" = 1 ]; then
 fi
 export WINEDEBUG=${WINEDEBUG:--all}
 bad=0
+[ -z "${D3D9DLL:-}" ] || [ -f "$D3D9DLL" ] || { echo "no $D3D9DLL" >&2; exit 2; }
+
+# DPI: the prefix's scaling for the runs (HKCU\Control Panel\Desktop, LogPixels), put back
+# at the end.
+dpi_key='HKCU\Control Panel\Desktop'
+dpi_back() {
+    if [ -n "$dpi_was" ]; then ${X[@]+"${X[@]}"} wine reg add "$dpi_key" /v LogPixels /t REG_DWORD /d "$dpi_was" /f >/dev/null 2>&1
+    else ${X[@]+"${X[@]}"} wine reg delete "$dpi_key" /v LogPixels /f >/dev/null 2>&1; fi
+    timeout 30 wineserver -w 2>/dev/null
+}
+if [ -n "${DPI:-}" ]; then
+    dpi_was=$(${X[@]+"${X[@]}"} wine reg query "$dpi_key" /v LogPixels 2>/dev/null | tr -d '\r' | awk '$1 == "LogPixels" { print $3 }')
+    ${X[@]+"${X[@]}"} wine reg add "$dpi_key" /v LogPixels /t REG_DWORD /d "$DPI" /f >/dev/null 2>&1 || { echo "LogPixels not set" >&2; exit 2; }
+    timeout 30 wineserver -w 2>/dev/null
+    trap dpi_back EXIT
+fi
 
 # run <name> <dd2d9.ini line> <winmm override> <results file> <program and arguments>
 # SHIM (set before a call): empty, or dfshim.dll's mode (DFSHIM's words; "df" for none).
@@ -46,7 +68,12 @@ run() {
     printf '[dd2d9]\n%s\n' "$ini" > "$d/dd2d9.ini"
     local d3d9=
     if [ -n "$SHIM" ]; then
+        [ -z "${D3D9DLL:-}" ] || return
         cp "$B/dfshim.dll" "$d/d3d9.dll"
+    elif [ -n "${D3D9DLL:-}" ]; then
+        cp "$D3D9DLL" "$d/d3d9.dll" || exit 2
+    fi
+    if [ -f "$d/d3d9.dll" ]; then
         echo 'd3d9=game' >> "$d/dd2d9.ini"
         d3d9='d3d9=n,b;'
     fi
@@ -88,6 +115,16 @@ for SHIM in df nodepth nops; do
     run $SHIM-d3d7-16 'log=1' b d3d7test.txt d3d7test.exe 640 480 16
     run $SHIM-d3d7-32 'log=1' b d3d7test.txt d3d7test.exe 640 480 32
 done
+# Lost devices and a game's threads, behind dfshim.dll too (it loses the devices when told to
+# and refuses a Reset on another thread than the device's, as Windows does); cpus=.
+SHIM=df
+run loss             'log=1'              b   losstest.txt losstest.exe loss
+run threads          'log=1'              b   losstest.txt losstest.exe threads
+run loss-1cpu        'cpus=1'             b   losstest.txt losstest.exe loss
+run threads-1cpu     'cpus=1'             b   losstest.txt losstest.exe threads
 SHIM=
+run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
+run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2
+run cpus-all         'cpus=0'             b   losstest.txt losstest.exe cpus 0
 echo "results in $O"
 exit $bad

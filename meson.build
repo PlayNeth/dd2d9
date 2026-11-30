@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '1.11.3',
+  version : '1.11.4',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -128,6 +128,14 @@ shared_library('fmtcal', 'tests/fmtcal.cpp',
 shared_library('hooktool', 'tests/hooktool.cpp',
   name_prefix : '',
   link_args : static_link + ['-Wl,--kill-at'],
+  install : false)
+
+# losstest: lost Direct3D 9 devices (with dfshim.dll), a game's threads at DirectDraw at once,
+# and cpus= (see its first lines).
+executable('losstest', 'tests/losstest.cpp',
+  dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
+                  cpp.find_library('user32')],
+  link_args : static_link + ['-mwindows'],
   install : false)
 
 # A Direct3D 9 with DF24 and DF16 but no INTZ (tests/dfshim.cpp), for dd2d9's Z buffers there.

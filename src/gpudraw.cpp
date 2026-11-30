@@ -424,6 +424,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         g->msNewer = g->ms != nullptr;
     }
     g->serial = ++g_drawSerial;
+    p.gpu.NoteDraw();
     if (p.rt->isPrimary) p.rt->MarkDirtyIfVisible();  // drawn into the front surface itself
 }
 

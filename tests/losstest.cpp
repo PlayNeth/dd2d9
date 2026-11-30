@@ -1,0 +1,740 @@
+// losstest: what Wine alone doesn't put dd2d9 through, and what a game's threads do to it.
+//
+//   losstest loss      lost Direct3D 9 devices. Needs dfshim.dll beside it as d3d9.dll (with
+//                      d3d9=game in dd2d9.ini and Wine's d3d9=n,b): it loses the devices when
+//                      told to and refuses a Reset on any thread but the device's own, as
+//                      Windows does (tests/dfshim.cpp). The cases are the games' ways with
+//                      their threads: everything on the thread that draws; DirectDraw and the
+//                      device set up on a thread that never draws (Need for Speed III); that
+//                      thread changing the display mode later; a game that only blits.
+//   losstest threads   several threads at DirectDraw at once (each with surfaces of its own,
+//                      filling, locking, blitting into parts of the back buffer) while
+//                      another draws with Direct3D and flips; and the same with the device
+//                      lost twice on the way (with dfshim.dll).
+//   losstest cpus N    cpus=N in dd2d9.ini (0: all): the processors the program is told of,
+//                      where its own threads really run, and that the threads of Direct3D,
+//                      of the sound and of dd2d9 itself are left on every processor.
+//
+// Results in losstest.txt (PASS, FAIL and SKIP lines); tools/runtests.sh runs all three.
+#define WIN32_LEAN_AND_MEAN
+#define INITGUID
+#include <windows.h>
+#include <tlhelp32.h>
+#include <ddraw.h>
+#include <d3d.h>
+#include <mmsystem.h>
+#include <dsound.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+FILE* g_out;
+int g_fail;
+
+#define CHECK(cond, ...)                               \
+    do {                                               \
+        const bool ok_ = (cond);                       \
+        if (!ok_) g_fail++;                            \
+        fprintf(g_out, ok_ ? "PASS " : "FAIL ");       \
+        fprintf(g_out, __VA_ARGS__);                   \
+        fprintf(g_out, "\n");                          \
+        fflush(g_out);                                 \
+    } while (0)
+
+// dfshim.dll's (tests/dfshim.cpp).
+struct Counts {
+    LONG devicesMade, resets, resetsRefused, resetsFailed, waitMs;
+};
+void(WINAPI* g_lose)(int);
+void(WINAPI* g_counts)(void*);
+
+bool Shim() {
+    const HMODULE m = GetModuleHandleA("d3d9.dll");
+    if (!m) return false;
+    g_lose = reinterpret_cast<void(WINAPI*)(int)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimLose")));
+    g_counts = reinterpret_cast<void(WINAPI*)(void*)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimCounts")));
+    return g_lose && g_counts;
+}
+
+Counts Count() {
+    Counts c = {};
+    g_counts(&c);
+    return c;
+}
+
+LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
+
+void Pump() {
+    MSG msg;
+    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageA(&msg);
+    }
+}
+
+HWND MakeWindow() {
+    static bool registered;
+    if (!registered) {
+        WNDCLASSA wc = {};
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = GetModuleHandleA(nullptr);
+        wc.lpszClassName = "losstest";
+        RegisterClassA(&wc);
+        registered = true;
+    }
+    const HWND h = CreateWindowA("losstest", "losstest", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, nullptr, nullptr,
+                                 GetModuleHandleA(nullptr), nullptr);
+    SetForegroundWindow(h);
+    Pump();
+    return h;
+}
+
+struct Vertex {
+    float x, y, z, rhw;
+    DWORD color;
+};
+
+// A game's DirectDraw and Direct3D 7: an exclusive 32-bit mode, a flip chain to draw into
+// with a Z buffer, a HAL device (or none: `d3d` false, a game that only blits).
+struct Game {
+    HWND hwnd = nullptr;
+    IDirectDraw7* dd = nullptr;
+    IDirectDrawSurface7 *front = nullptr, *back = nullptr, *z = nullptr;
+    IDirect3D7* d3d = nullptr;
+    IDirect3DDevice7* dev = nullptr;
+    int w = 640, h = 480;
+
+    HRESULT Open(HWND window, int width, int height, bool with3d) {
+        hwnd = window;
+        HRESULT hr = dd ? DD_OK : DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr);
+        if (FAILED(hr)) return hr;
+        hr = dd->SetCooperativeLevel(hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN | DDSCL_FPUSETUP | DDSCL_MULTITHREADED);
+        if (FAILED(hr)) return hr;
+        return Mode(width, height, with3d, nullptr);
+    }
+    // The mode set and everything made for it (what was there released first). `afterMode`
+    // runs between the two, where a mode change loses the device on Windows.
+    HRESULT Mode(int width, int height, bool with3d, void (*afterMode)()) {
+        CloseSurfaces();
+        w = width;
+        h = height;
+        HRESULT hr = dd->SetDisplayMode(DWORD(w), DWORD(h), 32, 0, 0);
+        if (FAILED(hr)) return hr;
+        if (afterMode) afterMode();
+        DDSURFACEDESC2 d = {};
+        d.dwSize = sizeof(d);
+        d.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+        d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX | (with3d ? DDSCAPS_3DDEVICE : 0);
+        d.dwBackBufferCount = 1;
+        hr = dd->CreateSurface(&d, &front, nullptr);
+        if (FAILED(hr)) return hr;
+        DDSCAPS2 caps = {};
+        caps.dwCaps = DDSCAPS_BACKBUFFER;
+        hr = front->GetAttachedSurface(&caps, &back);
+        if (FAILED(hr) || !with3d) return hr;
+        DDSURFACEDESC2 zd = {};
+        zd.dwSize = sizeof(zd);
+        zd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+        zd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY;
+        zd.dwWidth = DWORD(w);
+        zd.dwHeight = DWORD(h);
+        zd.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        zd.ddpfPixelFormat.dwFlags = DDPF_ZBUFFER;
+        zd.ddpfPixelFormat.dwZBufferBitDepth = 16;
+        zd.ddpfPixelFormat.dwZBitMask = 0xFFFF;
+        hr = dd->CreateSurface(&zd, &z, nullptr);
+        if (FAILED(hr)) return hr;
+        hr = back->AddAttachedSurface(z);
+        if (FAILED(hr)) return hr;
+        hr = dd->QueryInterface(IID_IDirect3D7, reinterpret_cast<void**>(&d3d));
+        if (FAILED(hr)) return hr;
+        hr = d3d->CreateDevice(IID_IDirect3DHALDevice, back, &dev);
+        if (FAILED(hr)) return hr;
+        D3DVIEWPORT7 vp = {0, 0, DWORD(w), DWORD(h), 0.0f, 1.0f};
+        dev->SetViewport(&vp);
+        dev->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRENDERSTATE_ZENABLE, D3DZB_TRUE);
+        dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+        return hr;
+    }
+    void CloseSurfaces() {
+        if (dev) dev->Release();
+        if (d3d) d3d->Release();
+        if (z) z->Release();
+        if (back) back->Release();
+        if (front) front->Release();
+        dev = nullptr;
+        d3d = nullptr;
+        z = back = front = nullptr;
+    }
+    void Close() {
+        CloseSurfaces();
+        if (dd) {
+            dd->RestoreDisplayMode();
+            dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
+            dd->Release();
+        }
+        dd = nullptr;
+    }
+
+    // A frame: the target cleared to `clear`, a triangle of `color` over its middle, and what
+    // the middle of the back buffer then holds; flipped. Lost surfaces are restored first, as
+    // a game does. 0xDEAD0000 | error bits where a call failed.
+    DWORD Frame(DWORD clear, DWORD color) {
+        if (front->IsLost() == DDERR_SURFACELOST) dd->RestoreAllSurfaces();
+        DWORD seen = 0xDEAD0000;
+        if (dev) {
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, clear, 1.0f, 0);
+            if (SUCCEEDED(dev->BeginScene())) {
+                const float cx = w * 0.5f, cy = h * 0.5f;
+                Vertex v[3] = {{cx - 100, cy + 80, 0.5f, 1.0f, color},
+                               {cx, cy - 100, 0.5f, 1.0f, color},
+                               {cx + 100, cy + 80, 0.5f, 1.0f, color}};
+                dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, v, 3, 0);
+                dev->EndScene();
+            }
+        } else {
+            DDBLTFX fx = {};
+            fx.dwSize = sizeof(fx);
+            fx.dwFillColor = clear;
+            back->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+            RECT r = {w / 2 - 50, h / 2 - 50, w / 2 + 50, h / 2 + 50};
+            fx.dwFillColor = color;
+            back->Blt(&r, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        }
+        DDSURFACEDESC2 l = {};
+        l.dwSize = sizeof(l);
+        if (SUCCEEDED(back->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+            seen = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(l.lpSurface) + (h / 2) * l.lPitch + (w / 2) * 4) & 0xFFFFFF;
+            back->Unlock(nullptr);
+        }
+        front->Flip(nullptr, DDFLIP_WAIT);
+        return seen;
+    }
+};
+
+const DWORD kColors[] = {0x00FF0000, 0x0000FF00, 0x000000FF, 0x00FFFF00, 0x00FF00FF, 0x0000FFFF};
+
+// Frames drawn until one shows its triangle's colour (each of another colour): how many it
+// took, or -1 after `most`. *ms: how long.
+int FramesUntilGood(Game& g, int most, DWORD* ms) {
+    const DWORD start = GetTickCount();
+    for (int i = 0; i < most; i++) {
+        Pump();
+        const DWORD color = kColors[i % 6];
+        if (g.Frame(0x00202020, color) == color) {
+            *ms = GetTickCount() - start;
+            return i + 1;
+        }
+    }
+    *ms = GetTickCount() - start;
+    return -1;
+}
+
+// The device lost for 5 frames, then ready for its reset: frames until the picture is right
+// again, and what Direct3D 9 was asked for meanwhile.
+struct Loss {
+    int frames;
+    DWORD ms;
+    Counts c;
+};
+Loss LoseAndRecover(Game& g) {
+    Loss r = {};
+    g_lose(0);
+    g_lose(1);
+    for (int i = 0; i < 5; i++) {
+        Pump();
+        g.Frame(0x00202020, kColors[i % 6]);
+    }
+    g_lose(2);
+    r.frames = FramesUntilGood(g, 240, &r.ms);
+    r.c = Count();
+    return r;
+}
+
+// ---- losstest loss
+
+Game g_setup;
+HANDLE g_setupDone, g_setupGo, g_setupQuit;
+HRESULT g_setupResult;
+bool g_setup3d;
+void LoseBeforeSurfaces() {
+    g_lose(0);
+    g_lose(2);
+}
+// The setup thread: DirectDraw and the device made, then parked; woken, it changes the mode
+// (the device lost by it, as on Windows) and makes everything again.
+DWORD WINAPI SetupThread(void* window) {
+    g_setupResult = g_setup.Open(static_cast<HWND>(window), 640, 480, g_setup3d);
+    SetEvent(g_setupDone);
+    const HANDLE both[2] = {g_setupGo, g_setupQuit};
+    while (WaitForMultipleObjects(2, both, FALSE, INFINITE) == WAIT_OBJECT_0) {
+        g_setupResult = g_setup.Mode(800, 600, g_setup3d, LoseBeforeSurfaces);
+        SetEvent(g_setupDone);
+    }
+    return 0;
+}
+
+int RunLoss() {
+    // (The drawing thread's own DirectDraw first, which loads the Direct3D 9 dd2d9 uses.)
+    HWND hwnd = MakeWindow();
+    {
+        Game g;
+        HRESULT hr = g.Open(hwnd, 640, 480, true);
+        DWORD ms = 0;
+        const int first = SUCCEEDED(hr) ? FramesUntilGood(g, 60, &ms) : -1;
+        CHECK(SUCCEEDED(hr) && first > 0, "a game on one thread: opened (0x%08lx), its triangle read back at frame %d", hr, first);
+        if (!Shim()) {
+            fprintf(g_out, "SKIP lost devices: dfshim.dll isn't the d3d9.dll in use (beside the program as d3d9.dll, d3d9=game)\n");
+            g.Close();
+            DestroyWindow(hwnd);
+            return g_fail;
+        }
+        if (first > 0) {
+            for (int i = 0; i < 20; i++) g.Frame(0x00202020, kColors[i % 6]);
+            // Everything on the thread that draws: whichever thread made the Direct3D 9 device
+            // (this one or dd2d9's presenter) resets it; nobody is refused and no device is made.
+            for (int n = 1; n <= 2; n++) {
+                const Loss l = LoseAndRecover(g);
+                CHECK(l.frames > 0 && l.c.resetsRefused == 0 && l.c.resetsFailed == 0 && l.c.resets == 1 && l.c.devicesMade == 0,
+                      "a game on one thread, loss %d: the picture back after %d frames (%lu ms); %ld reset(s), %ld refused on "
+                      "another thread, %ld failed, %ld device(s) made anew (1 reset, nothing else)",
+                      n, l.frames, l.ms, l.c.resets, l.c.resetsRefused, l.c.resetsFailed, l.c.devicesMade);
+                for (int i = 0; i < 20; i++) g.Frame(0x00202020, kColors[i % 6]);
+            }
+        }
+        g.Close();
+        DestroyWindow(hwnd);
+    }
+
+    // Set up on a thread that never draws, drawn on this one (Need for Speed III).
+    hwnd = MakeWindow();
+    g_setupDone = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    g_setupGo = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    g_setupQuit = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    g_setup3d = true;
+    DWORD id;
+    HANDLE t = CreateThread(nullptr, 0, SetupThread, hwnd, 0, &id);
+    while (MsgWaitForMultipleObjects(1, &g_setupDone, FALSE, 20000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) Pump();
+    CHECK(SUCCEEDED(g_setupResult), "set up on a thread of its own: 0x%08lx", g_setupResult);
+    if (SUCCEEDED(g_setupResult)) {
+        // Lost at once, before a frame is drawn (a mode change's loss comes that soon): the
+        // thread that made the device isn't one that draws, so nobody waits for it.
+        g_lose(0);
+        g_lose(2);
+        DWORD ms = 0;
+        int frames = FramesUntilGood(g_setup, 240, &ms);
+        Counts c = Count();
+        CHECK(frames > 0 && c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets + c.devicesMade == 1 && c.waitMs >= 0 && c.waitMs < 150,
+              "set up on a thread that never draws, lost at the start: the picture after %d frames (%lu ms); %ld reset(s), %ld "
+              "refused, %ld failed, %ld device(s) made anew (one of the two, once); %ld ms from the device asking for its reset "
+              "to that (under 150: the setup thread isn't waited for)",
+              frames, ms, c.resets, c.resetsRefused, c.resetsFailed, c.devicesMade, c.waitMs);
+        for (int i = 0; i < 20; i++) g_setup.Frame(0x00202020, kColors[i % 6]);
+        // Lost again while both threads live: reset by the thread that has it now.
+        Loss l = LoseAndRecover(g_setup);
+        CHECK(l.frames > 0 && l.c.resetsRefused == 0 && l.c.resetsFailed == 0 && l.c.resets == 1 && l.c.devicesMade == 0,
+              "set up on a thread that never draws, lost later: the picture after %d frames (%lu ms); %ld reset(s), %ld refused, %ld "
+              "failed, %ld device(s) made anew (1 reset, nothing else)",
+              l.frames, l.ms, l.c.resets, l.c.resetsRefused, l.c.resetsFailed, l.c.devicesMade);
+        for (int i = 0; i < 20; i++) g_setup.Frame(0x00202020, kColors[i % 6]);
+        // The setup thread changes the resolution, this one waiting (the game's options
+        // screen): the device is lost by the mode change, and the setup thread, which finds
+        // it so as it makes its surfaces, leaves the reset to the thread that has it.
+        SetEvent(g_setupGo);
+        while (MsgWaitForMultipleObjects(1, &g_setupDone, FALSE, 20000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) Pump();
+        frames = SUCCEEDED(g_setupResult) ? FramesUntilGood(g_setup, 240, &ms) : -1;
+        c = Count();
+        CHECK(SUCCEEDED(g_setupResult) && frames > 0 && c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets == 1 && c.devicesMade == 0,
+              "the setup thread changes the mode to 800x600 (0x%08lx): the picture after %d frames (%lu ms); %ld reset(s), %ld "
+              "refused, %ld failed, %ld device(s) made anew (1 reset, nothing else)",
+              g_setupResult, frames, ms, c.resets, c.resetsRefused, c.resetsFailed, c.devicesMade);
+    }
+    SetEvent(g_setupQuit);
+    WaitForSingleObject(t, 5000);
+    CloseHandle(t);
+    g_setup.Close();
+    DestroyWindow(hwnd);
+
+    // A game that only blits and flips: the device is the presenter's alone.
+    hwnd = MakeWindow();
+    {
+        Game g;
+        const HRESULT hr = g.Open(hwnd, 640, 480, false);
+        DWORD ms = 0;
+        const int first = SUCCEEDED(hr) ? FramesUntilGood(g, 60, &ms) : -1;
+        CHECK(first > 0, "a game that only blits: opened (0x%08lx), its square read back at frame %d", hr, first);
+        if (first > 0) {
+            for (int i = 0; i < 20; i++) g.Frame(0x00202020, kColors[i % 6]);
+            g_lose(0);
+            g_lose(1);
+            for (int i = 0; i < 5; i++) g.Frame(0x00202020, kColors[i % 6]);
+            g_lose(2);
+            // (The blits never ask for the device: frames go on until the presenter has reset it.)
+            Counts c = {};
+            int frames = 0;
+            for (; frames < 240 && !(c.resets + c.devicesMade); frames++) {
+                Pump();
+                g.Frame(0x00202020, kColors[frames % 6]);
+                c = Count();
+            }
+            for (int i = 0; i < 10; i++) g.Frame(0x00202020, kColors[i % 6]);
+            c = Count();
+            CHECK(c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets == 1 && c.devicesMade == 0,
+                  "a game that only blits, its device lost: after %d frames %ld reset(s), %ld refused, %ld failed, %ld device(s) "
+                  "made anew (1 reset, nothing else)",
+                  frames, c.resets, c.resetsRefused, c.resetsFailed, c.devicesMade);
+        }
+        g.Close();
+    }
+    DestroyWindow(hwnd);
+    return g_fail;
+}
+
+// ---- losstest threads
+
+struct Worker {
+    Game* g;
+    int index;
+    volatile LONG stop;
+    LONG rounds, wrong, busy, failed;
+    HRESULT lastError;
+};
+
+// A worker: surfaces of its own made and released, filled, locked and checked, and blitted
+// into its own quarter of a shared surface, which is locked and checked too. (The shared
+// surface answers DDERR_SURFACEBUSY while another thread has it locked, as DirectDraw's does:
+// counted apart, and the round's values aren't looked at.)
+IDirectDrawSurface7* g_shared;
+
+DWORD WINAPI WorkerThread(void* param) {
+    Worker* k = static_cast<Worker*>(param);
+    IDirectDraw7* dd = k->g->dd;
+    const RECT mine = {k->index * 64, 0, k->index * 64 + 64, 64};
+    while (!k->stop) {
+        const DWORD color = (0x00010101u * DWORD(k->rounds % 250 + 1)) ^ (0x00400000u >> (k->index * 8 % 24));
+        DDSURFACEDESC2 d = {};
+        d.dwSize = sizeof(d);
+        d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+        d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | (k->rounds & 1 ? DDSCAPS_SYSTEMMEMORY : DDSCAPS_VIDEOMEMORY);
+        d.dwWidth = d.dwHeight = 64;
+        IDirectDrawSurface7* s = nullptr;
+        HRESULT hr = dd->CreateSurface(&d, &s, nullptr);
+        if (FAILED(hr) || !s) {
+            k->failed++;
+            k->lastError = hr;
+            continue;
+        }
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        fx.dwFillColor = color;
+        hr = s->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        DDSURFACEDESC2 l = {};
+        l.dwSize = sizeof(l);
+        if (SUCCEEDED(hr) && SUCCEEDED(hr = s->Lock(nullptr, &l, DDLOCK_WAIT, nullptr))) {
+            const DWORD* row = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(l.lpSurface) + 31 * l.lPitch);
+            if ((row[0] & 0xFFFFFF) != color || (row[63] & 0xFFFFFF) != color) k->wrong++;
+            s->Unlock(nullptr);
+        }
+        RECT all = {0, 0, 64, 64}, r = mine;
+        if (SUCCEEDED(hr)) hr = g_shared->Blt(&r, s, &all, DDBLT_WAIT, nullptr);
+        if (SUCCEEDED(hr) && SUCCEEDED(hr = g_shared->Lock(&r, &l, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+            const DWORD* row = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(l.lpSurface) + 31 * l.lPitch);
+            if ((row[0] & 0xFFFFFF) != color || (row[63] & 0xFFFFFF) != color) k->wrong++;
+            g_shared->Unlock(&r);
+        }
+        if (hr == DDERR_SURFACEBUSY) {
+            k->busy++;
+        } else if (FAILED(hr)) {
+            k->failed++;
+            k->lastError = hr;
+        }
+        s->Release();
+        k->rounds++;
+    }
+    return 0;
+}
+
+// `losses`: the device lost that many times on the way (needs the shim).
+void Threads(int losses) {
+    HWND hwnd = MakeWindow();
+    Game g;
+    HRESULT hr = g.Open(hwnd, 640, 480, true);
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+    d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY;
+    d.dwWidth = 256;
+    d.dwHeight = 64;
+    if (SUCCEEDED(hr)) hr = g.dd->CreateSurface(&d, &g_shared, nullptr);
+    if (FAILED(hr)) {
+        CHECK(false, "threads: the game opened (0x%08lx)", hr);
+        g.Close();
+        DestroyWindow(hwnd);
+        return;
+    }
+    Worker workers[4] = {};
+    HANDLE threads[4];
+    for (int i = 0; i < 4; i++) {
+        workers[i].g = &g;
+        workers[i].index = i;
+        DWORD id;
+        threads[i] = CreateThread(nullptr, 0, WorkerThread, &workers[i], 0, &id);
+    }
+    if (losses) g_lose(0);
+    // This thread draws and flips for 3 seconds, the sprites' surface blitted into the frame
+    // too; the last 30 frames must each show their triangle.
+    const DWORD start = GetTickCount();
+    int frames = 0, lost = 0, goodAtEnd = 0;
+    DWORD last[30] = {};
+    while (GetTickCount() - start < 3000) {
+        Pump();
+        const DWORD at = GetTickCount() - start;
+        if (lost < losses && at > DWORD(700 + lost * 900)) {
+            g_lose(1);
+            for (int i = 0; i < 3; i++) g.Frame(0x00202020, kColors[i % 6]);
+            g_lose(2);
+            lost++;
+        }
+        RECT src = {0, 0, 256, 64};
+        g.back->BltFast(8, 8, g_shared, &src, DDBLTFAST_WAIT);
+        const DWORD color = kColors[frames % 6];
+        last[frames % 30] = g.Frame(0x00202020, color) == color;
+        frames++;
+    }
+    for (DWORD ok : last) goodAtEnd += int(ok);
+    for (Worker& k : workers) InterlockedExchange(&k.stop, 1);
+    const DWORD ended = WaitForMultipleObjects(4, threads, TRUE, 10000);
+    LONG rounds = 0, wrong = 0, busy = 0, failed = 0;
+    HRESULT error = 0;
+    for (int i = 0; i < 4; i++) {
+        rounds += workers[i].rounds;
+        wrong += workers[i].wrong;
+        busy += workers[i].busy;
+        failed += workers[i].failed;
+        if (workers[i].lastError) error = workers[i].lastError;
+        CloseHandle(threads[i]);
+    }
+    const bool everyoneWorked = workers[0].rounds > 10 && workers[1].rounds > 10 && workers[2].rounds > 10 && workers[3].rounds > 10;
+    if (losses) {
+        const Counts c = Count();
+        // (While the device is lost a video-memory surface may refuse a call, as a lost
+        // surface does on Windows: counted, not wrong. What is read must be right.)
+        CHECK(ended == WAIT_OBJECT_0 && wrong == 0 && everyoneWorked && goodAtEnd >= 25 && c.resetsRefused == 0 && c.resetsFailed == 0,
+              "4 threads at DirectDraw, one drawing and flipping, the device lost %d times: they ended (0x%lx) after %ld rounds "
+              "(%ld, %ld, %ld, %ld), %ld values read wrong, %ld calls found the shared surface busy, %ld failed (last 0x%08lx); %d "
+              "frames, %d of the last 30 right; "
+              "%ld reset(s), %ld refused, %ld failed, %ld device(s) made anew",
+              lost, ended, rounds, workers[0].rounds, workers[1].rounds, workers[2].rounds, workers[3].rounds, wrong, busy, failed, error,
+              frames, goodAtEnd, c.resets, c.resetsRefused, c.resetsFailed, c.devicesMade);
+    } else {
+        CHECK(ended == WAIT_OBJECT_0 && wrong == 0 && failed == 0 && everyoneWorked && goodAtEnd == 30,
+              "4 threads at DirectDraw, one drawing and flipping: they ended (0x%lx) after %ld rounds (%ld, %ld, %ld, %ld), %ld "
+              "values read wrong, %ld calls found the shared surface busy, %ld failed (last 0x%08lx); %d frames, %d of the last 30 "
+              "right",
+              ended, rounds, workers[0].rounds, workers[1].rounds, workers[2].rounds, workers[3].rounds, wrong, busy, failed, error,
+              frames, goodAtEnd);
+    }
+    g_shared->Release();
+    g_shared = nullptr;
+    g.Close();
+    DestroyWindow(hwnd);
+}
+
+int RunThreads() {
+    Threads(0);
+    if (Shim()) Threads(2);
+    else fprintf(g_out, "SKIP threads with the device lost: dfshim.dll isn't the d3d9.dll in use\n");
+    return g_fail;
+}
+
+// ---- losstest cpus N
+
+// A thread's real affinity and where it starts, asked of ntdll (dd2d9 translates what
+// kernel32 tells the game).
+using NtQueryInformationThreadFn = LONG(NTAPI*)(HANDLE, int infoClass, void* info, ULONG size, ULONG* returned);
+NtQueryInformationThreadFn g_query;
+struct ThreadBasic {  // THREAD_BASIC_INFORMATION (32-bit)
+    LONG exitStatus;
+    void* teb;
+    HANDLE process, thread;
+    ULONG_PTR affinity;
+    LONG priority, basePriority;
+};
+
+int Bits(DWORD_PTR m) {
+    int n = 0;
+    for (; m; m &= m - 1) n++;
+    return n;
+}
+
+DWORD WINAPI Parked(void* event) {
+    WaitForSingleObject(static_cast<HANDLE>(event), INFINITE);
+    return 0;
+}
+
+int RunCpus(int cpus) {
+    g_query = reinterpret_cast<NtQueryInformationThreadFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread")));
+    // A game with a device and a presenter, and a thread of its own.
+    HWND hwnd = MakeWindow();
+    Game g;
+    const HRESULT hr = g.Open(hwnd, 640, 480, true);
+    DWORD ms = 0;
+    const int first = SUCCEEDED(hr) ? FramesUntilGood(g, 60, &ms) : -1;
+    for (int i = 0; i < 30 && first > 0; i++) g.Frame(0x00202020, kColors[i % 6]);
+    // Sound, for its threads (where the machine has a sound device): a looping DirectSound buffer.
+    IUnknown* sound = nullptr;
+    IDirectSoundBuffer* buffer = nullptr;
+    if (const HMODULE ds = LoadLibraryA("dsound.dll")) {
+        using CreateFn = HRESULT(WINAPI*)(const GUID*, IDirectSound**, IUnknown*);
+        const auto create = reinterpret_cast<CreateFn>(reinterpret_cast<void*>(GetProcAddress(ds, "DirectSoundCreate")));
+        IDirectSound* s = nullptr;
+        if (create && SUCCEEDED(create(nullptr, &s, nullptr)) && s) {
+            sound = s;
+            s->SetCooperativeLevel(hwnd, DSSCL_PRIORITY);
+            WAVEFORMATEX f = {WAVE_FORMAT_PCM, 2, 22050, 22050 * 4, 4, 16, 0};
+            DSBUFFERDESC bd = {};
+            bd.dwSize = sizeof(bd);
+            bd.dwFlags = DSBCAPS_GLOBALFOCUS;
+            bd.dwBufferBytes = 22050 * 4;
+            bd.lpwfxFormat = &f;
+            if (SUCCEEDED(s->CreateSoundBuffer(&bd, &buffer, nullptr)) && buffer) buffer->Play(0, 0, DSBPLAY_LOOPING);
+        }
+    }
+    const HANDLE park = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    DWORD ownId = 0;
+    const HANDLE own = CreateThread(nullptr, 0, Parked, park, 0, &ownId);
+    Sleep(300);
+
+    // What the machine has, asked past dd2d9: the system's processors.
+    ThreadBasic self = {};
+    ULONG_PTR systemMask = 0;
+    {
+        using NtQuerySystemInformationFn = LONG(NTAPI*)(int, void*, ULONG, ULONG*);
+        const auto sys = reinterpret_cast<NtQuerySystemInformationFn>(
+            reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation")));
+        struct {  // SYSTEM_BASIC_INFORMATION (32-bit)
+            ULONG reserved, timerResolution, pageSize, physicalPages, lowestPage, highestPage, granularity;
+            ULONG_PTR minAddress, maxAddress, activeProcessors;
+            BYTE count;
+        } basic = {};
+        if (sys && sys(0, &basic, sizeof(basic), nullptr) >= 0) systemMask = basic.activeProcessors;
+    }
+    const int real = Bits(systemMask);
+    const int want = cpus <= 0 || cpus > real ? real : cpus;
+    if (!g_query || real < 1 || first <= 0) {
+        CHECK(false, "cpus=%d: the game opened (0x%08lx, frame %d), %d processors found", cpus, hr, first, real);
+        return g_fail;
+    }
+    g_query(GetCurrentThread(), 0, &self, sizeof(self), nullptr);
+
+    // What the game is told.
+    SYSTEM_INFO si = {};
+    GetSystemInfo(&si);
+    DWORD_PTR process = 0, system = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &process, &system);
+    const DWORD_PTR told = want >= int(sizeof(DWORD_PTR) * 8) ? ~DWORD_PTR(0) : (DWORD_PTR(1) << want) - 1;
+    CHECK(int(si.dwNumberOfProcessors) == want && si.dwActiveProcessorMask == told && process == told && system == told,
+          "cpus=%d on %d processor(s): the game is told of %lu (mask 0x%lx; its process 0x%lx of 0x%lx): %d, numbered from 0", cpus,
+          real, si.dwNumberOfProcessors, static_cast<unsigned long>(si.dwActiveProcessorMask), static_cast<unsigned long>(process),
+          static_cast<unsigned long>(system), want);
+
+    // Where the threads really run: the game's own (this one, and one it made) on the same
+    // `want` processors; those that start in Direct3D 9, in the sound's modules or in dd2d9 on
+    // every processor.
+    ThreadBasic made = {};
+    g_query(own, 0, &made, sizeof(made), nullptr);
+    CHECK(Bits(self.affinity) == want && made.affinity == self.affinity && !(self.affinity & ~systemMask),
+          "cpus=%d: this thread really runs on 0x%lx, a thread it made on 0x%lx, of the machine's 0x%lx (%d processor(s), the same)",
+          cpus, static_cast<unsigned long>(self.affinity), static_cast<unsigned long>(made.affinity),
+          static_cast<unsigned long>(systemMask), want);
+
+    int helpers = 0, helpersPinned = 0, others = 0, othersFree = 0, dd2d9s = 0;
+    char names[512] = "";
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te = {};
+    te.dwSize = sizeof(te);
+    for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != GetCurrentProcessId()) continue;
+        const HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        void* start = nullptr;
+        ThreadBasic b = {};
+        const bool known = g_query(h, 9, &start, sizeof(start), nullptr) >= 0 && start && g_query(h, 0, &b, sizeof(b), nullptr) >= 0;
+        CloseHandle(h);
+        if (!known) continue;
+        HMODULE m = nullptr;
+        char path[MAX_PATH] = "";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCSTR>(start), &m) &&
+            m)
+            GetModuleFileNameA(m, path, MAX_PATH);
+        const char* name = strrchr(path, '\\');
+        name = name ? name + 1 : path;
+        static const char* const kHelpers[] = {"ddraw.dll", "d3d9.dll",     "wined3d.dll", "winevulkan.dll", "dxgi.dll",
+                                               "vulkan-1.dll", "opengl32.dll", "dsound.dll",  "mmdevapi.dll",   "audioses.dll"};
+        bool helper = false;
+        for (const char* k : kHelpers) helper |= !_stricmp(name, k);
+        const bool everywhere = (b.affinity & systemMask) == systemMask;
+        if (helper) {
+            helpers++;
+            if (!_stricmp(name, "ddraw.dll")) dd2d9s++;
+            if (!everywhere && want < real) helpersPinned++;
+            if (strlen(names) + strlen(name) + 16 < sizeof(names))
+                sprintf(names + strlen(names), "%s%s 0x%lx", *names ? ", " : "", name, static_cast<unsigned long>(b.affinity));
+        } else if (m == GetModuleHandleA(nullptr)) {
+            others++;
+            if (b.affinity != self.affinity) othersFree++;
+        }
+    }
+    CloseHandle(snap);
+    CHECK(dd2d9s >= 1 && helpersPinned == 0 && others >= 2 && othersFree == 0,
+          "cpus=%d: %d thread(s) of Direct3D, the sound and dd2d9 (%d of dd2d9's), %d of them not on every processor; %d thread(s) "
+          "started in the program, %d of them not on its processors (%s)",
+          cpus, helpers, dd2d9s, helpersPinned, others, othersFree, names);
+
+    // The game's own affinity calls, in its numbering: every processor it is told of is one it can ask for.
+    const DWORD_PTR before = SetThreadAffinityMask(GetCurrentThread(), 1);
+    ThreadBasic one = {};
+    g_query(GetCurrentThread(), 0, &one, sizeof(one), nullptr);
+    const DWORD_PTR back = SetThreadAffinityMask(GetCurrentThread(), told);
+    ThreadBasic again = {};
+    g_query(GetCurrentThread(), 0, &again, sizeof(again), nullptr);
+    CHECK(before == told && back == 1 && Bits(one.affinity) == 1 && (one.affinity & self.affinity) == one.affinity &&
+              again.affinity == self.affinity,
+          "cpus=%d: the game asks for its processor 0 (was 0x%lx: 0x%lx): it really runs on 0x%lx; for all (was 0x%lx): on 0x%lx", cpus,
+          static_cast<unsigned long>(before), static_cast<unsigned long>(told), static_cast<unsigned long>(one.affinity),
+          static_cast<unsigned long>(back), static_cast<unsigned long>(again.affinity));
+
+    if (buffer) buffer->Release();
+    if (sound) sound->Release();
+    SetEvent(park);
+    WaitForSingleObject(own, 2000);
+    CloseHandle(own);
+    g.Close();
+    DestroyWindow(hwnd);
+    return g_fail;
+}
+
+}  // namespace
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
+    char path[MAX_PATH];
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    strcpy(strrchr(path, '\\') + 1, "losstest.txt");
+    g_out = fopen(path, "w");
+    if (!g_out) return 2;
+    int failed;
+    if (!strncmp(cmd, "loss", 4)) failed = RunLoss();
+    else if (!strncmp(cmd, "threads", 7)) failed = RunThreads();
+    else if (!strncmp(cmd, "cpus", 4)) failed = RunCpus(atoi(cmd + 4));
+    else {
+        fprintf(g_out, "FAIL losstest loss | threads | cpus N\n");
+        failed = 1;
+    }
+    fclose(g_out);
+    return failed ? 1 : 0;
+}

@@ -199,6 +199,7 @@ struct DisplayGuard {
 // sent to this thread's windows (another thread may be waiting on one of them). Returns
 // false on timeout.
 bool WaitPumping(HANDLE h, DWORD timeoutMs, HANDLE other = nullptr);
+bool HoldsLoaderLock();  // this thread is inside a DllMain (util.cpp)
 
 // Every COM object we hand out starts with { vtable, kMagic, impl* } so an
 // incoming interface pointer can be validated and mapped back to its object.

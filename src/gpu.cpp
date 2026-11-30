@@ -288,6 +288,7 @@ IDirect3DDevice9* Gpu::Ensure() {
         creatorId_ = GetCurrentThreadId();
         creator_ = OpenThread(SYNCHRONIZE, FALSE, creatorId_);
         creatorSeenAt_ = GetTickCount();
+        creatorDrew_ = false;
         resetWaiting_ = false;
         generation_++;
         DeviceStateChanged();
@@ -303,14 +304,17 @@ IDirect3DDevice9* Gpu::Ensure() {
         // Reset is refused (D3DERR_INVALIDCALL) on any thread but the one that made the device,
         // and the game's and the presenter's both come here. The other one leaves it to the
         // maker for a moment, if the maker is the presenter's thread (which comes back even
-        // after the pause of a mode change) or has used the device lately. A maker that has
-        // ended, that doesn't draw (Need for Speed III makes its device on a thread that only
-        // sets the display up) or that doesn't come in time, and the device is made again,
-        // on this thread and now: it is this thread's to reset from then on.
+        // after the pause of a mode change) or one that has drawn with the device, and used
+        // it lately. A maker that has ended, that has drawn nothing (Need for Speed III makes
+        // its device on a thread that only sets the display up: made a moment before the
+        // loss, it looked busy, and was waited for once at each start) or that doesn't come
+        // in time, and the device is made again, on this thread and now: it is this thread's
+        // to reset from then on.
         if (thread != creatorId_) {
             const DWORD now = GetTickCount();
             const bool gone = !creator_ || WaitForSingleObject(creator_, 0) != WAIT_TIMEOUT;
-            const bool idle = !resetWaiting_ && creatorId_ != presenterId_ && now - creatorSeenAt_ >= kResetWaitMs;
+            const bool idle = !resetWaiting_ && creatorId_ != presenterId_ &&
+                              (!creatorDrew_ || now - creatorSeenAt_ >= kResetWaitMs);
             if (!gone && !idle) {
                 if (!resetWaiting_) {
                     resetWaiting_ = true;

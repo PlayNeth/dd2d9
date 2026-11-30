@@ -187,6 +187,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         }
         Sleep(16);  // (a frame)
     }
+    if (frames)  // (the last second, which the loop ends in)
+        fprintf(out, "     second %2lu: %3lu frames, %4ld entries (%2ld at most in a frame), x %+6ld y %+6ld, %ld overflows\n",
+                second + 1, frames, entries, mostAFrame, dx, dy, overflows);
     timeEndPeriod(1);
     // What is still in the buffer after the last frame counts as read (auto: nothing may be lost).
     for (int i = 0; i < 20; i++) {

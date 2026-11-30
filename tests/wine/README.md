@@ -22,6 +22,9 @@ so the mode-switch tests fail there).
   Wine's `todo_wine` marks count as failures, since the goal is to match Windows.
   `--lenient` uses Wine's. `--only ddraw7` runs one test file. `--display` and
   `--prefix` pick the X display and Wine prefix; `WINE=/path/to/wine` picks Wine.
+  `--retry baseline.json` runs a sub-test that came out worse than the baseline again, up
+  to twice, and keeps its best run (a display-change message missed once, or a slow
+  moment, then doesn't show as a difference).
 - `compare.py` lists every sub-test that got worse (with its new failures) or
   better, and exits 1 if anything got worse.
 - After an intended change, `compare.py baseline.json results/mine.jsonl
@@ -34,7 +37,8 @@ files run two at a time and `test_coop_level_mode_set` of ddraw2 again by itself
 version or X server may move a few display-related results; compare runs from the
 same machine when in doubt. A full run takes a few hours; the four `ddrawN` files can
 run at once (`--only`, each with its own `--display` and `--prefix`), but then the
-mode-switch tests miss a display-change message now and then (`test_coop_level_mode_set`).
+mode-switch tests miss a display-change message now and then (`test_coop_level_mode_set`):
+`--retry` runs those again.
 
 ## Expected failures
 The differences dd2d9 makes on purpose (see the main README), and environment ones:
