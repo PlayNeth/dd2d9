@@ -3,6 +3,42 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.11.5
+What a game reads back is byte for byte what 1.11.4 gave it: render targets of fourteen
+layouts (through both devices) and Z buffers of three, in four sizes each, were drawn into,
+read back and dumped with each DLL (232 read-backs, 4.3 MB), and the dumps are the same.
+
+- **A locked Z buffer is converted four depths at a time.** The depths come back from the GPU
+  as floats and were made into the buffer's words one by one (to double, scaled, truncated);
+  SSE2 does the same arithmetic on four (for 640x480 that part takes 0.23 ms where it took
+  0.40). A 32-bit buffer without stencil keeps the old loop.
+- **The spare bits of a 32-bit render target are set or cleared 4 pixels at a time.** The two
+  loops that do it as the rows are copied back (one of them 1.11.4's) re-read the surface's
+  width at every pixel, which kept the compiler from vectorizing them.
+- **Render targets Direct3D 9 has no format for (4444, the BGR layouts, 24 bits) are read
+  back by the converter the blits use**, SSE2 for the 16-bit ones, in place of a table of
+  their own.
+- Inside: one `CurrentTeb` (util.cpp) for the three places that read the thread's block,
+  each with its own compiler pragma before.
+- Tests: `losstest threads3d` uses Direct3D from two threads at once, where `losstest
+  threads` drew from one: a device for each thread (the second on a render target of its
+  own), the game's one device from two threads in turn (a texture factor one sets is what
+  the other's triangle shows), and textures made, filled and handed over by one thread
+  while the other draws with them; then each again with the device lost twice on the way.
+  Every pixel read back is the one wanted, no thread waits on another for long, no reset is
+  refused.
+- Tests: `tools/runtests.sh` runs the lost-device and thread tests with the game's threads
+  on all processors too (`cpus=0`: `loss-allcpus`, `threads-allcpus`, `threads3d-allcpus`).
+  1.11.4's `loss-1cpu` and `threads-1cpu` runs set `cpus=1`, which is the default: they
+  repeated the runs before them, and the threads never ran at the same moment.
+- Tests: `dfshim.dll` writes its `dfshim.txt` as it is loaded, not only as the process
+  ends. Now and then a run with `cpus=0` passed every check and was then reported as not
+  having used `dfshim.dll`: Wine's trace of such a run shows the process ending inside
+  another DLL's detach (`msacm32.dll`'s, which never returns) before `dfshim.dll`'s turn to
+  write the file. dd2d9's own detach had run by then.
+- Tests: `tools/github-tests.yml`, the GitHub Actions workflow 1.11.4 added, is removed:
+  it was never put to use, and the suite is run before each release as it is.
+
 ## 1.11.4
 - **A lost device isn't waited for at a game's start.** A thread that finds the Direct3D 9
   device lost leaves its reset to the thread that made it (1.11.3) if that thread used the

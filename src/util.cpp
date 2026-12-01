@@ -33,16 +33,20 @@ bool WaitPumping(HANDLE h, DWORD timeoutMs, HANDLE other) {
     }
 }
 
+// NtCurrentTeb, out of line: inlined, the compiler's bounds check takes its read of fs:[0x18]
+// for one of address 0x18 and warns at every use.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Warray-bounds"
+__attribute__((noinline)) _TEB* CurrentTeb() { return NtCurrentTeb(); }
+#pragma GCC diagnostic pop
+
 // Whether this thread holds the loader lock (it is in some DLL's DllMain): the PEB's
 // LoaderLock, a critical section, names its owner. No thread can start or end meanwhile.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"  // mingw's NtCurrentTeb reads fs:[0x18]
 bool HoldsLoaderLock() {
-    const auto* peb = reinterpret_cast<const BYTE*>(NtCurrentTeb()->ProcessEnvironmentBlock);
+    const auto* peb = reinterpret_cast<const BYTE*>(CurrentTeb()->ProcessEnvironmentBlock);
     const RTL_CRITICAL_SECTION* lock = *reinterpret_cast<RTL_CRITICAL_SECTION* const*>(peb + (sizeof(void*) == 4 ? 0xA0 : 0x110));
     return lock && lock->OwningThread == reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(GetCurrentThreadId()));
 }
-#pragma GCC diagnostic pop
 
 volatile LONG g_deferredCount = 0;
 

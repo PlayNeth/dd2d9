@@ -200,6 +200,7 @@ struct DisplayGuard {
 // false on timeout.
 bool WaitPumping(HANDLE h, DWORD timeoutMs, HANDLE other = nullptr);
 bool HoldsLoaderLock();  // this thread is inside a DllMain (util.cpp)
+_TEB* CurrentTeb();      // NtCurrentTeb without the compiler's warning (util.cpp)
 
 // Every COM object we hand out starts with { vtable, kMagic, impl* } so an
 // incoming interface pointer can be validated and mapped back to its object.

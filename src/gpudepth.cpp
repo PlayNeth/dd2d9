@@ -4,6 +4,7 @@
 
 #include "quadpass.h"
 
+#include <emmintrin.h>
 #include <algorithm>
 
 namespace dd2d9 {
@@ -66,6 +67,18 @@ static bool ResolveDepth(QuadPass& pass, Gpu& gpu, IDirect3DDevice9* d, GpuSurf*
 // The depth the GPU has, into the CPU copy (in its format, its stencil bits kept): the
 // pending depth fills applied first. `part`: only that rectangle (at most kZTile square),
 // the rest of the CPU copy left as it was (still behind). false: not read. Gpu lock held.
+// Four depths (0 to 1 as floats) as a Z buffer's words, each as ReadBackDepth's `word` makes
+// one where the largest value fits 31 bits: clamped (not a number: 0), times `scale` plus a
+// half as doubles, truncated, shifted into place.
+static inline __m128i Words4(const float* from, double scale, DWORD shift, DWORD mask) {
+    // (_mm_max_ps gives its second operand for a NaN: 0.)
+    const __m128 z = _mm_min_ps(_mm_max_ps(_mm_loadu_ps(from), _mm_setzero_ps()), _mm_set1_ps(1.0f));
+    const __m128d s = _mm_set1_pd(scale), half = _mm_set1_pd(0.5);
+    const __m128i lo = _mm_cvttpd_epi32(_mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(z), s), half));
+    const __m128i hi = _mm_cvttpd_epi32(_mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(z, z)), s), half));
+    return _mm_and_si128(_mm_sll_epi32(_mm_unpacklo_epi64(lo, hi), _mm_cvtsi32_si128(int(shift))), _mm_set1_epi32(int(mask)));
+}
+
 bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part) {
     Buffer* b = g->buf;
     b->FlushClear();
@@ -127,10 +140,22 @@ bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part) 
         uint8_t* row = b->Row(src.top + y) + size_t(src.left) * bytes;
         if (bytes == 2) {  // (the usual sizes as their own words)
             auto* p = reinterpret_cast<uint16_t*>(row);
-            for (int x = 0; x < w; x++) p[x] = uint16_t((p[x] & keep) | word(from[x]));
+            int x = 0;
+            for (; narrow && x + 4 <= w; x += 4) {
+                // (The four as words: sign-extended from 16 bits, so the signed pack keeps them.)
+                const __m128i z = _mm_srai_epi32(_mm_slli_epi32(Words4(from + x, scale, shift, mask), 16), 16);
+                const __m128i old = _mm_and_si128(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + x)), _mm_set1_epi16(short(keep)));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(p + x), _mm_or_si128(old, _mm_packs_epi32(z, z)));
+            }
+            for (; x < w; x++) p[x] = uint16_t((p[x] & keep) | word(from[x]));
         } else if (bytes == 4) {
             auto* p = reinterpret_cast<uint32_t*>(row);
-            for (int x = 0; x < w; x++) p[x] = (p[x] & keep) | word(from[x]);
+            int x = 0;
+            for (; narrow && x + 4 <= w; x += 4) {
+                const __m128i old = _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + x)), _mm_set1_epi32(int(keep)));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(p + x), _mm_or_si128(old, Words4(from + x, scale, shift, mask)));
+            }
+            for (; x < w; x++) p[x] = (p[x] & keep) | word(from[x]);
         } else {
             for (int x = 0; x < w; x++) {
                 uint8_t* p = row + size_t(x) * bytes;

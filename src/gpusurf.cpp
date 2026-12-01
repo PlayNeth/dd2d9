@@ -382,13 +382,16 @@ void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
         return;
     }
     // (Before the lock: without the memory for it nothing is left locked.)
-    if (g->convert && !b->fmt.pal8 && !g->toPixel) g->toPixel = new ToPixel(b->fmt);
+    if (g->convert && !b->fmt.pal8 && !g->packer) {
+        g->packer = new RowPacker;
+        g->packer->Prepare(b->fmt);
+    }
     gpu.CloseScene();
     if (FAILED(d->GetRenderTargetData(g->surf, g->sysmem))) return;
     D3DLOCKED_RECT lr;
     if (FAILED(g->sysmem->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return;
     for (int y = 0; y < b->h; y++)
-        RowFromGpu(b, y, static_cast<const uint8_t*>(lr.pBits) + y * lr.Pitch, g->convert, g->pal, g->toPixel);
+        RowFromGpu(b, y, static_cast<const uint8_t*>(lr.pBits) + y * lr.Pitch, g->convert, g->pal, g->packer);
     g->sysmem->UnlockRect();
     b->cpuSerial = NextCpuSerial();  // the CPU copy changed: a texture made from it is behind
 }

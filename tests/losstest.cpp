@@ -11,6 +11,11 @@
 //                      filling, locking, blitting into parts of the back buffer) while
 //                      another draws with Direct3D and flips; and the same with the device
 //                      lost twice on the way (with dfshim.dll).
+//   losstest threads3d Direct3D from two threads: a device for each (the second on a render
+//                      target of its own); the game's one device from two threads in turn
+//                      (a state one sets drawn with by the other); textures made and filled
+//                      on one thread while the other draws with them. Then each again with
+//                      the device lost twice on the way (with dfshim.dll).
 //   losstest cpus N    cpus=N in dd2d9.ini (0: all): the processors the program is told of,
 //                      where its own threads really run, and that the threads of Direct3D,
 //                      of the sound and of dd2d9 itself are left on every processor.
@@ -550,6 +555,298 @@ int RunThreads() {
     return g_fail;
 }
 
+// ---- losstest threads3d
+
+// Checks made from here on count (0: all of them). With the device lost on the way, what is
+// drawn and read while it is lost isn't the picture: the checks start once it is back.
+volatile DWORD g_countFrom;
+bool Counted() { return !g_countFrom || LONG(GetTickCount() - g_countFrom) >= 0; }
+
+struct TVertex {
+    float x, y, z, rhw;
+    DWORD color;
+    float u, v;
+};
+
+// A triangle of `color` around (cx, cy), `r` pixels to each side (its texture's middle at its own).
+void Triangle(IDirect3DDevice7* dev, float cx, float cy, float r, DWORD color) {
+    if (FAILED(dev->BeginScene())) return;
+    TVertex v[3] = {{cx - r, cy + r, 0.5f, 1.0f, color, 0.25f, 0.75f},
+                    {cx, cy - r, 0.5f, 1.0f, color, 0.5f, 0.25f},
+                    {cx + r, cy + r, 0.5f, 1.0f, color, 0.75f, 0.75f}};
+    dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1, v, 3, 0);
+    dev->EndScene();
+}
+
+// The pixel at (x, y) of a 32-bit surface (its 24 bits of colour), or 0xDEAD0000 | error bits.
+DWORD Pixel(IDirectDrawSurface7* s, int x, int y) {
+    DDSURFACEDESC2 l = {};
+    l.dwSize = sizeof(l);
+    const HRESULT hr = s->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_READONLY, nullptr);
+    if (FAILED(hr)) return 0xDEAD0000 | (DWORD(hr) & 0xFFFF);
+    const DWORD c = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(l.lpSurface) + y * l.lPitch + x * 4) & 0xFFFFFF;
+    s->Unlock(nullptr);
+    return c;
+}
+
+struct Tally {
+    LONG rounds, right, wrong;
+    DWORD got, wanted;  // (the last wrong one)
+    void Note(DWORD seen, DWORD want) {
+        rounds++;
+        if (!Counted()) return;
+        if (seen == want) {
+            right++;
+        } else {
+            wrong++;
+            got = seen;
+            wanted = want;
+        }
+    }
+};
+
+struct Other {
+    Game* g;
+    volatile LONG stop;
+    Tally tally;
+    HRESULT setup;
+    // In turn (one device, two threads):
+    HANDLE go, done;
+    volatile LONG job;  // 1: set the texture factor to `color`; 2: draw with the one set, and look
+    volatile LONG color;
+    // Textures handed over:
+    IDirectDrawSurface7* volatile ready;
+    LONG made;
+};
+
+// A device of its own on a render target of its own, drawn into and read back, over and over.
+DWORD WINAPI OwnDeviceThread(void* param) {
+    Other* o = static_cast<Other*>(param);
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+    d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
+    d.dwWidth = d.dwHeight = 256;
+    IDirectDrawSurface7* target = nullptr;
+    IDirect3DDevice7* dev = nullptr;
+    o->setup = o->g->dd->CreateSurface(&d, &target, nullptr);
+    if (SUCCEEDED(o->setup)) o->setup = o->g->d3d->CreateDevice(IID_IDirect3DHALDevice, target, &dev);
+    if (SUCCEEDED(o->setup)) {
+        D3DVIEWPORT7 vp = {0, 0, 256, 256, 0.0f, 1.0f};
+        dev->SetViewport(&vp);
+        dev->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRENDERSTATE_ZENABLE, D3DZB_FALSE);
+        dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+        while (!o->stop) {
+            if (target->IsLost() == DDERR_SURFACELOST) target->Restore();
+            const DWORD color = kColors[o->tally.rounds % 6], around = color ^ 0x00FFFFFF;
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, around, 1.0f, 0);
+            Triangle(dev, 128, 128, 60, color);
+            const DWORD middle = Pixel(target, 128, 140), corner = Pixel(target, 4, 4);
+            o->tally.Note(middle == color && corner == around ? color : middle == color ? corner : middle, color);
+            if (!Counted()) Sleep(1);  // (the device may be lost: not a loop of calls that fail at once)
+        }
+    }
+    if (dev) dev->Release();
+    if (target) target->Release();
+    return 0;
+}
+
+// The game's one device from a second thread, when told to: the texture factor set for the
+// main thread's next triangle, or a small triangle of its own drawn with the factor the
+// main thread set (into the target's corner, between the main thread's frames).
+DWORD WINAPI InTurnThread(void* param) {
+    Other* o = static_cast<Other*>(param);
+    for (;;) {
+        WaitForSingleObject(o->go, INFINITE);
+        if (o->stop) break;
+        IDirect3DDevice7* dev = o->g->dev;
+        if (o->job == 1) {
+            dev->SetRenderState(D3DRENDERSTATE_TEXTUREFACTOR, DWORD(o->color));
+        } else {
+            D3DRECT corner = {0, 0, 64, 64};
+            dev->Clear(1, &corner, D3DCLEAR_TARGET, 0, 1.0f, 0);
+            Triangle(dev, 32, 32, 20, 0x00123456);  // (its own colour isn't the factor's: not what shows)
+            o->tally.Note(Pixel(o->g->back, 32, 40), DWORD(o->color) & 0xFFFFFF);
+        }
+        SetEvent(o->done);
+    }
+    return 0;
+}
+
+// Textures made, filled and handed to the drawing thread, one after another, and one more
+// locked and filled again all the while.
+DWORD WINAPI TextureThread(void* param) {
+    Other* o = static_cast<Other*>(param);
+    const auto make = [o]() -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 d = {};
+        d.dwSize = sizeof(d);
+        d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+        d.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+        d.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
+        d.dwWidth = d.dwHeight = 64;
+        d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+        d.ddpfPixelFormat.dwFlags = DDPF_RGB;
+        d.ddpfPixelFormat.dwRGBBitCount = 32;
+        d.ddpfPixelFormat.dwRBitMask = 0xFF0000;
+        d.ddpfPixelFormat.dwGBitMask = 0xFF00;
+        d.ddpfPixelFormat.dwBBitMask = 0xFF;
+        IDirectDrawSurface7* t = nullptr;
+        o->setup = o->g->dd->CreateSurface(&d, &t, nullptr);
+        return t;
+    };
+    const auto fill = [](IDirectDrawSurface7* t, DWORD color) {
+        DDSURFACEDESC2 l = {};
+        l.dwSize = sizeof(l);
+        if (FAILED(t->Lock(nullptr, &l, DDLOCK_WAIT, nullptr))) return false;
+        for (int y = 0; y < 64; y++) {
+            DWORD* row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(l.lpSurface) + y * l.lPitch);
+            for (int x = 0; x < 64; x++) row[x] = color;
+        }
+        t->Unlock(nullptr);
+        return true;
+    };
+    IDirectDrawSurface7* scratch = make();
+    while (!o->stop && scratch) {
+        if (IDirectDrawSurface7* t = make()) {
+            if (fill(t, kColors[o->made % 6])) {
+                o->made++;
+                // (One the drawing thread didn't take is let go here.)
+                t = static_cast<IDirectDrawSurface7*>(InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&o->ready), t));
+            }
+            if (t) t->Release();
+        }
+        fill(scratch, 0x00777777 + DWORD(o->made));
+        Sleep(1);
+    }
+    if (scratch) scratch->Release();
+    return 0;
+}
+
+// `how`: 0 a device for each thread, 1 one device from two threads in turn, 2 textures from
+// another thread. `losses`: the devices lost that many times on the way (needs the shim).
+void Threads3d(int how, int losses) {
+    static const char* const kNames[] = {"a Direct3D device for each of two threads", "one Direct3D device from two threads in turn",
+                                         "textures made and filled on one thread, drawn with on another"};
+    HWND hwnd = MakeWindow();
+    Game g;
+    const HRESULT hr = g.Open(hwnd, 640, 480, true);
+    if (FAILED(hr)) {
+        CHECK(false, "%s: the game opened (0x%08lx)", kNames[how], hr);
+        g.Close();
+        DestroyWindow(hwnd);
+        return;
+    }
+    Other o = {};
+    o.g = &g;
+    o.go = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    o.done = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    static const LPTHREAD_START_ROUTINE kThreads[] = {OwnDeviceThread, InTurnThread, TextureThread};
+    DWORD id;
+    const HANDLE thread = CreateThread(nullptr, 0, kThreads[how], &o, 0, &id);
+    // The game's device: its colour from the texture factor (1) or the texture (2).
+    if (how) {
+        g.dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        g.dev->SetTextureStageState(0, D3DTSS_COLORARG1, how == 1 ? D3DTA_TFACTOR : D3DTA_TEXTURE);
+        g.dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        g.dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        g.dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_POINT);
+        g.dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTFN_POINT);
+    }
+    const DWORD start = GetTickCount(), length = losses ? 3600 : 2500;
+    g_countFrom = losses ? start + 2500 : 0;
+    if (losses) g_lose(0);
+    Tally mine = {};
+    IDirectDrawSurface7* texture = nullptr;
+    int lost = 0, frames = 0;
+    bool hung = false;
+    while (GetTickCount() - start < length && !hung) {
+        Pump();
+        if (lost < losses && GetTickCount() - start > DWORD(700 + lost * 900)) {
+            g_lose(1);
+            for (int i = 0; i < 3; i++) g.Frame(0x00202020, kColors[i % 6]);
+            g_lose(2);
+            lost++;
+        }
+        if (g.front->IsLost() == DDERR_SURFACELOST) g.dd->RestoreAllSurfaces();
+        const DWORD color = kColors[frames % 6];
+        if (how == 0) {
+            mine.Note(g.Frame(0x00202020, color), color);
+        } else if (how == 1) {
+            // Even frames: the other thread sets the factor, this one draws with it. Odd ones:
+            // this one sets it, the other draws.
+            const bool otherSets = !(frames & 1);
+            o.color = LONG(color);
+            o.job = otherSets ? 1 : 2;
+            if (otherSets) {
+                SetEvent(o.go);
+                hung = WaitForSingleObject(o.done, 5000) != WAIT_OBJECT_0;
+                g.dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x00202020, 1.0f, 0);
+                Triangle(g.dev, 320, 240, 100, 0x00654321);
+                mine.Note(Pixel(g.back, 320, 260), color);
+            } else {
+                g.dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x00202020, 1.0f, 0);
+                g.dev->SetRenderState(D3DRENDERSTATE_TEXTUREFACTOR, color);
+                SetEvent(o.go);
+                hung = WaitForSingleObject(o.done, 5000) != WAIT_OBJECT_0;
+            }
+            g.front->Flip(nullptr, DDFLIP_WAIT);
+        } else {
+            if (auto* fresh = static_cast<IDirectDrawSurface7*>(InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&o.ready), nullptr))) {
+                g.dev->SetTexture(0, nullptr);
+                if (texture) texture->Release();
+                texture = fresh;
+            }
+            if (texture) {
+                // (What the texture holds, as its own lock shows it, is what the triangle must show.)
+                const DWORD texel = Pixel(texture, 32, 32);
+                g.dev->SetTexture(0, texture);
+                g.dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x00202020, 1.0f, 0);
+                Triangle(g.dev, 320, 240, 100, 0x00654321);
+                const DWORD seen = Pixel(g.back, 320, 260);
+                bool known = false;
+                for (DWORD k : kColors) known |= texel == k;
+                mine.Note(known ? seen : texel, known ? texel : 0x00FACADE);
+            }
+            g.front->Flip(nullptr, DDFLIP_WAIT);
+        }
+        frames++;
+    }
+    InterlockedExchange(&o.stop, 1);
+    SetEvent(o.go);
+    const DWORD ended = WaitForSingleObject(thread, 10000);
+    CloseHandle(thread);
+    g.dev->SetTexture(0, nullptr);
+    if (texture) texture->Release();
+    if (o.ready) o.ready->Release();
+    const Counts c = losses ? Count() : Counts{};
+    // (Textures: the other thread checks nothing itself; what it made is in `made`.)
+    const bool otherWorked = how == 2 ? o.made > 5 : o.tally.right > 5;
+    CHECK(SUCCEEDED(o.setup) && !hung && ended == WAIT_OBJECT_0 && mine.wrong == 0 && o.tally.wrong == 0 && mine.right > 5 && otherWorked &&
+              c.resetsRefused == 0 && c.resetsFailed == 0,
+          "%s%s: %d frames; this thread %ld right, %ld wrong (last 0x%06lx for 0x%06lx); the other %ld rounds, %ld right, %ld wrong (last "
+          "0x%06lx for 0x%06lx), %ld textures handed over; set up 0x%08lx, %s, ended 0x%lx; %ld reset(s), %ld refused, %ld failed, %ld "
+          "device(s) made anew",
+          kNames[how], losses ? ", the device lost twice on the way" : "", frames, mine.right, mine.wrong, mine.got, mine.wanted, o.tally.rounds,
+          o.tally.right, o.tally.wrong, o.tally.got, o.tally.wanted, o.made, o.setup, hung ? "HUNG" : "no wait over 5 s", ended, c.resets,
+          c.resetsRefused, c.resetsFailed, c.devicesMade);
+    CloseHandle(o.go);
+    CloseHandle(o.done);
+    g_countFrom = 0;
+    g.Close();
+    DestroyWindow(hwnd);
+}
+
+int RunThreads3d() {
+    for (int how = 0; how < 3; how++) Threads3d(how, 0);
+    if (Shim()) {
+        for (int how = 0; how < 3; how++) Threads3d(how, 2);
+    } else {
+        fprintf(g_out, "SKIP Direct3D from two threads with the device lost: dfshim.dll isn't the d3d9.dll in use\n");
+    }
+    return g_fail;
+}
+
 // ---- losstest cpus N
 
 // A thread's real affinity and where it starts, asked of ntdll (dd2d9 translates what
@@ -729,10 +1026,11 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     if (!g_out) return 2;
     int failed;
     if (!strncmp(cmd, "loss", 4)) failed = RunLoss();
+    else if (!strncmp(cmd, "threads3d", 9)) failed = RunThreads3d();
     else if (!strncmp(cmd, "threads", 7)) failed = RunThreads();
     else if (!strncmp(cmd, "cpus", 4)) failed = RunCpus(atoi(cmd + 4));
     else {
-        fprintf(g_out, "FAIL losstest loss | threads | cpus N\n");
+        fprintf(g_out, "FAIL losstest loss | threads | threads3d | cpus N\n");
         failed = 1;
     }
     fclose(g_out);

@@ -239,13 +239,6 @@ void AddModule(const BYTE* base, const UNICODE_STRING& path) {
     g_moduleCount++;
 }
 
-// NtCurrentTeb, out of line: inlined, the compiler's bounds check takes its read of fs:[0x18]
-// for one of address 0x18 and warns at every use.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"
-__attribute__((noinline)) TEB* CurrentTeb() { return NtCurrentTeb(); }
-#pragma GCC diagnostic pop
-
 // The loaded modules, sorted by address. `tryLock`: in the crash handler (see above).
 void TakeModules(bool tryLock) {
     ULONG disposition = 0;

@@ -2,8 +2,8 @@
 // Radeons and Intel's GPUs have them, to run dd2d9's path for those (Wine's Direct3D has INTZ
 // alone). Copied as d3d9.dll beside the program, with d3d9=game in dd2d9.ini (and Wine's
 // d3d9=n,b), it loads the system's d3d9.dll and patches its objects: INTZ and RESZ aren't
-// there, and a DF24 or DF16 depth texture is made as INTZ. At the end it adds the depth
-// textures it made to dfshim.txt beside it.
+// there, and a DF24 or DF16 depth texture is made as INTZ. It writes a line to dfshim.txt
+// beside it as it is loaded, and at the end the depth textures it made.
 //
 // The DFSHIM environment variable makes it other GPUs, for dd2d9's other paths (words
 // separated by commas): "nodepth", no DF24 or DF16 either (no Z buffer DirectDraw can read
@@ -251,6 +251,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         GetEnvironmentVariableA("DFSHIM", mode, sizeof(mode));
         g_noDepth = strstr(mode, "nodepth") != nullptr;
         g_noShaders = strstr(mode, "nops") != nullptr;
+        // (Said at once that it is in use: the line at the end isn't written by a process
+        // that ends inside another DLL's detach before this one's turn, as some do under
+        // Wine with the game's threads on several processors.)
+        char path[MAX_PATH + 16];
+        snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);
+        if (FILE* f = fopen(path, "a")) {
+            fprintf(f, "dfshim.dll loaded%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "");
+            fclose(f);
+        }
     } else if (reason == DLL_PROCESS_DETACH) {
         char path[MAX_PATH + 16];
         snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);

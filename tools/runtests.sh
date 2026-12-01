@@ -17,9 +17,10 @@
 # The runs named df-, nodepth- and nops- put build/dfshim.dll in front of Direct3D 9 (as
 # d3d9.dll beside the test, d3d9=game): a GPU with DF24/DF16 depth textures instead of INTZ,
 # one with no depth texture at all, and one without pixel shaders (see tests/dfshim.cpp).
-# They take dd2d9 down the paths this machine's own GPU doesn't. The runs named loss and
-# threads have it lose the Direct3D 9 devices as Windows does (tests/losstest.cpp), and the
-# cpus- ones run that program with cpus= set.
+# They take dd2d9 down the paths this machine's own GPU doesn't. The runs named loss,
+# threads and threads3d have it lose the Direct3D 9 devices as Windows does
+# (tests/losstest.cpp): with the game's threads on one processor (cpus=1, the default) and,
+# -allcpus, on all of them at once (cpus=0). The cpus- ones check cpus= itself.
 #
 # Not run here: ddtest fs8 and focustest (timing, and a person to switch away), ddbench and
 # d3dimbench (measurements), fmtprobe (questions, not checks), tests/wine and tests/sdk
@@ -88,7 +89,7 @@ run() {
     [ -f "$d/$file" ] || note=" (no $file: exit code $code)"
     if [ -n "$SHIM" ] && ! [ -f "$d/dfshim.txt" ]; then note="$note (dfshim.dll wasn't used)"; bad=1; fi
     [ "$code" = 124 ] && note=" (stopped after ${T:-400} seconds)"
-    printf '%-18s %4d pass %3d fail %2d skip%s\n' "$name" "$pass" "$fail" "$skip" "$note"
+    printf '%-19s %4d pass %3d fail %2d skip%s\n' "$name" "$pass" "$fail" "$skip" "$note"
     [ -f "$d/$file" ] && grep '^FAIL' "$d/$file" | cut -c1-240 | sed 's/^/    /'
     if [ "$fail" != 0 ] || [ "$pass" = 0 ] || [ "$code" = 124 ]; then bad=1; fi
     timeout 30 wineserver -w 2>/dev/null  # (the run's last processes gone before the next)
@@ -120,8 +121,11 @@ done
 SHIM=df
 run loss             'log=1'              b   losstest.txt losstest.exe loss
 run threads          'log=1'              b   losstest.txt losstest.exe threads
-run loss-1cpu        'cpus=1'             b   losstest.txt losstest.exe loss
-run threads-1cpu     'cpus=1'             b   losstest.txt losstest.exe threads
+run threads3d        'log=1'              b   losstest.txt losstest.exe threads3d
+# (cpus=1 is the default: the game's threads share a processor above. Here they run at once.)
+run loss-allcpus     'cpus=0'             b   losstest.txt losstest.exe loss
+run threads-allcpus  'cpus=0'             b   losstest.txt losstest.exe threads
+run threads3d-allcpus 'cpus=0'            b   losstest.txt losstest.exe threads3d
 SHIM=
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2

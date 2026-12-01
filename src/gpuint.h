@@ -80,24 +80,7 @@ struct PaletteMap {
     }
 };
 
-// A8R8G8B8 to an RGB layout, as ARGBToPixel converts (rounded to nearest), by table: one
-// entry per channel value, OR-ed together.
-struct ToPixel {
-    uint32_t lut[4][256];  // blue, green, red, alpha
-    explicit ToPixel(const Format& f) {
-        for (uint32_t i = 0; i < 256; i++) {
-            lut[0][i] = ARGBToPixel(f, i);
-            lut[1][i] = ARGBToPixel(f, i << 8);
-            lut[2][i] = ARGBToPixel(f, i << 16);
-            lut[3][i] = ARGBToPixel(f, i << 24);
-        }
-    }
-    uint32_t operator()(uint32_t c) const {
-        return lut[0][c & 0xFF] | lut[1][(c >> 8) & 0xFF] | lut[2][(c >> 16) & 0xFF] | lut[3][c >> 24];
-    }
-};
-
-void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* pal, const ToPixel* to);
+void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* pal, const RowPacker* packer);
 void ZBits(const Format& f, DWORD* mask, DWORD* shift, DWORD* maxv);
 float ZToFloat(const Format& f, DWORD v);
 D3DFORMAT DepthFormat(const Format& f);
@@ -187,14 +170,14 @@ struct GpuSurf final : Gpu::Owner {
     unsigned failedGen = 0;  // creation failed on the device of generation failedGen - 1
     // A palettized render target's palette (its surface's when last bound or read back).
     PaletteMap* pal = nullptr;
-    ToPixel* toPixel = nullptr;  // a converted RGB render target's read-back table
+    RowPacker* packer = nullptr;  // a converted RGB render target's way back from A8R8G8B8
     unsigned serial = 0;  // counts what Direct3D drew into it (a texture copy of it is current while equal)
     bool lost = false;    // the device was reset since: see ReleaseGpuResources
 
     GpuSurf(Gpu* g, Buffer* b, bool d) : gpu(g), buf(b), depth(d) {}
     ~GpuSurf() {
         delete pal;
-        delete toPixel;
+        delete packer;
     }
     // `surf` got what `ms` lacks over `r` (the CPU's changes, a GPU blit, a 2D draw): copied
     // into `ms` before Direct3D next draws there (CopyToMs).

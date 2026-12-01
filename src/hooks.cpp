@@ -390,10 +390,7 @@ bool LeaveAlone(HMODULE m, const wchar_t* path) {
 // The loaded modules, from the loader's own list: in DllMain, where the loader lock (held
 // by this thread) keeps the list still and the tool-help snapshot shouldn't be used.
 void ModulesFromLoader(std::vector<std::pair<HMODULE, std::wstring>>* out) {
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"  // mingw's NtCurrentTeb reads fs:[0x18]
-    const PEB* peb = NtCurrentTeb()->ProcessEnvironmentBlock;
-#pragma GCC diagnostic pop
+    const PEB* peb = CurrentTeb()->ProcessEnvironmentBlock;
     if (!peb || !peb->Ldr) return;
     const LIST_ENTRY* head = &peb->Ldr->InMemoryOrderModuleList;
     for (const LIST_ENTRY* e = head->Flink; e && e != head; e = e->Flink) {

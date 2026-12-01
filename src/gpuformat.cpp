@@ -54,9 +54,10 @@ void RowToGpu(const Buffer* b, int y, uint8_t* dst, const RowConverter* conv) {
 }
 
 // One row of a render target back into the CPU copy.
-void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* pal, const ToPixel* to) {
+void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* pal, const RowPacker* packer) {
     uint8_t* dst = b->Row(y);
     const DWORD bytes = b->fmt.Bytes();
+    const int w = b->w;  // (a local: the loops below are vectorized only with a count no store can change)
     if (!convert) {
         // The bits no channel has. X1R5G5B5's: clear, as XP's software rasterizer and a
         // hardware driver (VMware's) leave it; the GPU's copy has it set. X8R8G8B8's byte:
@@ -67,31 +68,31 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
         if (bytes == 2 && used && used != 0xFFFF) {
             const auto* s16 = reinterpret_cast<const uint16_t*>(src);
             auto* d16 = reinterpret_cast<uint16_t*>(dst);
-            for (int x = 0; x < b->w; x++) d16[x] = uint16_t(s16[x] & used);
+            for (int x = 0; x < w; x++) d16[x] = uint16_t(s16[x] & used);
         } else if (bytes == 4 && used && used != 0xFFFFFFFF) {
             const auto* s32 = reinterpret_cast<const uint32_t*>(src);
             auto* d32 = reinterpret_cast<uint32_t*>(dst);
             if (b->softDrawn) {
-                for (int x = 0; x < b->w; x++) d32[x] = s32[x] & used;
+                for (int x = 0; x < w; x++) d32[x] = s32[x] & used;
             } else {
-                for (int x = 0; x < b->w; x++) d32[x] = s32[x] | ~used;
+                for (int x = 0; x < w; x++) d32[x] = s32[x] | ~used;
             }
         } else {
-            memcpy(dst, src, size_t(b->w) * bytes);
+            memcpy(dst, src, size_t(w) * bytes);
         }
         return;
     }
     const auto* in = reinterpret_cast<const uint32_t*>(src);
     if (b->fmt.pal8) {
-        for (int x = 0; x < b->w; x++) dst[x] = pal ? pal->Index(in[x]) : 0;
+        for (int x = 0; x < w; x++) dst[x] = pal ? pal->Index(in[x]) : 0;
         return;
     }
-    if (to && bytes == 2) {
-        auto* d16 = reinterpret_cast<uint16_t*>(dst);
-        for (int x = 0; x < b->w; x++) d16[x] = uint16_t((*to)(in[x]));
+    // (The packer blits use: SSE2 for 16-bit layouts, a table per channel for the others.)
+    if (packer) {
+        packer->Run(in, dst, w, 0);
         return;
     }
-    for (int x = 0; x < b->w; x++, dst += bytes) WritePixel(dst, bytes, to ? (*to)(in[x]) : ARGBToPixel(b->fmt, in[x]));
+    for (int x = 0; x < w; x++, dst += bytes) WritePixel(dst, bytes, ARGBToPixel(b->fmt, in[x]));
 }
 
 // Four entries at a time: each one's red and green differences squared and summed by one
