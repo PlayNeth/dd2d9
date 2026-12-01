@@ -16,7 +16,8 @@
 #
 # The runs named df-, nodepth- and nops- put build/dfshim.dll in front of Direct3D 9 (as
 # d3d9.dll beside the test, d3d9=game): a GPU with DF24/DF16 depth textures instead of INTZ,
-# one with no depth texture at all, and one without pixel shaders (see tests/dfshim.cpp).
+# one with no depth texture at all, one without pixel shaders, and one that clips the depth
+# of transformed vertices as DXVK does on most Vulkan drivers (see tests/dfshim.cpp).
 # They take dd2d9 down the paths this machine's own GPU doesn't. The runs named loss,
 # threads and threads3d have it lose the Direct3D 9 devices as Windows does
 # (tests/losstest.cpp): with the game's threads on one processor (cpus=1, the default) and,
@@ -111,7 +112,7 @@ run di8mouse         'log=1'              b   di8mouse.txt di8mouse.exe auto
 run di8mouse-7       'log=1'              b   di8mouse.txt di8mouse.exe auto 7
 run di8mouse-com     'log=1'              b   di8mouse.txt di8mouse.exe auto com
 run di8mouse-7-com   'log=1'              b   di8mouse.txt di8mouse.exe auto 7 com
-for SHIM in df nodepth nops; do
+for SHIM in df nodepth nops clip; do
     run $SHIM-default 'log=1' b ddtest.txt   ddtest.exe
     run $SHIM-d3d7-16 'log=1' b d3d7test.txt d3d7test.exe 640 480 16
     run $SHIM-d3d7-32 'log=1' b d3d7test.txt d3d7test.exe 640 480 32

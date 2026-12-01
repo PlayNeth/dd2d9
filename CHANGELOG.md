@@ -3,6 +3,31 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.11.6
+- **NFS Porsche Unleashed's sky has its haze again, not wedges without it.** The game draws
+  its sky a few triangles at a time from a buffer of 100 transformed vertices, picked by
+  indices; one vertex the indices don't use lies behind the eye, with a negative rhw.
+  dd2d9 looked at every vertex in the buffer, took that one for the draw's, and flattened
+  the rhw of the whole draw to 1 (what it does for a draw with a bad rhw, untextured: Moto
+  Racer's menu letters): the depth the game's table fog is taken from was lost there, and
+  those triangles came out unfogged, blue among the orange haze. With indices, only the
+  vertices they name now count, for that and for everything else decided from the
+  vertices (2D draws, emulated W buffering's scale). d3d7test checks an indexed triangle
+  drawn from vertices with an unused negative rhw comes out as without it.
+- **Transformed vertices past depth 0 to 1 with the depth test on are cut at 0 and 1 by
+  dd2d9**, the parts beyond drawn at depth 0 or 1: every pixel the depth it has clamped,
+  as the hardware of the era drew them, with the colours and texture coordinates taken
+  across the cuts as the GPU interpolates them. 1.0.1 left that to Direct3D 9 with
+  clipping off, but DXVK clips depth whatever D3DRS_CLIPPING says, and Wine's own
+  Direct3D cut such triangles too. d3d7test draws a triangle, an indexed strip and an
+  indexed fan past both ends and within the range, and checks the pictures agree inside
+  and the depth read back is the clamped one.
+- The draw trace (`drawtrace=on`) says D3DRS_CLIPPING, and the depth, x and y range of the
+  vertices the draw uses as the game gave them, and whether they were cut.
+- Tests: `dfshim.dll`'s `clip` (`DFSHIM=clip`): a Direct3D 9 that leaves out any draw of
+  transformed vertices with a depth outside 0 to 1, as a crude stand-in for DXVK's
+  clipping; `tools/runtests.sh` runs ddtest and d3d7test behind it.
+
 ## 1.11.5
 What a game reads back is byte for byte what 1.11.4 gave it: render targets of fourteen
 layouts (through both devices) and Z buffers of three, in four sizes each, were drawn into,

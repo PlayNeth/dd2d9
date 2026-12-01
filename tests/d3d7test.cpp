@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 static FILE* g_out;
 static int g_fail;
@@ -585,6 +586,37 @@ static int Run(int w, int h, int bpp) {
         dev->EndScene();
         const DWORD zeroTri = pixel(305, 105), validTri = pixel(365, 105);
         CHECK(zeroTri == 0xFFFFFF && validTri == 0xFFFFFF, "rhw 0 beside valid rhw in one draw: 0x%06lx, valid 0x%06lx", zeroTri, validTri);
+
+        // An indexed draw from vertices of which one it doesn't use has a negative rhw (behind
+        // the eye: NFS Porsche Unleashed's sky, 2 triangles of a buffer of 100). The vertex
+        // isn't drawn and changes nothing: the triangle's colours run as drawn from its own
+        // vertices alone (dd2d9 flattened every rhw of the draw for it, losing the
+        // perspective, and the depth table fog takes).
+        {
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);
+            dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+            Vertex withBad[4] = {{0, 0, 0.5f, -0.01f, 0xFFFFFFFF},
+                                 {300, 300, 0.5f, 1.0f, 0xFFFF0000}, {600, 300, 0.5f, 0.05f, 0xFF0000FF}, {300, 420, 0.5f, 0.05f, 0xFF0000FF}};
+            Vertex own[3] = {withBad[1], withBad[2], withBad[3]};
+            WORD used[3] = {1, 2, 3}, all[3] = {0, 1, 2};
+            dev->BeginScene();
+            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, withBad, 4, used, 3, 0);
+            dev->EndScene();
+            const DWORD a1 = pixel(400, 305), a2 = pixel(330, 380);
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);
+            dev->BeginScene();
+            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, own, 3, all, 3, 0);
+            dev->EndScene();
+            const DWORD b1 = pixel(400, 305), b2 = pixel(330, 380);
+            const auto alike = [](DWORD x, DWORD y) {
+                for (int sh = 0; sh < 24; sh += 8)
+                    if (std::abs(int((x >> sh) & 0xFF) - int((y >> sh) & 0xFF)) > 8) return false;
+                return true;
+            };
+            CHECK(alike(a1, b1) && alike(a2, b2) && a1 != 0,
+                  "an indexed draw's unused vertex with a negative rhw changes nothing: 0x%06lx 0x%06lx, drawn without it 0x%06lx 0x%06lx",
+                  a1, a2, b1, b2);
+        }
 
         // Transformed vertices past depth 1 with the depth test on (NFS Porsche Unleashed's
         // sky haze, z up to 11): the hardware of the era clamped the depth per pixel and drew
@@ -1249,6 +1281,121 @@ static int Run(int w, int h, int bpp) {
                       "lock reads %d, %d, %d",
                       readable ? "" : " (not readable here: no depth texture or pixel shaders, antialiasing without RESZ, or zaccess=off)", zq, zc, blocked, passed, wq,
                       wf, wz);
+            }
+            // Transformed vertices past depth 0 to 1 with the depth test on, as NFS Porsche
+            // Unleashed's sky (z up to 11, the dome from -100 to 700): the whole shape drawn,
+            // its depth clamped pixel by pixel. DXVK has Direct3D 9 clip them whatever
+            // D3DRS_CLIPPING says (wedges of sky missing on RADV), so dd2d9 cuts them at depth
+            // 0 and 1 itself: the pieces must give the picture the shape gives drawn within the
+            // range (colours across the cuts as the GPU interpolates them, with the rhw), and the
+            // depth the clamp gives. (dfshim.dll's "clip" leaves out any draw that reaches
+            // Direct3D 9 with a depth outside the range.) A triangle list, an indexed strip and
+            // an indexed fan, each drawn once within the range and once past both ends.
+            {
+                dev->SetRenderState(D3DRENDERSTATE_ZENABLE, D3DZB_TRUE);
+                dev->SetRenderState(D3DRENDERSTATE_ZWRITEENABLE, TRUE);
+                dev->SetRenderState(D3DRENDERSTATE_ZFUNC, D3DCMP_ALWAYS);
+                // (x, y, rhw, colour; z given per drawing.)
+                struct Corner { float x, y, rhw; DWORD c; };
+                const Corner shape[5] = {{20, 300, 1.0f, 0xFFFF0000}, {300, 290, 0.25f, 0xFF00FF00}, {40, 470, 0.5f, 0xFF0000FF},
+                                         {280, 460, 2.0f, 0xFFFFFFFF}, {160, 380, 1.0f, 0xFF808080}};
+                const float inside[5] = {0.2f, 0.8f, 0.4f, 0.6f, 0.5f}, past[5] = {-1.0f, 2.2f, 0.4f, 1.6f, 0.5f};
+                const WORD strip[4] = {0, 1, 2, 3}, fan[5] = {4, 0, 1, 3, 2};
+                auto draw = [&](int how, const float* z, float dx) {
+                    Vertex v[5];
+                    for (int i = 0; i < 5; i++) v[i] = {shape[i].x + dx, shape[i].y, z[i], shape[i].rhw, shape[i].c};
+                    dev->BeginScene();
+                    if (how == 0) dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, v, 3, 0);
+                    else if (how == 1) dev->DrawIndexedPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, v, 5, const_cast<WORD*>(strip), 4, 0);
+                    else dev->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, v, 5, const_cast<WORD*>(fan), 5, 0);
+                    dev->EndScene();
+                };
+                // The back buffer's pixels in [x0, x0 + 300) x [280, 480), as 888.
+                std::vector<DWORD> left(300 * 200), right(300 * 200);
+                auto grab = [&](int x0, std::vector<DWORD>& to) {
+                    DDSURFACEDESC2 l = {};
+                    l.dwSize = sizeof(l);
+                    if (FAILED(back->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) return;
+                    for (int y = 0; y < 200; y++)
+                        for (int x = 0; x < 300; x++) {
+                            const BYTE* row = static_cast<BYTE*>(l.lpSurface) + (280 + y) * l.lPitch;
+                            DWORD c;
+                            if (l.ddpfPixelFormat.dwRGBBitCount == 16) {
+                                const DWORD p = reinterpret_cast<const WORD*>(row)[x0 + x];
+                                c = ((p >> 11) << 19) | (((p >> 5) & 63) << 10) | ((p & 31) << 3);
+                            } else {
+                                c = reinterpret_cast<const DWORD*>(row)[x0 + x] & 0xFFFFFF;
+                            }
+                            to[size_t(y) * 300 + x] = c;
+                        }
+                    back->Unlock(nullptr);
+                };
+                // (16 bits: dithering may differ a step between the two.)
+                const int tolerance = bpp == 16 ? 9 : 2;
+                static const char* const kHow[3] = {"triangle", "indexed strip", "indexed fan"};
+                for (int how = 0; how < 3; how++) {
+                    dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
+                    draw(how, inside, 0.0f);
+                    draw(how, past, 320.0f);
+                    grab(0, left);
+                    grab(320, right);
+                    // (A pixel whose centre lies on the shape's outline may go either way: the
+                    // pieces' corners on it are rounded. Inside, every pixel must agree.)
+                    int differ = 0, onEdge = 0, covered = 0, worst = 0;
+                    for (int y = 0; y < 200; y++)
+                        for (int x = 0; x < 300; x++) {
+                            const size_t i = size_t(y) * 300 + x;
+                            covered += left[i] != 0 || right[i] != 0;
+                            int d = 0;
+                            for (int sh = 0; sh < 24; sh += 8) d = std::max(d, std::abs(int((left[i] >> sh) & 0xFF) - int((right[i] >> sh) & 0xFF)));
+                            if (d <= tolerance) continue;
+                            bool edge = false;
+                            for (int ny = std::max(0, y - 1); ny <= std::min(199, y + 1); ny++)
+                                for (int nx = std::max(0, x - 1); nx <= std::min(299, x + 1); nx++) edge |= left[size_t(ny) * 300 + nx] == 0;
+                            if (edge) onEdge++;
+                            else differ++, worst = std::max(worst, d);
+                        }
+                    CHECK(covered > 1000 && differ == 0 && onEdge * 100 <= covered,
+                          "%s past depth 0 and 1 (depth test on): as drawn within the range but for %d of %d pixels inside (by %d at most) "
+                          "and %d on its outline",
+                          kHow[how], differ, covered, worst, onEdge);
+                }
+                // The depth written: the clamp of what the corners' depths give the pixel, read
+                // through DirectDraw (where it can be: as the check before).
+                char za[16] = "";
+                GetPrivateProfileStringA("dd2d9", "zaccess", "on", za, sizeof(za), ".\\dd2d9.ini");
+                const bool antialiased = GetPrivateProfileIntA("dd2d9", "antialiasing", 0, ".\\dd2d9.ini") >= 2;
+                const bool readable = GpuReadsDepth16() && (!antialiased || GpuResolvesDepth()) &&
+                                      !(!_stricmp(za, "off") || !strcmp(za, "0") || !_stricmp(za, "false") || !_stricmp(za, "no"));
+                dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 0.5f, 0);
+                draw(0, past, 0.0f);
+                // The plane through the triangle's corners: z = a x + b y + c.
+                const double x0 = shape[0].x, y0 = shape[0].y, x1 = shape[1].x, y1 = shape[1].y, x2 = shape[2].x, y2 = shape[2].y;
+                const double det = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                const double pa = ((past[1] - past[0]) * (y2 - y0) - (past[2] - past[0]) * (y1 - y0)) / det;
+                const double pb = ((x1 - x0) * (past[2] - past[0]) - (x2 - x0) * (past[1] - past[0])) / det;
+                const double pc = past[0] - pa * x0 - pb * y0;
+                // (Half a pixel either way: where a centre falls on that slope.)
+                const double slack = (std::fabs(pa) + std::fabs(pb)) * 0.5 * 65535.0 + 3.0;
+                const int at[4][2] = {{30, 305}, {120, 330}, {200, 300}, {60, 420}};
+                int bad = 0;
+                char seen[200] = "";
+                DDSURFACEDESC2 l = {};
+                l.dwSize = sizeof(l);
+                if (SUCCEEDED(zbuf->Lock(nullptr, &l, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+                    for (const auto& q : at) {
+                        const double want = std::clamp(pa * q[0] + pb * q[1] + pc, 0.0, 1.0) * 65535.0;
+                        const int got = reinterpret_cast<const WORD*>(static_cast<const BYTE*>(l.lpSurface) + q[1] * l.lPitch)[q[0]];
+                        bad += std::fabs(got - want) > slack;
+                        snprintf(seen + strlen(seen), sizeof(seen) - strlen(seen), "%s%d (%.0f)", seen[0] ? ", " : "", got, want);
+                    }
+                    zbuf->Unlock(nullptr);
+                } else {
+                    bad = 4;
+                }
+                CHECK(bad == 0 || !readable, "triangle past depth 0 and 1: its depth clamped pixel by pixel%s: %s",
+                      readable ? "" : " (not readable here)", seen);
+                dev->SetRenderState(D3DRENDERSTATE_ZFUNC, D3DCMP_LESSEQUAL);
             }
             // A 2D label drawn with the depth test passing always but writing depth, then a
             // translucent panel behind it (NFS Porsche Unleashed's menu): the label's depth keeps

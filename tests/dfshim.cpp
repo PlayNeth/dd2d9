@@ -7,7 +7,12 @@
 //
 // The DFSHIM environment variable makes it other GPUs, for dd2d9's other paths (words
 // separated by commas): "nodepth", no DF24 or DF16 either (no Z buffer DirectDraw can read
-// back); "nops", no pixel shaders (the caps say version 0.0 and CreatePixelShader fails).
+// back); "nops", no pixel shaders (the caps say version 0.0 and CreatePixelShader fails);
+// "clip", a Direct3D 9 that clips transformed vertices' depth to 0 to 1 whatever
+// D3DRS_CLIPPING says, as DXVK does on most Vulkan drivers (Wine's own Direct3D, and DXVK on
+// Mesa's lavapipe, clamp it): a draw of transformed vertices (POSITIONT) with a depth outside
+// that range isn't drawn at all here, a cruder cut than the GPU's that no check can miss.
+// dfshim.txt says how many.
 //
 // It also loses devices, as Windows does at a mode change or Alt+Tab and Wine never does:
 // DfshimLose(1) makes every device lost (TestCooperativeLevel and Present answer
@@ -34,9 +39,10 @@ constexpr D3DFORMAT kDf16 = D3DFORMAT(MAKEFOURCC('D', 'F', '1', '6'));
 // IDirect3DDevice9's CreateTexture.
 constexpr int kCheckDeviceFormat = 10, kGetDeviceCaps = 14, kCreateDevice = 16, kCreateTexture = 23;
 constexpr int kDeviceGetDeviceCaps = 7, kCreatePixelShader = 106;
+constexpr int kDrawPrimitiveUP = 83, kDrawIndexedPrimitiveUP = 84, kSetVertexDeclaration = 87;
 constexpr int kRelease = 2, kTestCooperativeLevel = 3, kCreateAdditionalSwapChain = 13, kReset = 16, kPresent = 17;
 constexpr int kSwapChainPresent = 3;
-bool g_noDepth, g_noShaders;  // DFSHIM
+bool g_noDepth, g_noShaders, g_clip;  // DFSHIM
 
 using CheckFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT);
 using CreateDeviceFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*,
@@ -205,6 +211,57 @@ void Patch(void* object, int slot, Fn fn, Fn* old) {
     VirtualProtect(entry, sizeof(void*), prot, &prot);
 }
 
+// clip: where the vertex declaration set last has its POSITIONT (stream 0), or -1.
+int g_positionT = -1;
+LONG g_clipped;  // draws not drawn
+using SetDeclFn = HRESULT(WINAPI*)(IDirect3DDevice9*, IDirect3DVertexDeclaration9*);
+using DrawUpFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
+using DrawIndexedUpFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT,
+                                         const void*, UINT);
+SetDeclFn g_setDecl;
+DrawUpFn g_drawUp;
+DrawIndexedUpFn g_drawIndexedUp;
+HRESULT WINAPI SetVertexDeclaration(IDirect3DDevice9* d, IDirect3DVertexDeclaration9* decl) {
+    g_positionT = -1;
+    D3DVERTEXELEMENT9 e[MAXD3DDECLLENGTH + 1];
+    UINT n = MAXD3DDECLLENGTH + 1;
+    if (decl && SUCCEEDED(decl->GetDeclaration(e, &n)))
+        for (UINT i = 0; i < n && e[i].Stream != 0xFF; i++)
+            if (e[i].Stream == 0 && e[i].Usage == D3DDECLUSAGE_POSITIONT) g_positionT = e[i].Offset;
+    return g_setDecl(d, decl);
+}
+UINT VertexCount(D3DPRIMITIVETYPE type, UINT prims) {
+    switch (type) {
+    case D3DPT_POINTLIST: return prims;
+    case D3DPT_LINELIST: return prims * 2;
+    case D3DPT_LINESTRIP: return prims + 1;
+    case D3DPT_TRIANGLELIST: return prims * 3;
+    default: return prims + 2;  // strips and fans
+    }
+}
+// Whether a transformed vertex among these has a depth outside 0 to 1 (counted when so).
+bool DepthOut(const void* verts, UINT first, UINT count, UINT stride) {
+    if (g_positionT < 0 || !verts) return false;
+    for (UINT i = first; i < first + count; i++) {
+        float z;
+        memcpy(&z, static_cast<const BYTE*>(verts) + size_t(i) * stride + g_positionT + 8, 4);
+        if (!(z >= 0.0f && z <= 1.0f)) {
+            InterlockedIncrement(&g_clipped);
+            return true;
+        }
+    }
+    return false;
+}
+HRESULT WINAPI DrawUp(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT prims, const void* verts, UINT stride) {
+    if (DepthOut(verts, 0, VertexCount(type, prims), stride)) return D3D_OK;
+    return g_drawUp(d, type, prims, verts, stride);
+}
+HRESULT WINAPI DrawIndexedUp(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT prims,
+                             const void* indices, D3DFORMAT format, const void* verts, UINT stride) {
+    if (DepthOut(verts, minIndex, vertices, stride)) return D3D_OK;
+    return g_drawIndexedUp(d, type, minIndex, vertices, prims, indices, format, verts, stride);
+}
+
 HRESULT WINAPI CreateSwapChain(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp, IDirect3DSwapChain9** out) {
     const HRESULT hr = g_createSwap(d, pp, out);
     if (SUCCEEDED(hr) && out && *out) Patch(*out, kSwapChainPresent, &SwapPresent, &g_swapPresent);
@@ -232,6 +289,11 @@ HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND f
             }
         LeaveCriticalSection(&g_cs);
         Patch(*out, kCreateTexture, &CreateTexture, &g_createTexture);
+        if (g_clip) {
+            Patch(*out, kSetVertexDeclaration, &SetVertexDeclaration, &g_setDecl);
+            Patch(*out, kDrawPrimitiveUP, &DrawUp, &g_drawUp);
+            Patch(*out, kDrawIndexedPrimitiveUP, &DrawIndexedUp, &g_drawIndexedUp);
+        }
         if (g_noShaders) {
             Patch(*out, kDeviceGetDeviceCaps, &DeviceGetDeviceCaps, &g_deviceCaps);
             Patch(*out, kCreatePixelShader, &CreatePixelShader, &g_createShader);
@@ -251,13 +313,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         GetEnvironmentVariableA("DFSHIM", mode, sizeof(mode));
         g_noDepth = strstr(mode, "nodepth") != nullptr;
         g_noShaders = strstr(mode, "nops") != nullptr;
+        g_clip = strstr(mode, "clip") != nullptr;
         // (Said at once that it is in use: the line at the end isn't written by a process
         // that ends inside another DLL's detach before this one's turn, as some do under
         // Wine with the game's threads on several processors.)
         char path[MAX_PATH + 16];
         snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);
         if (FILE* f = fopen(path, "a")) {
-            fprintf(f, "dfshim.dll loaded%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "");
+            fprintf(f, "dfshim.dll loaded%s%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "", g_clip ? " (clip)" : "");
             fclose(f);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
@@ -266,6 +329,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         if (FILE* f = fopen(path, "a")) {
             fprintf(f, "depth textures made as INTZ: %ld DF24, %ld DF16%s%s\n", g_made24, g_made16,
                     g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "");
+            if (g_clip) fprintf(f, "draws not drawn for a transformed depth outside 0 to 1 (clip): %ld\n", g_clipped);
             fclose(f);
         }
     }
