@@ -1,0 +1,78 @@
+; dd2d9: transformed vertices (x, y, z, rhw on the screen) with GpuContext::
+; Draw's fix-ups made here instead of in a copy: emulated W buffering's depth, rhw flattened or
+; bad rhw replaced, depth clamped, alternatepixelcenter. vs_2_0, at most one constant register
+; read per instruction.
+;
+; c0  screen to D3D9's x and y: x * c0.x + c0.z, y * c0.y + c0.w (the viewport D3D9 has)
+; c1  the draw's smallest valid rhw, then depth from rhw: c1.y + c1.z * rhw, 0 where rhw > c1.w
+; b0 depth clamped to 0..1, b1 rhw 1 (flattened), b2 bad rhw the smallest valid one, b3 depth
+; from rhw, b4 0 nearer than c1.w, b5 vertex diffuse, b6 vertex specular
+vs_2_0
+def c2, 0, 1, 0.0000000000000000000000000000000000000117549435, 340282346638528859811704183484516925440.0
+dcl_position v0
+dcl_color0 v1
+dcl_color1 v2
+dcl_texcoord0 v3
+dcl_texcoord1 v4
+dcl_texcoord2 v5
+dcl_texcoord3 v6
+dcl_texcoord4 v7
+dcl_texcoord5 v8
+dcl_texcoord6 v9
+dcl_texcoord7 v10
+mov r0, v0
+if b3
+  mov r1, c1
+  mad r0.z, r1.z, r0.w, r1.y
+  max r0.z, r0.z, c2.x
+  min r0.z, r0.z, c2.y
+  if b4
+    sge r1.x, r1.w, r0.w
+    mul r0.z, r0.z, r1.x
+  endif
+endif
+if b0
+  max r0.z, r0.z, c2.x
+  min r0.z, r0.z, c2.y
+endif
+if b2
+  ; valid: FLT_MIN <= rhw <= FLT_MAX; a bad one the smallest valid (from a finite stand-in)
+  sge r1.x, r0.w, c2.z
+  sge r1.y, c2.w, r0.w
+  mul r1.x, r1.x, r1.y
+  max r1.y, r0.w, c2.z
+  min r1.y, r1.y, c2.w
+  mov r1.z, c1.x
+  add r1.y, r1.y, -r1.z
+  mad r0.w, r1.x, r1.y, r1.z
+endif
+if b1
+  mov r0.w, c2.y
+endif
+; to D3D9's clip space: w = 1 / rhw
+rcp r1.w, r0.w
+mov r2, c0
+mad r1.x, r0.x, r2.x, r2.z
+mad r1.y, r0.y, r2.y, r2.w
+mul r1.xyz, r1, r1.w
+mul r1.z, r0.z, r1.w
+mov oPos, r1
+mov r3, c2.y
+if b5
+  mov r3, v1
+endif
+mov r4, c2.x
+if b6
+  mov r4, v2
+endif
+mov oD0, r3
+mov oD1, r4
+mov oFog.x, r4.w
+mov oT0, v3
+mov oT1, v4
+mov oT2, v5
+mov oT3, v6
+mov oT4, v7
+mov oT5, v8
+mov oT6, v9
+mov oT7, v10

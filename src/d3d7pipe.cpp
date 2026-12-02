@@ -468,6 +468,99 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
     return true;
 }
 
+// gpulights=on: a draw of a device with more lights enabled than D3D9 lights at once, lit
+// by the lighting vertex shader (gpulit.cpp) with Lighter's model, every enabled light. Only
+// where the shader does all D3D9's fixed pipeline would have: no vertex blending, no user
+// clip planes, texture coordinates passed through (each stage in use its own set, no
+// generated or transformed ones).
+bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
+                       UINT prims) {
+    if (blendSent_ || rs_[D3DRENDERSTATE_CLIPPLANEENABLE]) return false;
+    // (The stages up to the first disabled one: those D3D9 draws with. Direct3D 7's default
+    // index is 0 at every stage; the shader gives stage s set s.)
+    for (DWORD s = 0; s < 8 && tss_[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++)
+        if (tss_[s][D3DTSS_TEXCOORDINDEX] != s || tss_[s][D3DTSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE) return false;
+    const Layout in(fvf);
+    D3DMATRIX wv, wvp;
+    MatMul(&wv, world_, view_);
+    MatMul(&wvp, wv, proj_);
+    const D3DMATRIX nmat = NormalMatrix(wv);
+    GpuContext::LitParams lp = {};
+    memcpy(lp.toClip, &wvp._11, sizeof lp.toClip);
+    lp.rectFromVp = true;
+    auto set = [&](int reg, float a, float b, float c, float e) {
+        float* f = lp.c[reg - 4];
+        f[0] = a, f[1] = b, f[2] = c, f[3] = e;
+    };
+    const float(*Wv)[4] = reinterpret_cast<const float(*)[4]>(&wv._11);
+    const float(*Nm)[4] = reinterpret_cast<const float(*)[4]>(&nmat._11);
+    for (int r = 0; r < 4; r++) set(4 + r, Wv[r][0], Wv[r][1], Wv[r][2], Wv[r][3]);
+    for (int r = 0; r < 3; r++) set(8 + r, Nm[r][0], Nm[r][1], Nm[r][2], 0);
+    const D3DMATERIAL7& m = mat_;
+    set(11, m.dvPower, 0, 0, 0);
+    // Each material colour's source (Lighter::Light's `source`): the vertex's diffuse or
+    // specular where COLORVERTEX asks for one it has, else the material's.
+    const bool colorVertex = rs_[D3DRENDERSTATE_COLORVERTEX] == TRUE;
+    const DWORD states[4] = {D3DRENDERSTATE_DIFFUSEMATERIALSOURCE, D3DRENDERSTATE_AMBIENTMATERIALSOURCE,
+                             D3DRENDERSTATE_SPECULARMATERIALSOURCE, D3DRENDERSTATE_EMISSIVEMATERIALSOURCE};
+    const D3DCOLORVALUE* own[4] = {&m.dcvDiffuse, &m.dcvAmbient, &m.dcvSpecular, &m.dcvEmissive};
+    for (int k = 0; k < 4; k++) {
+        const DWORD s = rs_[states[k]];
+        const bool fromD = colorVertex && s == D3DMCS_COLOR1 && in.diffuse >= 0;
+        const bool fromS = colorVertex && s == D3DMCS_COLOR2 && in.specular >= 0;
+        const float km = fromD || fromS ? 0.0f : 1.0f;
+        set(12 + k, 0, fromD ? 1.0f : 0.0f, fromS ? 1.0f : 0.0f, 0);
+        set(16 + k, own[k]->r * km, own[k]->g * km, own[k]->b * km, own[k]->a * km);
+    }
+    const Color amb = FromArgb(rs_[D3DRENDERSTATE_AMBIENT]);
+    set(20, amb.r, amb.g, amb.b, 0);
+    // Vertex fog as SendFog sends it to D3D9 (its exp rule, its start equal to end), where
+    // no table fog is on (that one D3D9 takes from the position).
+    DWORD mode = rs_[140];
+    if ((mode == D3DFOG_EXP || mode == D3DFOG_EXP2) && rs_[137] != TRUE && (fvf & D3DFVF_SPECULAR)) mode = D3DFOG_NONE;
+    float st, en;
+    memcpy(&st, &rs_[36], 4);
+    memcpy(&en, &rs_[37], 4);
+    if (st == en && std::isfinite(st) && rs_[35] == D3DFOG_NONE && mode == D3DFOG_LINEAR) st = 2e9f, en = 1e9f;
+    float dens;
+    memcpy(&dens, &rs_[38], 4);
+    set(22, st, en, dens, en != st ? 1.0f / (en - st) : 0.0f);
+    const bool fog = rs_[28] == TRUE && rs_[35] == D3DFOG_NONE && mode != D3DFOG_NONE && mode != 0xFFFFFFFF;
+    BOOL* b = lp.b;
+    b[0] = TRUE, b[1] = rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE, b[2] = FALSE;
+    b[3] = rs_[D3DRENDERSTATE_NORMALIZENORMALS] == TRUE, b[4] = rs_[D3DRENDERSTATE_LOCALVIEWER] == TRUE;
+    b[5] = fog, b[6] = mode == D3DFOG_LINEAR, b[7] = mode == D3DFOG_EXP, b[8] = mode == D3DFOG_EXP2;
+    b[9] = rs_[D3DRENDERSTATE_RANGEFOGENABLE] == TRUE, b[10] = in.diffuse >= 0, b[11] = in.specular >= 0;
+    b[12] = TRUE, b[13] = st == en;  // (specular alpha: the material's, Lighter)
+    static float L[kLitMaxLights * 8][4];  // (g_lock held)
+    UINT nl = 0;
+    for (const Light& s : lights_) {
+        if (!s.set || !s.enabled) continue;
+        if (nl == kLitMaxLights) return false;
+        const D3DLIGHT7& l = s.l;
+        const Vec3 pos = XformPoint({l.dvPosition.x, l.dvPosition.y, l.dvPosition.z}, view_);
+        const Vec3 dir = Norm(XformDir({l.dvDirection.x, l.dvDirection.y, l.dvDirection.z}, view_));
+        const bool directional = l.dltType == D3DLIGHT_DIRECTIONAL, spot = l.dltType == D3DLIGHT_SPOT;
+        float ct = cosf(l.dvTheta * 0.5f), cp = cosf(l.dvPhi * 0.5f), k = 0.0f;
+        if (spot && ct > cp) k = 1.0f / (ct - cp);
+        else ct = -2.0f;  // (no falloff between the cones: Lighter's rho < ct && ct > cp)
+        if (!spot) cp = -2.0f;
+        const float row[8][4] = {{l.dcvDiffuse.r, l.dcvDiffuse.g, l.dcvDiffuse.b, directional ? 1.0f : 0.0f},
+                                 {pos.x, pos.y, pos.z, l.dvRange},
+                                 {-dir.x, -dir.y, -dir.z, 0},
+                                 {dir.x, dir.y, dir.z, 1},
+                                 {l.dvAttenuation0, l.dvAttenuation1, l.dvAttenuation2, 0},
+                                 {ct, cp, k, l.dvFalloff},
+                                 {l.dcvSpecular.r, l.dcvSpecular.g, l.dcvSpecular.b, 0},
+                                 {l.dcvAmbient.r, l.dcvAmbient.g, l.dcvAmbient.b, 0}};
+        memcpy(&L[nl * 8], row, sizeof row);
+        nl++;
+    }
+    lp.lights = L;
+    lp.nLights = nl;
+    return ctx_.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE);
+}
+
 // Does the processing of V §8.5 on the CPU: transform (always), clip codes (D3DVOP_CLIP),
 // lighting (D3DVOP_LIGHT, whatever D3DRENDERSTATE_LIGHTING says), extents (D3DVOP_EXTENTS).
 static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD count, const uint8_t* src, UINT srcStride,

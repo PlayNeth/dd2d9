@@ -3,6 +3,50 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.12.0
+- **Direct3D 3-6 meshes and execute buffers transformed and lit on the GPU** (`gpumesh`,
+  `gpuexec`, on by default). XP's DirectX 3-6 had no hardware T&L: its front end transformed,
+  lit and clipped every vertex on the CPU, and so did dd2d9. Now a vertex shader does it
+  with the same models: Direct3D 3/5 and 6 lights (point, spot, directional, parallel
+  point, their attenuation and range), COLORVERTEX, specular, vertex and range fog. The
+  picture is the CPU path's within one 8-bit step (d3dimbench's meshes, `ddtest mesh` with
+  either). wrapbench on RADV: the DirectX 6 and 5 meshes from 869 and 872 frames a second to
+  6230 and 6276, execute buffers from 763 to 3054. Execute buffers keep their positions and
+  clip codes on the CPU (games branch on the status they make, and pick with them); a
+  triangle using vertices of two different PROCESSVERTICES has those lit on the CPU when it
+  is drawn, with the states as they are then. Drawn the CPU's way still: Ramp devices,
+  emulated W buffering, table fog (Direct3D 9 may take its depth from w with a shader, where
+  the hardware of the era took z: `ddtest mesh`'s perspective check), a texture stage that
+  takes another stage's coordinates (D3DTSS_TEXCOORDINDEX: Wine's test_texcoordindex), more
+  than 29 lights.
+- **The clip status and extents of those draws are kept once the game sets or reads them**
+  (SetClipStatus, GetClipStatus): from then on their positions are made on the CPU as well.
+  Until then they are left as they were: a draw before the game's first asking isn't in
+  them (dd2d9's own; XP's front end updated them at every draw).
+- **Direct3D 7 with more than 8 lights enabled drawn by the same shader** (`gpulights`, on
+  by default): every light, with Direct3D 7's lighting, where 1.11 lit those draws on the
+  CPU. Not with vertex blending, user clip planes, or generated or transformed texture
+  coordinates. d3d7test's nine-light check now reads 0xe62900, as expected (the CPU path
+  read 0xe72800).
+- **Transformed vertices' fix-ups made by a vertex shader** (`gputl`, on by default):
+  emulated W buffering's depth, rhw flattened or replaced, alternatepixelcenter and depth
+  clamped no longer copy every vertex of such a draw first. Not where the draw is cut at
+  depth 0 and 1.
+- **16-bit render targets drawn in 32 bits converted on the GPU when read back**
+  (`gpureadback`, on by default; render32, antialiasing): 565, 555, 1555 and 4444 by
+  StretchRect, read back at half the size, rounded as the CPU's conversion rounds.
+- **1.11.6's slowdown of the CPU path taken back** (`gpumesh=off`, and the draws the shader
+  doesn't take). 1.11.6 looked at the vertices an indexed draw of transformed vertices names
+  (NFS Porsche Unleashed's sky) by copying each one out at every index, on every such draw,
+  and dd2d9's own Direct3D 3-6 pipeline draws every mesh that way: the time spent in a
+  DrawIndexedPrimitive of a 9409-vertex sphere went from 672 to 1374 microseconds, an
+  execute buffer's from 326 to 650 (d3dimbench). The range of vertices is scanned first
+  again, as 1.11.5 did; only where it shows something that changes how the draw is made (a
+  bad rhw, a depth outside 0 to 1, rhw values far apart or nearer than a W buffer reaches,
+  emulated W buffering) are the vertices the indices name looked at alone. Porsche
+  Unleashed's sky takes that path, and d3d7test's check of it passes. 620 and 234
+  microseconds now; the same output (d3dimbench's hashes).
+
 ## 1.11.6
 - **NFS Porsche Unleashed's sky has its haze again, not wedges without it.** The game draws
   its sky a few triangles at a time from a buffer of 100 transformed vertices, picked by

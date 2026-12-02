@@ -1,0 +1,250 @@
+; dd2d9: untransformed vertices transformed, lit and fogged as XP's front
+; ends did (Direct3D 3/5, 6 and 7 lights), for the fixed pixel pipeline. vs_2_0, at most one
+; constant register read per instruction.
+;
+; c0-c3   the model to D3D9's clip space (rows)      c4-c7   the model to camera space (rows)
+; c8-c10  the normal's matrix (rows)                 c11.x   the material's power
+; c12-c15 colour sources of the material's diffuse, ambient, specular, emissive: .y the
+;         vertex diffuse's weight, .z the vertex specular's (the material's own: in c16-c19)
+; c16-c19 the material's diffuse, ambient, specular, emissive, times their own weight
+; c20     the ambient light                          c22     fog start, end, density, 1 / (end - start)
+; c24...  the lights, 8 each (gpulit.cpp)            i0      (lights, 0, 8)
+; b0 lit, b1 specular, b2 the normal keeps its model length, b3 normalized, b4 local viewer,
+; b5 vertex fog computed, b6 linear, b7 exp, b8 exp2, b9 range fog, b10 vertex diffuse,
+; b11 vertex specular, b12 specular alpha the material's, b13 fog start = end, b14 any light
+vs_2_0
+def c21, 1.44269504, 0, 0, 0
+def c23, 0, 1, 0.0000000001, 1000
+dcl_position v0
+dcl_normal v1
+dcl_color0 v2
+dcl_color1 v3
+dcl_texcoord0 v4
+dcl_texcoord1 v5
+dcl_texcoord2 v6
+dcl_texcoord3 v7
+dcl_texcoord4 v8
+dcl_texcoord5 v9
+dcl_texcoord6 v10
+dcl_texcoord7 v11
+; position
+mul r0, v0.x, c0
+mad r0, v0.y, c1, r0
+mad r0, v0.z, c2, r0
+add oPos, r0, c3
+; P: camera space
+mul r1.xyz, v0.x, c4
+mad r1.xyz, v0.y, c5, r1
+mad r1.xyz, v0.z, c6, r1
+add r1.xyz, r1, c7
+; the vertex's colours (r9 diffuse, r10 specular): white and black without them
+mov r9, c23.y
+if b10
+  mov r9, v2
+endif
+mov r10, c23.x
+if b11
+  mov r10, v3
+endif
+if b0
+  ; N
+  mul r2.xyz, v1.x, c8
+  mad r2.xyz, v1.y, c9, r2
+  mad r2.xyz, v1.z, c10, r2
+  if b2
+    ; |n0| / |N|, where |N| > 0
+    dp3 r11.x, r2, r2
+    dp3 r11.y, v1, v1
+    max r11.z, r11.x, c23.z
+    rcp r11.z, r11.z
+    mul r11.y, r11.y, r11.z
+    rsq r11.y, r11.y
+    rcp r11.y, r11.y
+    slt r11.x, c23.x, r11.x
+    add r11.y, r11.y, -c23.y
+    mad r11.y, r11.x, r11.y, c23.y
+    mul r2.xyz, r2, r11.y
+  endif
+  if b3
+    dp3 r11.x, r2, r2
+    max r11.x, r11.x, c23.z
+    rsq r11.x, r11.x
+    mul r2.xyz, r2, r11.x
+  endif
+  ; toward the eye
+  mov r3.xy, c23.x
+  mov r3.z, -c23.y
+  if b4
+    dp3 r11.x, r1, r1
+    max r11.x, r11.x, c23.z
+    rsq r11.x, r11.x
+    mul r3.xyz, -r1, r11.x
+  endif
+  ; the material's colours: r4 diffuse, r5 ambient, r6 specular, r7 emissive
+  mov r11, c12
+  mad r4, r9, r11.y, c16
+  mad r4, r10, r11.z, r4
+  mov r11, c13
+  mad r5, r9, r11.y, c17
+  mad r5, r10, r11.z, r5
+  mov r11, c14
+  mad r6, r9, r11.y, c18
+  mad r6, r10, r11.z, r6
+  mov r11, c15
+  mad r7, r9, r11.y, c19
+  mad r7, r10, r11.z, r7
+  ; r7: diffuse sum, r8: specular sum
+  mad r7.xyz, c20, r5, r7
+  mov r8.xyz, c23.x
+  if b14
+  loop aL, i0
+    ; L (r9), from the light's position or its constant direction (directional)
+    mov r10.xyz, c25[aL]
+    add r10.xyz, r10, -r1
+    dp3 r11.x, r10, r10
+    max r11.y, r11.x, c23.z
+    rsq r11.y, r11.y
+    mul r9.xyz, r10, r11.y
+    rcp r11.z, r11.y
+    mov r10.xyz, c26[aL]
+    add r10.xyz, r10, -r9
+    mad r9.xyz, c24[aL].w, r10, r9
+    ; r11.x d2, r11.z dist; a = a0 + a1 dist + a2 d2 (r11.w)
+    mov r10, c28[aL]
+    mad r11.w, r10.y, r11.z, r10.x
+    mad r11.w, r10.z, r11.x, r11.w
+    ; Direct3D 6: t = (range - dist) / range, f6 = a0 + a1 t + a2 t t (r3.w), in range: d2 < range2 (r2.w)
+    mov r1.w, c25[aL].w
+    add r2.w, r1.w, -r11.z
+    mul r2.w, r2.w, r10.w
+    mad r3.w, r10.z, r2.w, r10.y
+    mad r3.w, r3.w, r2.w, r10.x
+    mov r2.w, c30[aL].w
+    slt r2.w, r11.x, r2.w
+    ; Direct3D 3/5: f5 = 1 / max(a, 1) (r10.x), a <= 1000 (r10.y)
+    max r10.x, r11.w, c23.y
+    rcp r10.x, r10.x
+    sge r10.y, c23.w, r11.w
+    ; Direct3D 7: f7 = a > 0 ? 1 / a : 1 (r11.w), dist <= range (r10.z)
+    slt r10.z, c23.x, r11.w
+    max r11.w, r11.w, c23.z
+    rcp r11.w, r11.w
+    add r11.w, r11.w, -c23.y
+    mad r11.w, r10.z, r11.w, c23.y
+    sge r10.z, r1.w, r11.z
+    ; the light's model: weights w6 (r11.x), w5 (r11.y), directional (r11.z), w7 (r1.w)
+    mov r11.x, c26[aL].w
+    mov r11.y, c31[aL].w
+    mov r11.z, c24[aL].w
+    add r1.w, r11.x, r11.y
+    add r1.w, r1.w, r11.z
+    add r1.w, -r1.w, c23.y
+    ; f (r9.w), and whether the light reaches (r8.w)
+    mul r9.w, r11.x, r3.w
+    mad r9.w, r11.y, r10.x, r9.w
+    mad r9.w, r1.w, r11.w, r9.w
+    add r9.w, r9.w, r11.z
+    mul r8.w, r11.x, r2.w
+    mad r8.w, r11.y, r10.y, r8.w
+    mad r8.w, r1.w, r10.z, r8.w
+    add r8.w, r8.w, r11.z
+    ; spot: ca = -L.dir; out beyond phi; between theta and phi the falloff, a power (6, 7)
+    ; or linear (3/5) (cones of -2 for the others: no effect)
+    mov r10.xyz, c27[aL]
+    dp3 r11.x, r9, r10
+    mov r10, c29[aL]
+    slt r11.y, r10.y, -r11.x
+    mul r8.w, r8.w, r11.y
+    slt r11.z, -r11.x, r10.x
+    add r11.w, -r11.x, -r10.y
+    mul r1.w, r11.w, r10.z
+    max r1.w, r1.w, c23.z
+    pow r1.w, r1.w, r10.w
+    add r2.w, r10.x, r11.x
+    mad r2.w, -r2.w, r10.z, c23.y
+    add r1.w, r1.w, -r2.w
+    mad r1.w, c27[aL].w, r1.w, r2.w
+    add r1.w, r1.w, -c23.y
+    mad r1.w, r11.z, r1.w, c23.y
+    mul r9.w, r9.w, r1.w
+    ; ambient (Direct3D 7's lights have one), then diffuse
+    mul r1.w, r9.w, r8.w
+    mov r10.xyz, c31[aL]
+    mul r10.xyz, r10, r5
+    mad r7.xyz, r10, r1.w, r7
+    dp3 r1.w, r2, r9
+    slt r2.w, c23.x, r1.w
+    mul r2.w, r2.w, r8.w
+    mul r1.w, r1.w, r9.w
+    mul r1.w, r1.w, r2.w
+    mov r10.xyz, c24[aL]
+    mul r10.xyz, r10, r4
+    mad r7.xyz, r10, r1.w, r7
+    if b1
+      add r10.xyz, r9, r3
+      dp3 r11.x, r10, r10
+      max r11.x, r11.x, c23.z
+      rsq r11.x, r11.x
+      mul r10.xyz, r10, r11.x
+      dp3 r11.x, r2, r10
+      slt r11.y, c23.x, r11.x
+      mul r11.y, r11.y, r2.w
+      max r11.x, r11.x, c23.z
+      pow r11.x, r11.x, c11.x
+      mul r11.x, r11.x, r9.w
+      mul r11.x, r11.x, r11.y
+      mov r10.xyz, c30[aL]
+      mul r10.xyz, r10, r6
+      mad r8.xyz, r10, r11.x, r8
+    endif
+  endloop
+  endif
+  mov_sat r9.xyz, r7
+  mov r9.w, r4.w
+  mov_sat r10.xyz, r8
+  mov r10.w, c23.x
+  if b12
+    mov r10.w, r6.w
+  endif
+endif
+; vertex fog, into the specular alpha
+if b5
+  mov r11.x, r1.z
+  if b9
+    dp3 r11.x, r1, r1
+    rsq r11.x, r11.x
+    rcp r11.x, r11.x
+  endif
+  mov r11.y, c23.y
+  if b6
+    if b13
+      slt r11.y, r11.x, c22.x
+    else
+      add r11.y, -r11.x, c22.y
+      mul r11.y, r11.y, c22.w
+    endif
+  endif
+  if b7
+    mul r11.y, r11.x, c22.z
+    mul r11.y, r11.y, c21.x
+    exp r11.y, -r11.y
+  endif
+  if b8
+    mul r11.y, r11.x, c22.z
+    mul r11.y, r11.y, r11.y
+    mul r11.y, r11.y, c21.x
+    exp r11.y, -r11.y
+  endif
+  mov_sat r10.w, r11.y
+endif
+mov oD0, r9
+mov oD1, r10
+mov oFog.x, r10.w
+mov oT0, v4
+mov oT1, v5
+mov oT2, v6
+mov oT3, v7
+mov oT4, v8
+mov oT5, v9
+mov oT6, v10
+mov oT7, v11

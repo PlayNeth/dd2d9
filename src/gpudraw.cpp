@@ -255,13 +255,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     if (segCount < 2) segs = nullptr, segCount = 0;
     // overlaybias: whether this draw is an overlay (below), its depth pulled forward and not
     // written; and whether it writes depth at all.
-    const auto overlayPass = [&] {
-        const DWORD src = p.rsMirror[D3DRS_SRCBLEND], dst = p.rsMirror[D3DRS_DESTBLEND];
-        const bool combines = p.alphaBlend && (dst == D3DBLEND_ONE || dst == D3DBLEND_SRCCOLOR ||
-                                               dst == D3DBLEND_INVSRCCOLOR || dst == D3DBLEND_DESTCOLOR ||
-                                               src == D3DBLEND_ZERO || src == D3DBLEND_DESTCOLOR);
-        return g_config.overlayBias > 0 && zEnabled && (!p.zWrite || combines);
-    };
+    const auto overlayPass = [&] { return p.OverlayPass(zEnabled); };
     const auto writesDepth = [&] { return zEnabled && p.z && p.zWrite && !overlayPass(); };
     // Several draws (segs), one by one: as each would have been drawn on its own.
     auto drawEach = [&] {
@@ -311,13 +305,19 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
             DD2D9_LOG("Direct3D: emulated W buffering from the projection's near plane, w %g", p.wNear);
         }
     }
-    // The vertices the draw uses, scanned: with indices, only those the indices name. The
-    // others in a vertex buffer may hold anything: NFS Porsche Unleashed draws its sky 2 and
-    // 30 triangles at a time from a buffer of 100 vertices whose first, behind the eye, has a
-    // negative rhw. Taken for one of the draw's own, it had the whole draw's rhw flattened to
-    // 1 (bad rhw, below): the depth table fog is taken from was lost there, and the sky came
-    // out in wedges without its haze. Several draws (segs): theirs only, each scanned once
-    // (between their ranges may lie vertices none of them uses).
+    // The vertices the draw uses, scanned. Their range first (several draws: each one's,
+    // each vertex once; between their ranges may lie vertices none of them uses), which is
+    // quick. With indices, the range may hold vertices they don't name, and those may hold
+    // anything: NFS Porsche Unleashed draws its sky 2 and 30 triangles at a time from a
+    // buffer of 100 vertices whose first, behind the eye, has a negative rhw. Taken for one
+    // of the draw's own, it had the whole draw's rhw flattened to 1 (bad rhw, below): the
+    // depth table fog is taken from was lost there, and the sky came out in wedges without
+    // its haze. So where the range shows something that changes how the draw is made (a
+    // bad rhw, a depth outside 0 to 1, rhw far apart or nearer than a W buffer reaches, or
+    // emulated W buffering's scale to take), the vertices the indices name are scanned
+    // instead, alone (those of a draw without indices with them). Everything else from the
+    // range can only leave a 2D draw found 3D, as before. (1.11.6 scanned them alone always:
+    // a copy for every index, which doubled the CPU's time in an indexed transformed draw.)
     static std::vector<std::pair<UINT, UINT>> spans;  // (every caller holds g_lock)
     static std::vector<float> usedTl;                 // the used vertices' x, y, z and rhw
     const auto* const base = static_cast<const uint8_t*>(verts);
@@ -334,29 +334,51 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     };
     bool gathered = false;  // the scan is of usedTl
     TlScan scan{};
-    if (tl && !segs && !indices) {
+    bool anyIndexed = !segs && indices;
+    if (tl && !segs) {
         scan = ScanTl(base, stride, vertexCount);
     } else if (tl) {
-        usedTl.clear();
         spans.clear();
-        if (!segs) gatherUsed(usedTl, 0, indexCount);
-        for (UINT k = 0; segs && k < segCount; k++) {
-            if (segs[k].indexed) gatherUsed(usedTl, segs[k].firstIndex, segs[k].indexCount);
-            else spans.emplace_back(segs[k].firstVertex, segs[k].firstVertex + segs[k].vertexCount);
+        for (UINT k = 0; k < segCount; k++) {
+            spans.emplace_back(segs[k].firstVertex, segs[k].firstVertex + segs[k].vertexCount);
+            anyIndexed |= segs[k].indexed;
         }
         std::sort(spans.begin(), spans.end());
+        bool firstSpan = true;
         for (size_t k = 0; k < spans.size();) {
             UINT a = spans[k].first, b = spans[k].second;
             for (k++; k < spans.size() && spans[k].first <= b; k++) b = std::max(b, spans[k].second);
-            for (UINT v = a; v < b && v < vertexCount; v++) {
+            const TlScan t = ScanTl(base + size_t(a) * stride, stride, b - a);
+            if (firstSpan) {
+                scan = t;
+            } else {
+                scan.zOut |= t.zOut;
+                scan.badRhw |= t.badRhw;
+                scan.minRhw = scan.minRhw == 0.0f ? t.minRhw : t.minRhw == 0.0f ? scan.minRhw : std::min(scan.minRhw, t.minRhw);
+                scan.maxRhw = std::max(scan.maxRhw, t.maxRhw);
+            }
+            firstSpan = false;
+        }
+        scan.flat = false;  // (2D: decided draw by draw below)
+    }
+    if (tl && anyIndexed &&
+        (scan.badRhw || scan.zOut || scan.maxRhw > scan.minRhw * 10000.0f || scan.maxRhw > kWNearest || p.wEmulate)) {
+        usedTl.clear();
+        if (!segs) gatherUsed(usedTl, 0, indexCount);
+        for (UINT k = 0; segs && k < segCount; k++) {
+            if (segs[k].indexed) {
+                gatherUsed(usedTl, segs[k].firstIndex, segs[k].indexCount);
+                continue;
+            }
+            for (UINT v = segs[k].firstVertex; v < segs[k].firstVertex + segs[k].vertexCount && v < vertexCount; v++) {
                 const size_t at = usedTl.size();
                 usedTl.resize(at + 4);
                 memcpy(&usedTl[at], base + size_t(v) * stride, 16);
             }
         }
         scan = scanOf(usedTl);
+        if (segs) scan.flat = false;
         gathered = true;
-        if (segs) scan.flat = false;  // (2D: decided draw by draw below)
     }
     const bool depthNeither = !zEnabled || !p.z || (p.rsMirror[D3DRS_ZFUNC] == D3DCMP_ALWAYS && !p.zWrite);
     const bool flatTest = !g_config.aa2d && tl && depthNeither && p.rsMirror[D3DRS_STENCILENABLE] != TRUE && p.rt &&
@@ -370,7 +392,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
             static std::vector<float> own;
             segScan.resize(segCount);
             for (UINT k = 0; k < segCount; k++) {
-                if (segs[k].indexed) {
+                if (segs[k].indexed && p.wEmulate) {  // (its scale: from the vertices it uses, as above)
                     own.clear();
                     gatherUsed(own, segs[k].firstIndex, segs[k].indexCount);
                     segScan[k] = scanOf(own);
@@ -460,28 +482,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     // factor, or SRCBLEND ZERO or DESTCOLOR): ordinary alpha blending doesn't count (NFS III
     // blends everything). Overlays that would write depth don't, meanwhile: the next light
     // laid on the same spot would fight the first's depth as the first fought the road's.
-    {
-        const bool overlay = overlayPass();
-        const float bias = p.gameBias - (overlay ? float(g_config.overlayBias) / 65535.0f : 0.0f);
-        const float slope = overlay ? -1.0f : 0.0f;  // (slope-scaled: a pixel's depth change)
-        const bool write = p.zWrite && !overlay;
-        if (bias != p.biasSet) {
-            DWORD b;
-            memcpy(&b, &bias, 4);
-            p.dev->SetRenderState(D3DRS_DEPTHBIAS, b);
-            p.biasSet = bias;
-        }
-        if (slope != p.slopeSet) {
-            DWORD b;
-            memcpy(&b, &slope, 4);
-            p.dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, b);
-            p.slopeSet = slope;
-        }
-        if (write != p.zWriteSet) {
-            p.dev->SetRenderState(D3DRS_ZWRITEENABLE, write);
-            p.zWriteSet = write;
-        }
-    }
+    p.DepthStates(zEnabled);
     // Transformed vertices aren't clipped: the hardware of the era clamped their depth to
     // the depth range per pixel. With clipping, D3D9 cuts triangles where their z leaves
     // [0, 1] (NFS Porsche Unleashed's sky haze, z up to 11, was cut in wedges on Intel's
@@ -516,6 +517,9 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     const void* const gameVerts = verts;  // (drawtrace: what the game gave)
     const UINT gameCount = vertexCount;
     bool cutAt01 = false;
+    bool useTlVs = false;  // (gputl, below)
+    float tlC[2][4] = {};
+    BOOL tlB[16] = {};
     if (tl) {
         const auto* src = static_cast<const uint8_t*>(verts);
         // Bad rhw: hardware of the era interpolated colour across the screen without rhw and
@@ -546,7 +550,24 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
             wScale = WScaleAfter(wScale, scaleRhw, wWritten);
             wWritten = wWritten || writesDepth();
         }
-        if (clampZ || badRhw || shift || wz) {
+        // gputl=on: those fix-ups made by a vertex shader instead of in a copy
+        // (not where the draw is cut at depth 0 and 1 below, nor with emulated W buffering's
+        // depth from a bad rhw: the copy's).
+        const bool cutting = zEnabled && scan.zOut && !wz && primType != D3DPT_POINTLIST;
+        if ((clampZ || badRhw || shift || wz) && g_config.gpuTl && !cutting && !(wz && scan.badRhw) && p.TlVs()) {
+            useTlVs = true;
+            const double sw = std::max<DWORD>(p.vpSent.Width, 1), sh = std::max<DWORD>(p.vpSent.Height, 1);
+            tlC[0][0] = float(2.0 / sw);
+            tlC[0][1] = float(-2.0 / sh);
+            tlC[0][2] = float(-1.0 - 2.0 * p.vpSent.X / sw - (shift ? 1.0 / sw : 0.0));
+            tlC[0][3] = float(1.0 + 2.0 * p.vpSent.Y / sh + (shift ? 1.0 / sh : 0.0));
+            tlC[1][0] = minRhw;
+            tlC[1][1] = wRange ? p.wDepthFar : 1.0f;
+            tlC[1][2] = wRange ? p.wDepthPerRhw : wNearEnd ? -p.wNear : -wScale;
+            tlC[1][3] = kWNearest;
+            tlB[0] = clampZ, tlB[1] = flatRhw, tlB[2] = badRhw && !flatRhw, tlB[3] = wz, tlB[4] = wz && wScaled;
+            tlB[5] = (fvf & 0x40) != 0, tlB[6] = (fvf & 0x80) != 0;
+        } else if (clampZ || badRhw || shift || wz) {
             p.scratch.assign(src, src + size_t(vertexCount) * stride);
             for (UINT i = 0; i < vertexCount; i++) {
                 float* v = reinterpret_cast<float*>(p.scratch.data() + size_t(i) * stride);
@@ -648,6 +669,22 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
                   cutAt01 ? " CUT" : "");
     }
     p.gpu.OpenScene();
+    if (useTlVs) {
+        IDirect3DVertexDeclaration9* d4 = p.Decl(fvf, true);
+        if (!d4) return;
+        p.dev->SetVertexDeclaration(d4);
+        p.gpu.lastDecl = d4;
+        p.gpu.lastDeclEpoch = g_deviceStateEpoch;
+        p.UseVs(p.tlVs);
+        p.VsConstF(0, &tlC[0][0], 2);
+        p.VsConstB(tlB);
+        static bool logged;  // (g_lock held)
+        if (!logged) {
+            logged = true;
+            DD2D9_LOG("Direct3D: transformed vertices' fix-ups made by a vertex shader (gputl)");
+        }
+    }
+    if (!useTlVs) p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
     if (indices) {
         // Only the vertices the indices use are copied to the GPU (D3D9 takes them from the
         // lowest one): a few triangles from a big vertex buffer don't send all of it.
@@ -661,11 +698,51 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     } else {
         p.dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(primType), primCount, verts, stride);
     }
-    p.rt->buf->cpuStale = true;
-    p.rt->buf->gpuStale = false;
-    if (p.z && p.boundZ && zEnabled && p.zWriteSet && p.z->buf->gpu && p.z->buf->gpu->Readable())
-        p.z->buf->cpuStale = true;  // a writable Z buffer: read back when DirectDraw reads it
-    GpuSurf* g = p.rt->buf->gpu;
+    p.Drawn(zEnabled, flat2d, flatRect);
+}
+
+// overlaybias: whether this draw is an overlay (Draw), its depth pulled forward and not written.
+bool GpuContext::Impl::OverlayPass(bool zEnabled) const {
+    const DWORD src = rsMirror[D3DRS_SRCBLEND], dst = rsMirror[D3DRS_DESTBLEND];
+    const bool combines = alphaBlend && (dst == D3DBLEND_ONE || dst == D3DBLEND_SRCCOLOR || dst == D3DBLEND_INVSRCCOLOR ||
+                                         dst == D3DBLEND_DESTCOLOR || src == D3DBLEND_ZERO || src == D3DBLEND_DESTCOLOR);
+    return g_config.overlayBias > 0 && zEnabled && (!zWrite || combines);
+}
+
+// The depth bias and depth writes a draw goes with (overlaybias: see Draw).
+void GpuContext::Impl::DepthStates(bool zEnabled) {
+    Impl& p = *this;
+    {
+        const bool overlay = p.OverlayPass(zEnabled);
+        const float bias = p.gameBias - (overlay ? float(g_config.overlayBias) / 65535.0f : 0.0f);
+        const float slope = overlay ? -1.0f : 0.0f;  // (slope-scaled: a pixel's depth change)
+        const bool write = p.zWrite && !overlay;
+        if (bias != p.biasSet) {
+            DWORD b;
+            memcpy(&b, &bias, 4);
+            p.dev->SetRenderState(D3DRS_DEPTHBIAS, b);
+            p.biasSet = bias;
+        }
+        if (slope != p.slopeSet) {
+            DWORD b;
+            memcpy(&b, &slope, 4);
+            p.dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, b);
+            p.slopeSet = slope;
+        }
+        if (write != p.zWriteSet) {
+            p.dev->SetRenderState(D3DRS_ZWRITEENABLE, write);
+            p.zWriteSet = write;
+        }
+    }
+}
+
+// After a draw into the bound target: what is stale where.
+void GpuContext::Impl::Drawn(bool zEnabled, bool flat2d, const RECT& flatRect) {
+    rt->buf->cpuStale = true;
+    rt->buf->gpuStale = false;
+    if (z && boundZ && zEnabled && zWriteSet && z->buf->gpu && z->buf->gpu->Readable())
+        z->buf->cpuStale = true;  // a writable Z buffer: read back when DirectDraw reads it
+    GpuSurf* g = rt->buf->gpu;
     if (flat2d && g->ms) {  // drawn into `surf`: the multisampled image lacks it there
         g->MsStale(flatRect);
         g->msNewer = false;
@@ -673,8 +750,8 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         g->msNewer = g->ms != nullptr;
     }
     g->serial = ++g_drawSerial;
-    p.gpu.NoteDraw();
-    if (p.rt->isPrimary) p.rt->MarkDirtyIfVisible();  // drawn into the front surface itself
+    gpu.NoteDraw();
+    if (rt->isPrimary) rt->MarkDirtyIfVisible();  // drawn into the front surface itself
 }
 
 }  // namespace dd2d9

@@ -111,6 +111,7 @@ int RunWindowed();
 int RunExecute();
 int RunTargetGone();
 int RunLargeTarget();
+int RunMesh();
 int RunPalTarget();
 int RunDrawnPrimary(DWORD bpp);
 int RunFormats();

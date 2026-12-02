@@ -181,6 +181,10 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
     }
     // More lights than the GPU lights at once: lit here, D3D9's lighting off for the draw.
     const bool cpuLit = lightsOver_ && rs_[D3DRENDERSTATE_LIGHTING] == TRUE && !rhw;
+    if (cpuLit && g_config.gpuLights) {
+        SendFog(fvf);  // (table fog's start and end, which D3D9 takes from its states with the shader too)
+        if (LitOnGpu(t, fvf, v, stride, n, idx, ni, prims)) return D3D_OK;
+    }
     if (cpuLit && !LightOnCpu(&fvf, &v, &stride, &n, idx, ni)) return DDERR_OUTOFMEMORY;
     if (const DWORD lighting = cpuLit ? DWORD(FALSE) : rs_[D3DRENDERSTATE_LIGHTING]; lighting != lightingSent_) {
         ctx_.SetRenderState(137, lighting);

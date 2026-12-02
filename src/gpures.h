@@ -87,6 +87,7 @@ GpuCaps GpuGetCaps();  // cached after the first call; any thread
 // ---------------------------------------------------------------- drawing
 // The Direct3D 9 side of one Direct3D 7 device. Every call with g_lock and the Gpu lock
 // held. Values are Direct3D 9's (render states, stage and sampler states, transform types).
+constexpr UINT kLitMaxLights = 29;  // (vs_2_0's 256 constants: 24, then 8 a light)
 class GpuContext {
 public:
     explicit GpuContext(Gpu& gpu);
@@ -129,6 +130,23 @@ public:
     };
     void Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount, const WORD* indices,
               UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs = nullptr, UINT segCount = 0);
+    // gpulit.cpp: untransformed vertices through the lighting vertex shader.
+    // toClip: the model to the game's clip space (x and y -w to w, z 0 to w) of the viewport
+    // rectangle `rect` (screen x, y, width, height), or of the one SetViewport gave
+    // (rectFromVp). c: the shader's c4 to c22, b its booleans (tools/gpulit/lit.vsa); lights:
+    // 8 constants a light. False: not drawn, to be drawn the usual way (emulated W buffering,
+    // table fog, too many lights, no shader).
+    struct LitParams {
+        float toClip[16];
+        float rect[4];
+        bool rectFromVp;
+        float c[19][4];
+        BOOL b[16];
+        const float (*lights)[4];
+        UINT nLights;
+    };
+    bool DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
+                 const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled);
     void EndScene();  // the game's EndScene: D3D9's scene closes (presentation may follow)
 
 private:

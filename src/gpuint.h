@@ -122,6 +122,11 @@ struct GpuSurf final : Gpu::Owner {
     bool msStale = false;  // `surf` has the CPU's changes `ms` lacks, in msDirty
     RECT msDirty = {};
     IDirect3DSurface9* sysmem = nullptr;   // read-back staging
+    // gpureadback=on: a 16-bit target drawn in 32 bits converted to its own
+    // layout by the GPU (StretchRect) before it is read back; rb16Failed: it can't be.
+    IDirect3DSurface9* rb16 = nullptr;
+    IDirect3DSurface9* rb16Sys = nullptr;
+    bool rb16Failed = false;
     // Upload staging (D3DPOOL_DEFAULT, lockable), up to kUploads used in turn: locked while
     // the GPU still copies from it, a surface waits for that copy, and a game writing into
     // its back buffer between draws (HUD text through Lock or GetDC, every frame) would drain
@@ -196,6 +201,10 @@ struct GpuSurf final : Gpu::Owner {
     void Drop() {
         if (surf) surf->Release();
         if (sysmem) sysmem->Release();
+        if (rb16) rb16->Release();
+        if (rb16Sys) rb16Sys->Release();
+        rb16 = rb16Sys = nullptr;
+        rb16Failed = false;
         for (IDirect3DSurface9*& u : upload) {
             if (u) u->Release();
             u = nullptr;
@@ -501,9 +510,13 @@ struct GpuContext::Impl final : Gpu::Owner {
         lastDecl = nullptr;
         DeviceStateChanged();  // (a declaration Draw set may be gone)
         boundRt = boundZ = nullptr;
+        if (litVs) litVs->Release();
+        if (tlVs) tlVs->Release();
+        litVs = tlVs = nullptr;
     }
 
-    IDirect3DVertexDeclaration9* Decl(DWORD fvf);
+    // pos4: transformed vertices' position as POSITION (for tlVs).
+    IDirect3DVertexDeclaration9* Decl(DWORD fvf, bool pos4 = false);
     bool BindTargets(bool overwriteColor, bool overwriteZ);
     void SendViewport();  // vp as D3D9 takes it, for the bound target
     void BindTextures();
@@ -512,6 +525,21 @@ struct GpuContext::Impl final : Gpu::Owner {
     void ClampCutouts(DWORD fvf, const void* verts, UINT stride, UINT count);
     void SetAddr(const DWORD (&want)[8][2]);  // the sampler address modes, where they differ
     bool CoversTarget() const;
+    bool OverlayPass(bool zEnabled) const;
+    void DepthStates(bool zEnabled);
+    void Drawn(bool zEnabled, bool flat2d, const RECT& flatRect);
+    // dd2d9's vertex shaders (gpulit.cpp), released with the device.
+    IDirect3DVertexShader9* litVs = nullptr;
+    IDirect3DVertexShader9* tlVs = nullptr;
+    void SetVs(const DWORD* code, IDirect3DVertexShader9** vs);
+    // The vertex shader bound and its constants, set only where they differ from what this
+    // device was last given (gpulit.cpp: only dd2d9's draws set them; QuadPass's passes put
+    // the shader back; anything else that may change them moves g_deviceStateEpoch).
+    void UseVs(IDirect3DVertexShader9* vs);
+    void VsConstF(UINT start, const float* data, UINT count);
+    void VsConstB(const BOOL* data);  // b0-b15
+    void VsConstI0(const int* data);
+    bool TlVs();  // tlVs made (false: it can't be)
 };
 
 }  // namespace dd2d9

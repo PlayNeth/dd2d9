@@ -366,6 +366,48 @@ bool GpuBlt(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std:
     return true;
 }
 
+// gpureadback=on: a 16-bit render target drawn in 32 bits (render32,
+// antialiasing, a layout D3D9 can't draw into in 16 bits) made 16-bit by the GPU, StretchRect
+// converting to a 16-bit render target of its layout, then read back as one drawn so. D3D9's
+// conversion rounds to the nearest step as RowPacker does. False: not done (no such layout,
+// or the GPU can't), the usual way then.
+static bool ReadBack16(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
+    Buffer* b = g->buf;
+    if (!g->convert || b->fmt.pal8 || b->fmt.bpp != 16 || g->rb16Failed) return false;
+    const D3DFORMAT f = NativeFormat(b->fmt);
+    if (f != D3DFMT_R5G6B5 && f != D3DFMT_X1R5G5B5 && f != D3DFMT_A1R5G5B5 && f != D3DFMT_A4R4G4B4) return false;
+    if (!g->rb16 && (FAILED(d->CreateRenderTarget(b->w, b->h, f, D3DMULTISAMPLE_NONE, 0, FALSE, &g->rb16, nullptr)) ||
+                     FAILED(d->CreateOffscreenPlainSurface(b->w, b->h, f, D3DPOOL_SYSTEMMEM, &g->rb16Sys, nullptr)))) {
+        if (g->rb16) g->rb16->Release();
+        g->rb16 = g->rb16Sys = nullptr;
+        g->rb16Failed = true;
+        return false;
+    }
+    gpu.CloseScene();
+    if (FAILED(d->StretchRect(g->surf, nullptr, g->rb16, nullptr, D3DTEXF_POINT))) {
+        g->rb16Failed = true;
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            DD2D9_LOG("Direct3D: StretchRect to a 16-bit render target (format %d) failed: read back converted on the CPU",
+                      int(f));
+        }
+        return false;
+    }
+    if (FAILED(d->GetRenderTargetData(g->rb16, g->rb16Sys))) return false;
+    D3DLOCKED_RECT lr;
+    if (FAILED(g->rb16Sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return false;
+    for (int y = 0; y < b->h; y++) RowFromGpu(b, y, static_cast<const uint8_t*>(lr.pBits) + y * lr.Pitch, false, nullptr, nullptr);
+    g->rb16Sys->UnlockRect();
+    b->cpuSerial = NextCpuSerial();
+    static bool logged;  // Gpu lock
+    if (!logged) {
+        logged = true;
+        DD2D9_LOG("Direct3D: 16-bit render targets drawn in 32 bits are converted on the GPU for read-back (gpureadback)");
+    }
+    return true;
+}
+
 // A render target back into the CPU copy.
 void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     Buffer* b = g->buf;
@@ -376,6 +418,7 @@ void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     }
     if (!g->surf) return;
     Resolve(gpu, d, g);
+    if (g_config.gpuReadback && ReadBack16(gpu, d, g)) return;
     if (!g->sysmem &&
         FAILED(d->CreateOffscreenPlainSurface(b->w, b->h, g->fmt, D3DPOOL_SYSTEMMEM, &g->sysmem, nullptr))) {
         g->sysmem = nullptr;

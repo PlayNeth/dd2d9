@@ -509,7 +509,8 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
 
 // Direct3D 7 FVF to a Direct3D 9 vertex declaration: the same offsets, but D3DFVF_RESERVED1
 // (D3DLVERTEX's spare DWORD, D3D9's PSIZE) skipped, and five blend weights cut to four.
-IDirect3DVertexDeclaration9* GpuContext::Impl::Decl(DWORD fvf) {
+IDirect3DVertexDeclaration9* GpuContext::Impl::Decl(DWORD fvf, bool pos4) {
+    if (pos4) fvf |= 0x80000000u;  // (a key of its own; no FVF has the bit)
     if (fvf == lastFvf) return lastDecl;
     auto it = decls.find(fvf);
     if (it != decls.end()) {
@@ -525,7 +526,7 @@ IDirect3DVertexDeclaration9* GpuContext::Impl::Decl(DWORD fvf) {
     };
     const DWORD pos = fvf & 0x0E;
     if (pos == 0x04) {
-        add(D3DDECLTYPE_FLOAT4, D3DDECLUSAGE_POSITIONT, 0, 16);
+        add(D3DDECLTYPE_FLOAT4, pos4 ? D3DDECLUSAGE_POSITION : D3DDECLUSAGE_POSITIONT, 0, 16);
     } else {
         add(D3DDECLTYPE_FLOAT3, D3DDECLUSAGE_POSITION, 0, 12);  // XYZ, the blends, and 0 (taken as XYZ)
         const int weights = pos >= 0x06 ? (pos - 0x04) / 2 : 0;

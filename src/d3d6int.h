@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <bitset>
 #include <unordered_map>
+#include <array>
 #include <vector>
 
 namespace dd2d9 {
@@ -487,6 +488,10 @@ public:
     VpMap map;
     DWORD status = 0x01FFF000;         // clip status / D3DSTATUS (C §6.2)
     float ext[4] = {2048.0f, 2048.0f, 0.0f, 0.0f};  // extents minx, miny, maxx, maxy
+    // The game has set or read the clip status (SetClipStatus, GetClipStatus): from then on
+    // the draws gpumesh makes on the GPU keep it and the extents up to date as well (their
+    // positions and clip codes made on the CPU too). Until then they leave both as they are.
+    bool clipAsked = false;
     D3DSTATS stats = {sizeof(D3DSTATS), 0, 0, 0, 0, 0};
     bool inScene = false, lostInScene = false;
     // Begin/End (B §8.5)
@@ -504,6 +509,20 @@ public:
     std::vector<WORD> execIdx;   // Execute's primitives as index lists (scratch)
     std::vector<WORD> execBatch; // Execute's consecutive primitives of one kind, drawn together (scratch)
     std::vector<std::pair<DWORD, DWORD>> execParts;  // each instruction's indices in execBatch (scratch)
+    // gpuexec=on: each PROCESSVERTICES transform as the lighting vertex shader
+    // draws it, the TL buffer's vertices left with their positions and clip codes only
+    // (tlGpu: the batch each came from, -1 none; done: their colours made on the CPU since).
+    struct ExecGpu {
+        const uint8_t* src;
+        DWORD fvf, dest, n;
+        bool lit, done;
+        bool outside;  // a vertex of it outside the clip volume (clipped execution)
+        GpuContext::LitParams lp;
+        size_t lightsAt;  // its lights' constants in execLights
+    };
+    std::vector<ExecGpu> execGpu;
+    std::vector<std::array<float, 4>> execLights;  // (one list for the Execute: no allocation each time)
+    std::vector<int> tlGpu;
     // Pick (B §9.2): while set, ExecuteI picks instead of drawing: the triangles that cover
     // the rectangle's top-left pixel, recorded as XP's rasterizer does.
     const D3DRECT* picking = nullptr;
@@ -738,6 +757,11 @@ Device* DevFrom(IDirect3DDevice3* p);
 // Returns the vertices' clip codes ORed (with clip: all n of them; 0: every one inside).
 DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWORD n, bool clip, bool light,
                      bool extents, PVert* out, DWORD lo = 0, DWORD hi = 0xFFFFFFFF);
+// gpumesh=on: the draw by the lighting vertex shader (false: not drawn, do it on the CPU),
+// and its constants alone.
+bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, float (*L)[4]);
+bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
+                 DWORD ni, UINT prims, bool light);
 // Draws PVerts (indexed or not): screen coordinates as they are where clip is false or every
 // vertex is inside, else clipped against XP's volume first. inside: the caller knows that
 // every vertex has clip code 0 (from TransformVerts).

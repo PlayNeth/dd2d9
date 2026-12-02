@@ -333,6 +333,9 @@ public:
     bool lightsOverLogged_ = false;
     DWORD lightingSent_ = 0xFFFFFFFF;  // LIGHTING as last sent to D3D9 (off for a draw lit here)
     bool LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, const WORD* idx, DWORD ni);
+    // gpulights=on: such a draw lit by the lighting vertex shader instead (false: not
+    // drawn, LightOnCpu's way then).
+    bool LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni, UINT prims);
     D3DCLIPSTATUS cs_ = {};
     // The clip status drawing updates (as XP's front end): kept only once the game has asked
     // for it (GetClipStatus), as it costs a transform of every untransformed vertex drawn.

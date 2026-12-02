@@ -69,6 +69,12 @@ struct Config {
     bool mipmaps = false;          // the GPU makes smaller levels for textures the game gave none
     int anisotropy = 0;            // anisotropic filtering forced on smooth (linear) textures: 2-16; 0/1 off
     bool pixelCenter = false;      // alternatepixelcenter: Direct3D drawn half a pixel up and left
+    // Work done on the GPU (off: on the CPU, as 1.11 did).
+    bool gpuMesh = true;           // gpumesh: Direct3D 3-6 untransformed draws lit and transformed by a vertex shader
+    bool gpuExec = true;           // gpuexec: execute buffers' vertices too
+    bool gpuLights = true;         // gpulights: Direct3D 7 with more lights than D3D9 lights at once
+    bool gpuTl = true;             // gputl: transformed vertices' fix-ups (W depth, rhw, pixel centre) in a vertex shader
+    bool gpuReadback = true;       // gpureadback: 32-bit-drawn 16-bit targets converted on the GPU before read-back
     int log = 0;                   // 0 off, 1 info, 2 trace (every blit, lock, flip and palette change)
     std::wstring logFile;          // empty: dd2d9.log next to the game's executable
 };

@@ -607,6 +607,21 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
     }
     const bool light = (fvf & D3DFVF_NORMAL) && !(flags & D3DDP_DONOTLIGHT) && FindMatHandle(ls.material);
     const bool clip = !(flags & D3DDP_DONOTCLIP);
+    if (g_config.gpuMesh && kind != kRamp) {
+        Use u(this);
+        if (!u.ok) return D3D_OK;
+        BindTextures9();
+        if (GpuMeshDraw(this, t, fvf, v, stride, n, idx, ni, prims, light)) {
+            // The clip status and extents, once the game has asked for them: the positions
+            // alone (every vertex, as below; colours and the rest are the shader's).
+            const bool extents = !(flags & D3DDP_DONOTUPDATEEXTENTS);
+            if (clipAsked && (clip || extents)) {
+                if (t_pverts.size() < n) t_pverts.resize(n);
+                TransformVerts(this, v, stride, fvf, n, clip, false, extents, t_pverts.data(), 1, 0);
+            }
+            return D3D_OK;
+        }
+    }
     DWORD lo = 0, hi = n - 1;  // the vertices the indices use: the only ones lit
     if (idx) {
         IndexRange(idx, ni, &lo, &hi);

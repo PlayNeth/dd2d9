@@ -219,10 +219,78 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
     batch.clear();
     parts.clear();
     D3DPRIMITIVETYPE batchType = D3DPT_TRIANGLELIST;
+    // gpuexec=on: PROCESSVERTICES' transforms drawn by the lighting vertex
+    // shader (GpuContext::DrawLit) where every vertex of the primitives waiting came from the
+    // same one; else those transforms are lit on the CPU now, with the states as they are now.
+    const bool gpuExec = g_config.gpuMesh && g_config.gpuExec && kind != kRamp;
+    execGpu.clear();
+    execLights.clear();
+    if (tlGpu.size() < tl.size()) tlGpu.resize(tl.size(), -1);
+    struct GpuReset {  // (the TL buffer's marks undone at the end, whichever way it comes)
+        Device* d;
+        ~GpuReset() {
+            for (const ExecGpu& g : d->execGpu)
+                std::fill(d->tlGpu.begin() + g.dest, d->tlGpu.begin() + g.dest + g.n, -1);
+            d->execGpu.clear();
+        }
+    } gpuReset{this};
+    // Whether every index waiting names a vertex of one PROCESSVERTICES (its index in execGpu,
+    // or -1): their range first (SSE2), and where the TL buffer's marks over all of it are that
+    // one's (4 at a time), done; else index by index.
+    auto oneTransform = [&](const WORD* ix, size_t count) -> int {
+        WORD lo, hi;
+        IndexRange16(ix, count, &lo, &hi);
+        if (lo > hi || hi >= tlGpu.size()) return -1;
+        const int id = tlGpu[lo];
+        if (id < 0) return -1;
+        const int* m = tlGpu.data() + lo;
+        const size_t n = size_t(hi - lo) + 1;
+        const __m128i want = _mm_set1_epi32(id);
+        __m128i diff = _mm_setzero_si128();
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4)
+            diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m + i)), want));
+        bool all = _mm_movemask_epi8(_mm_cmpeq_epi32(diff, _mm_setzero_si128())) == 0xFFFF;
+        for (; i < n && all; i++) all = m[i] == id;
+        if (all) return id;
+        for (size_t k = 0; k < count; k++)  // (between them, vertices of another: the indices' own)
+            if (tlGpu[ix[k]] != id) return -1;
+        return id;
+    };
+    auto drawGpu = [&]() -> bool {
+        const int id = oneTransform(batch.data(), batch.size());
+        if (id < 0) return false;
+        ExecGpu& g = execGpu[size_t(id)];
+        static std::vector<WORD> own;  // (not execIdx: drawTL's caller may be reading it; g_lock held)
+        own.resize(batch.size());
+        {  // the indices from the transform's first vertex: 8 at a time
+            const __m128i dest = _mm_set1_epi16(short(g.dest));
+            size_t k = 0;
+            for (; k + 8 <= batch.size(); k += 8)
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(own.data() + k),
+                                 _mm_sub_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(batch.data() + k)), dest));
+            for (; k < batch.size(); k++) own[k] = WORD(batch[k] - g.dest);
+        }
+        Use u(this);
+        if (!u.ok) return true;
+        BindTextures9();
+        g.lp.lights = reinterpret_cast<const float(*)[4]>(execLights.data() + g.lightsAt);
+        return ctx.DrawLit(g.lp, batchType, g.fvf, g.src, 32, g.n, own.data(), DWORD(own.size()),
+                           PrimCount(batchType, DWORD(own.size())), rs[7] != D3DZB_FALSE);
+    };
     auto flush = [&] {
         if (parts.empty()) return;
-        DrawPVertsBatch(this, batchType, tl.data(), DWORD(tl.size()), batch.data(), parts,
-                        flags == D3DEXECUTE_CLIPPED && !copied);
+        if (!gpuExec || execGpu.empty() || !drawGpu()) {
+            for (WORD i : batch) {
+                const int b = i < tlGpu.size() ? tlGpu[i] : -1;
+                if (b < 0 || execGpu[size_t(b)].done) continue;
+                ExecGpu& g = execGpu[size_t(b)];
+                TransformVerts(this, g.src, 32, g.fvf, g.n, flags == D3DEXECUTE_CLIPPED, g.lit, false, &tl[g.dest]);
+                g.done = true;
+            }
+            DrawPVertsBatch(this, batchType, tl.data(), DWORD(tl.size()), batch.data(), parts,
+                            flags == D3DEXECUTE_CLIPPED && !copied);
+        }
         batch.clear();
         parts.clear();
     };
@@ -336,13 +404,11 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
                 }
                 break;
             }
-            idx.resize(3 * count);
-            for (DWORD i = 0; i < count; i++) {
-                const D3DTRIANGLE& t = reinterpret_cast<const D3DTRIANGLE*>(rec)[i];
-                idx[3 * i] = t.v1;
-                idx[3 * i + 1] = t.v2;
-                idx[3 * i + 2] = t.v3;
-            }
+            // Each record's v1, v2, v3 (its first three WORDs): 8 bytes copied a triangle, the
+            // fourth WORD (the flags) overwritten by the next one's v1 (one WORD to spare).
+            idx.resize(3 * size_t(count) + 1);
+            for (DWORD i = 0; i < count; i++) memcpy(idx.data() + 3 * size_t(i), rec + size_t(i) * sizeof(D3DTRIANGLE), 8);
+            idx.resize(3 * size_t(count));
             // The extents also grow by the part of a triangle the clip volume cuts that is
             // drawn (its corners off the viewport don't count, the points where its edges
             // cross the viewport's do), as XP's clipper grows them by the vertices it makes.
@@ -350,7 +416,14 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
             // corners inside alone, an object crossing the screen's edge, or a wall with all
             // its corners off it, came back too small or empty (Biko: black squares and stale
             // pieces behind the characters).
-            if (count && flags == D3DEXECUTE_CLIPPED && !copied && !rs[30]) {
+            // (Not where every corner named is of one of this Execute's transforms that left
+            // no vertex outside: nothing is cut.)
+            const auto mayCut = [&] {
+                if (!gpuExec || execGpu.empty()) return true;
+                const int id = oneTransform(idx.data(), idx.size());
+                return id < 0 || execGpu[size_t(id)].outside;
+            };
+            if (count && flags == D3DEXECUTE_CLIPPED && !copied && !rs[30] && mayCut()) {
                 for (DWORD i = 0; i < count; i++) {
                     const WORD a = idx[3 * i], b = idx[3 * i + 1], c = idx[3 * i + 2];
                     if (a >= tl.size() || b >= tl.size() || c >= tl.size()) continue;
@@ -463,6 +536,7 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
                 const uint8_t* src = base + srcOff;
                 const DWORD op = p.dwFlags & D3DPROCESSVERTICES_OPMASK;
                 if (op == D3DPROCESSVERTICES_COPY) {
+                    std::fill(tlGpu.begin() + p.wDest, tlGpu.begin() + p.wDest + n, -1);
                     for (DWORD k = 0; k < n; k++) {
                         const D3DTLVERTEX& s = reinterpret_cast<const D3DTLVERTEX*>(src)[k];
                         PVert& o = tl[p.wDest + k];
@@ -488,7 +562,21 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
                 if (op == D3DPROCESSVERTICES_TRANSFORMLIGHT) lightFlag = true;
                 const DWORD fvf = op == D3DPROCESSVERTICES_TRANSFORMLIGHT ? D3DFVF_VERTEX : D3DFVF_LVERTEX;
                 const bool lit = lightFlag && fvf == D3DFVF_VERTEX && FindMatHandle(ls.material);
-                TransformVerts(this, src, 32, fvf, n, flags == D3DEXECUTE_CLIPPED, lit, true, &tl[p.wDest]);
+                std::fill(tlGpu.begin() + p.wDest, tlGpu.begin() + p.wDest + n, -1);
+                static float L[kLitMaxLights * 8][4];  // (g_lock held)
+                GpuContext::LitParams lp;
+                if (gpuExec && n && GpuLitParams(this, fvf, lit, &lp, L)) {
+                    // Positions and clip codes only (the status, the extents, a pick, the
+                    // clipper's); the rest is the shader's.
+                    const DWORD codes =
+                        TransformVerts(this, src, 32, fvf, n, flags == D3DEXECUTE_CLIPPED, lit, true, &tl[p.wDest], 1, 0);
+                    execGpu.push_back({src, fvf, p.wDest, n, lit, false, codes != 0, lp, execLights.size()});
+                    const auto* l4 = reinterpret_cast<const std::array<float, 4>*>(&L[0][0]);
+                    execLights.insert(execLights.end(), l4, l4 + lp.nLights * 8);
+                    std::fill(tlGpu.begin() + p.wDest, tlGpu.begin() + p.wDest + n, int(execGpu.size() - 1));
+                } else {
+                    TransformVerts(this, src, 32, fvf, n, flags == D3DEXECUTE_CLIPPED, lit, true, &tl[p.wDest]);
+                }
                 if (flags != D3DEXECUTE_CLIPPED) status &= 0xFF000FFF;  // unclipped: no intersection (C §6.2)
                 stats.dwVerticesProcessed += n;
             }

@@ -58,6 +58,20 @@ inline DWORD ColorToArgb(float r, float g, float b, float a) {
 
 std::vector<LightC> t_lights;
 
+// The active lights in camera space (ActiveLights): kept while nothing they depend on changed
+// (the device, its viewport, any light or viewport light list, the view matrix).
+const std::vector<LightC>& CachedLights(Device* d) {
+    static const Device* cDev = nullptr;
+    static const Viewport* cVp = nullptr;
+    static unsigned cGen = ~0u;
+    static D3DMATRIX cView;
+    if (cDev != d || cVp != d->cur || cGen != g_lightGen || memcmp(&cView, &d->view, sizeof(cView)) != 0) {
+        ActiveLights(d, &t_lights);
+        cDev = d, cVp = d->cur, cGen = g_lightGen, cView = d->view;
+    }
+    return t_lights;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- transform and light
@@ -207,19 +221,8 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
     const Layout in(fvf & 0xFFFF);
     const D3DMATRIX wv = Mul(d->world, d->view);
     const D3DMATRIX M = Mul(Mul(wv, d->proj), d->map.mclip);
-    // The active lights in camera space: kept while nothing they depend on changed (the
-    // device, its viewport, any light or viewport light list, the view matrix).
-    std::vector<LightC>& lights = t_lights;
-    if (light) {
-        static const Device* cDev = nullptr;
-        static const Viewport* cVp = nullptr;
-        static unsigned cGen = ~0u;
-        static D3DMATRIX cView;
-        if (cDev != d || cVp != d->cur || cGen != g_lightGen || memcmp(&cView, &d->view, sizeof(cView)) != 0) {
-            ActiveLights(d, &lights);
-            cDev = d, cVp = d->cur, cGen = g_lightGen, cView = d->view;
-        }
-    }
+    static const std::vector<LightC> kNone;
+    const std::vector<LightC>& lights = light ? CachedLights(d) : kNone;
     const LightC* const lightsEnd = lights.data() + lights.size();
     const D3DMATERIAL& mat = d->curMat;
     // Ramp devices light in the mono model: the lights' and the ambient light's brightness
@@ -568,6 +571,104 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
     if (extents) memcpy(d->ext, ext, sizeof(ext));
     if (clip && n) d->status = MergeClipStatus(d->status, orCodes, andCodes);
     return orCodes;
+}
+
+
+// ---------------------------------------------------------------- on the GPU (gpumesh)
+// The draw of untransformed vertices by the lighting vertex shader (gpulit.cpp), with the
+// constants TransformVerts' model gives: the same transform to the viewport's clip volume,
+// the lights as ActiveLights finds them, the material, colour sources and vertex fog (the
+// clip status and the extents: DrawCommon's, clipAsked). GpuLitParams: the constants (L: room
+// for kLitMaxLights lights); false: more lights than that, or texture coordinates the
+// shader doesn't pass so. GpuMeshDraw: false, drawn on the CPU after all.
+bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, float (*L)[4]) {
+    // The shader gives stage s texture coordinate set s: a stage in use that takes another
+    // (D3DTSS_TEXCOORDINDEX, 0 at every stage by default) is drawn the CPU's way, whose
+    // transformed vertices D3D9 indexes as the game asked (Wine's test_texcoordindex).
+    for (DWORD st = 0; st < 8 && d->tss[st][D3DTSS_COLOROP] != D3DTOP_DISABLE; st++)
+        if (d->tss[st][D3DTSS_TEXCOORDINDEX] != st) return false;
+    GpuContext::LitParams& lp = *out;
+    const Layout in(fvf & 0xFFFF);
+    const D3DMATRIX wv = Mul(d->world, d->view);
+    const D3DMATRIX M = Mul(Mul(wv, d->proj), d->map.mclip);
+    lp = {};
+    const float(*Mm)[4] = reinterpret_cast<const float(*)[4]>(&M._11);  // (rows)
+    const float(*Wv)[4] = reinterpret_cast<const float(*)[4]>(&wv._11);
+    // XP's clip volume, x and y 0 to w, made D3D9's: -w to w.
+    for (int r = 0; r < 4; r++) {
+        lp.toClip[r * 4 + 0] = 2.0f * Mm[r][0] - Mm[r][3];
+        lp.toClip[r * 4 + 1] = 2.0f * Mm[r][1] - Mm[r][3];
+        lp.toClip[r * 4 + 2] = Mm[r][2];
+        lp.toClip[r * 4 + 3] = Mm[r][3];
+    }
+    lp.rect[0] = d->map.X, lp.rect[1] = d->map.Y, lp.rect[2] = d->map.W, lp.rect[3] = d->map.H;
+    auto set = [&](int reg, float a, float b, float c, float e) {
+        float* f = lp.c[reg - 4];
+        f[0] = a, f[1] = b, f[2] = c, f[3] = e;
+    };
+    for (int r = 0; r < 4; r++) set(4 + r, Wv[r][0], Wv[r][1], Wv[r][2], Wv[r][3]);
+    for (int r = 0; r < 3; r++) set(8 + r, Wv[r][0], Wv[r][1], Wv[r][2], 0);
+    const D3DMATERIAL& mat = d->curMat;
+    const bool spec = light && d->rs[29] == TRUE && mat.dvPower > 0.001f;
+    set(11, mat.dvPower, 0, 0, 0);
+    // COLORVERTEX: the vertex's diffuse and specular for the material's (B §2.3).
+    const bool cvD = d->ls.colorVertex && in.diffuse >= 0, cvS = d->ls.colorVertex && in.specular >= 0;
+    set(12, 0, cvD ? 1.0f : 0.0f, 0, 0);
+    set(13, 0, 0, 0, 0);
+    set(14, 0, 0, cvS ? 1.0f : 0.0f, 0);
+    set(15, 0, 0, 0, 0);
+    const float kD = cvD ? 0.0f : 1.0f, kS = cvS ? 0.0f : 1.0f;
+    set(16, mat.diffuse.r * kD, mat.diffuse.g * kD, mat.diffuse.b * kD, mat.diffuse.a * kD);
+    set(17, mat.ambient.r, mat.ambient.g, mat.ambient.b, mat.ambient.a);
+    set(18, mat.specular.r * kS, mat.specular.g * kS, mat.specular.b * kS, mat.specular.a * kS);
+    set(19, mat.emissive.r, mat.emissive.g, mat.emissive.b, mat.emissive.a);
+    const Color amb = FromArgb(d->ls.ambient);
+    set(20, amb.r, amb.g, amb.b, 0);
+    const bool fog = d->rs[28] == TRUE && d->ls.fogMode != D3DFOG_NONE;
+    const DWORD fm = d->ls.fogMode;
+    const float fs = F(d->ls.fogStart), fe = F(d->ls.fogEnd);
+    set(22, fs, fe, F(d->ls.fogDensity), fe != fs ? 1.0f / (fe - fs) : 0.0f);
+    BOOL* b = lp.b;
+    b[0] = light, b[1] = spec, b[2] = TRUE, b[3] = FALSE, b[4] = TRUE;  // the normal's length kept, the eye local
+    b[5] = fog, b[6] = fm == D3DFOG_LINEAR, b[7] = fm == D3DFOG_EXP, b[8] = fm == D3DFOG_EXP2, b[9] = d->rs[48] == TRUE;
+    b[10] = in.diffuse >= 0, b[11] = in.specular >= 0, b[12] = FALSE, b[13] = fe == fs;  // (specular alpha 0)
+    UINT nl = 0;
+    if (light) {
+        const std::vector<LightC>& lights = CachedLights(d);
+        const Vec3 origin = {wv._41, wv._42, wv._43};
+        for (const LightC& l : lights) {
+            const bool directional = l.type == D3DLIGHT_DIRECTIONAL || l.type == D3DLIGHT_PARALLELPOINT;
+            if (!directional && l.type != D3DLIGHT_POINT && l.type != D3DLIGHT_SPOT) continue;  // no lighting function
+            if (nl == kLitMaxLights) return false;
+            Vec3 Lc = {0, 0, 0};
+            if (l.type == D3DLIGHT_DIRECTIONAL) Lc = {-l.dir.x, -l.dir.y, -l.dir.z};
+            else if (l.type == D3DLIGHT_PARALLELPOINT) Lc = Norm(Sub(l.pos, origin));  // toward the model's origin
+            const bool spot = l.type == D3DLIGHT_SPOT;
+            const float sc = l.noSpec ? 0.0f : 1.0f, wd = directional ? 1.0f : 0.0f;
+            const float w6 = !directional && l.v2 ? 1.0f : 0.0f, w5 = !directional && !l.v2 ? 1.0f : 0.0f;
+            const float row[8][4] = {{l.color.r, l.color.g, l.color.b, wd},
+                                     {l.pos.x, l.pos.y, l.pos.z, l.range},
+                                     {Lc.x, Lc.y, Lc.z, w6},
+                                     {l.dir.x, l.dir.y, l.dir.z, l.v2 ? 1.0f : 0.0f},
+                                     {l.a0, l.a1, l.a2, l.range > 0 ? 1.0f / l.range : 0.0f},
+                                     {spot ? l.cosTheta : -2.0f, spot ? l.cosPhi : -2.0f, l.k, l.falloff},
+                                     {l.color.r * sc, l.color.g * sc, l.color.b * sc, l.range2},
+                                     {0, 0, 0, w5}};
+            memcpy(&L[nl * 8], row, sizeof row);
+            nl++;
+        }
+    }
+    lp.lights = L;
+    lp.nLights = nl;
+    return true;
+}
+
+bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
+                 DWORD ni, UINT prims, bool light) {
+    static float L[kLitMaxLights * 8][4];  // (g_lock held)
+    GpuContext::LitParams lp;
+    if (!GpuLitParams(d, fvf, light, &lp, L)) return false;
+    return d->ctx.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, d->rs[7] != D3DZB_FALSE);
 }
 
 }  // namespace d6

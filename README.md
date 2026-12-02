@@ -189,6 +189,11 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 | `depth24` | `off`; `on`: 16-bit Z buffers made 24-bit (less z-fighting in the distance) |
 | `wbuffer` | `on`: W buffering offered and emulated; `force`: also for transformed vertices; `off` |
 | `overlaybias` | `on`: light maps and decals pulled forward one 16-bit depth step; `off`; a number for more steps |
+| `gpumesh` | `on`: Direct3D 3–6 untransformed vertices transformed, lit and fogged by a vertex shader with XP's lighting models; `off`: on the CPU, as XP's front end did |
+| `gpuexec` | `on`: execute buffers' vertices too (their positions and clip codes still on the CPU); `off`: on the CPU |
+| `gpulights` | `on`: Direct3D 7 draws with more than 8 lights enabled lit by a vertex shader; `off`: on the CPU |
+| `gputl` | `on`: transformed vertices' fix-ups (emulated W depth, rhw, `alternatepixelcenter`) made by a vertex shader; `off`: in a copy on the CPU |
+| `gpureadback` | `on`: 16-bit render targets drawn in 32 bits converted on the GPU before they are read back; `off`: on the CPU |
 | `alternatepixelcenter` | `off`; `on`: Direct3D drawn half a pixel up and left, as some old drivers offered |
 | `ram` | `1024`: MB of memory games are told about, at most `2047`; `0`: the real values |
 | `vram` | `512`: MB of video memory DirectDraw reports, `1`–`2047` |

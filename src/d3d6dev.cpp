@@ -866,6 +866,7 @@ HRESULT Device::F3::ValidateDevice(LPDWORD passes) {
 HRESULT Device::SetClipStatusI(const D3DCLIPSTATUS* cs) {
     if (!cs) return DDERR_INVALIDPARAMS;  // XP faults
     Guard l;
+    clipAsked = true;
     if (version >= 3 && (cs->dwFlags & D3DCLIPSTATUS_EXTENTS3)) return DDERR_INVALIDPARAMS;
     if (cs->dwFlags & D3DCLIPSTATUS_STATUS) status = cs->dwStatus;
     if (cs->dwFlags & (D3DCLIPSTATUS_EXTENTS2 | D3DCLIPSTATUS_EXTENTS3)) {
@@ -880,6 +881,7 @@ HRESULT Device::SetClipStatusI(const D3DCLIPSTATUS* cs) {
 HRESULT Device::GetClipStatusI(D3DCLIPSTATUS* cs) {
     if (!cs) return DDERR_INVALIDPARAMS;
     Guard l;
+    clipAsked = true;
     cs->dwFlags = D3DCLIPSTATUS_EXTENTS2;
     cs->dwStatus = status;
     cs->minx = ext[0];

@@ -486,6 +486,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
         sscanf(strstr(cmd, "fs8") + 3, "%d %d", &w, &h);
         r = RunFullscreen8(w, h);
     }
+    else if (strstr(cmd, "mesh")) r = RunMesh();
     else if (strstr(cmd, "mouse")) r = RunMouse() | RunNoWindowChanges();
     else if (strstr(cmd, "audit")) r = RunAudit(strstr(cmd, "borderless") != nullptr);
     else if (strstr(cmd, "overlay"))

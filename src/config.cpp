@@ -180,6 +180,11 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         {"safeterminate", &g_config.safeTerminate},
         {"dpiaware", &g_config.dpiAware},
         {"mousemerge", &g_config.mouseMerge},
+        {"gpumesh", &g_config.gpuMesh},
+        {"gpuexec", &g_config.gpuExec},
+        {"gpulights", &g_config.gpuLights},
+        {"gputl", &g_config.gpuTl},
+        {"gpureadback", &g_config.gpuReadback},
     };
     for (const auto& b : kBools) {
         if (key != b.key) continue;
