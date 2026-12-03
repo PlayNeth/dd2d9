@@ -5,6 +5,7 @@
 #include "quadpass.h"
 
 #include <algorithm>
+#include <emmintrin.h>
 
 namespace dd2d9 {
 
@@ -260,6 +261,58 @@ static IDirect3DSurface9* LockUpload(IDirect3DDevice9* d, GpuSurf* g, const RECT
 
 // The CPU copy into a render target: the part written since (Buffer::gpuDirty). gpuStale
 // stays set until the copy is made (tried again at the next use).
+// A CPU copy's row from x0 to x1 as RowFromGpu made it from `sys` (unconverted: the bits no
+// channel has as it sets them), unchanged since: true.
+static bool RowAsReadBack(const Buffer* b, const uint8_t* sys, const uint8_t* cpu, LONG x0, LONG x1) {
+    const DWORD bytes = b->fmt.Bytes();
+    const DWORD used = b->fmt.r | b->fmt.g | b->fmt.b | b->fmt.a;
+    uint32_t andMask = ~0u, orMask = 0;  // what RowFromGpu does to each 32 bits (two pixels of 16)
+    if (bytes == 2 && used && used != 0xFFFF) andMask = used | (used << 16);
+    else if (bytes == 4 && used && used != 0xFFFFFFFF) {
+        if (b->softDrawn) andMask = used;
+        else orMask = ~used;
+    }
+    size_t at = size_t(x0) * bytes;
+    const size_t end = size_t(x1) * bytes;
+    if (andMask == ~0u && orMask == 0) return memcmp(sys + at, cpu + at, end - at) == 0;
+    const __m128i a = _mm_set1_epi32(int(andMask)), o = _mm_set1_epi32(int(orMask));
+    for (; at + 16 <= end; at += 16) {
+        const __m128i s = _mm_or_si128(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sys + at)), a), o);
+        const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cpu + at));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(s, c)) != 0xFFFF) return false;
+    }
+    for (; at < end; at += bytes) {  // (2 or 4 bytes here: `at` stays on whole pixels)
+        uint32_t s = 0, c = 0;
+        memcpy(&s, sys + at, bytes);
+        memcpy(&c, cpu + at, bytes);
+        const uint32_t t = (s & andMask) | orMask;
+        if (bytes == 2 ? uint16_t(t) != uint16_t(c) : t != c) return false;
+    }
+    return true;
+}
+
+// The first pixel from x0 (fromLeft) or the last before x1 that RowAsReadBack finds changed,
+// a 16-byte block at a time until one differs; none: -1.
+static LONG ChangedPixel(const Buffer* b, const uint8_t* sys, const uint8_t* cpu, LONG x0, LONG x1, bool fromLeft) {
+    const LONG k = std::max<LONG>(1, LONG(16 / b->fmt.Bytes()));
+    if (fromLeft) {
+        for (LONG x = x0; x < x1; x += k) {
+            const LONG e = std::min(x + k, x1);
+            if (RowAsReadBack(b, sys, cpu, x, e)) continue;
+            for (LONG p = x; p < e; p++)
+                if (!RowAsReadBack(b, sys, cpu, p, p + 1)) return p;
+        }
+    } else {
+        for (LONG x = x1; x > x0; x -= k) {
+            const LONG s = std::max(x - k, x0);
+            if (RowAsReadBack(b, sys, cpu, s, x)) continue;
+            for (LONG p = x - 1; p >= s; p--)
+                if (!RowAsReadBack(b, sys, cpu, p, p + 1)) return p;
+        }
+    }
+    return -1;
+}
+
 void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     Buffer* b = g->buf;
     if (g->depth) {  // only DDBLT_DEPTHFILL reaches one that can't be written (GpuSurf::fills)
@@ -272,6 +325,37 @@ void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     if (!IntersectRect(&rc, &b->gpuDirty, &bounds)) {
         b->gpuStale = false;
         return;
+    }
+    // Read back since the GPU copy last changed: only the rows the CPU changed go up, the
+    // first and last found from either end (a game's HUD written over its 3D through a Lock of
+    // the whole back buffer: a band, not the frame). The rest of the GPU copy is as it was
+    // read back, the 32-bit drawing of a 16-bit target among it.
+    if (g->mirror && g->mirrorSerial == g->serial) {
+        D3DLOCKED_RECT ml;
+        if (SUCCEEDED(g->mirror->LockRect(&ml, nullptr, D3DLOCK_READONLY))) {
+            const auto* m = static_cast<const uint8_t*>(ml.pBits);
+            const auto same = [&](LONG y) { return RowAsReadBack(b, m + size_t(y) * ml.Pitch, b->Row(y), rc.left, rc.right); };
+            while (rc.top < rc.bottom && same(rc.top)) rc.top++;
+            while (rc.bottom > rc.top && same(rc.bottom - 1)) rc.bottom--;
+            // Then the columns, over the band's rows: the first changed pixel from the left
+            // short of the leftmost found so far, the last from the right past the rightmost
+            // (a row the band holds unchanged finds none).
+            LONG left = rc.right, right = rc.left;  // (the changed pixels: left to right - 1)
+            for (LONG y = rc.top; y < rc.bottom; y++) {
+                const uint8_t* sys = m + size_t(y) * ml.Pitch;
+                const LONG l = left > rc.left ? ChangedPixel(b, sys, b->Row(y), rc.left, left, true) : -1;
+                if (l >= 0) left = l;
+                const LONG r = right < rc.right ? ChangedPixel(b, sys, b->Row(y), right, rc.right, false) : -1;
+                if (r >= 0) right = r + 1;
+            }
+            g->mirror->UnlockRect();
+            if (rc.top == rc.bottom) {
+                b->gpuStale = false;  // (the mirror still holds)
+                return;
+            }
+            rc.left = left;
+            rc.right = right;
+        }
     }
     D3DLOCKED_RECT lr;
     IDirect3DSurface9* const up = LockUpload(d, g, rc, &lr);
@@ -286,6 +370,7 @@ void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     }
     up->UnlockRect();
     gpu.CloseScene();
+    g->mirror = nullptr;  // (the GPU copy differs from it now, where it was written)
     if (FAILED(d->StretchRect(up, &rc, g->surf, &rc, D3DTEXF_NONE))) return;
     b->gpuStale = false;
     if (g->ms) g->MsStale(rc);  // copied on into the multisampled one when drawn into
@@ -399,6 +484,8 @@ static bool ReadBack16(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     if (FAILED(g->rb16Sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) return false;
     for (int y = 0; y < b->h; y++) RowFromGpu(b, y, static_cast<const uint8_t*>(lr.pBits) + y * lr.Pitch, false, nullptr, nullptr);
     g->rb16Sys->UnlockRect();
+    g->mirror = g->rb16Sys;
+    g->mirrorSerial = g->serial;
     b->cpuSerial = NextCpuSerial();
     static bool logged;  // Gpu lock
     if (!logged) {
@@ -412,6 +499,7 @@ static bool ReadBack16(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
 void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     Buffer* b = g->buf;
     b->cpuStale = false;
+    g->mirror = nullptr;  // (made again below where the read-back is one)
     if (g->depth) {
         if (g->surf) ReadBackDepth(gpu, d, g);
         return;
@@ -436,6 +524,10 @@ void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     for (int y = 0; y < b->h; y++)
         RowFromGpu(b, y, static_cast<const uint8_t*>(lr.pBits) + y * lr.Pitch, g->convert, g->pal, g->packer);
     g->sysmem->UnlockRect();
+    if (!g->convert) {
+        g->mirror = g->sysmem;
+        g->mirrorSerial = g->serial;
+    }
     b->cpuSerial = NextCpuSerial();  // the CPU copy changed: a texture made from it is behind
 }
 

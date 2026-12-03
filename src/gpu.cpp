@@ -11,6 +11,7 @@
 namespace dd2d9 {
 
 volatile LONG g_deviceStateEpoch = 0;
+IndexMemo g_indexMemo;
 
 HRESULT SetFvf9(IDirect3DDevice9* d, DWORD fvf) {
     DeviceStateChanged();

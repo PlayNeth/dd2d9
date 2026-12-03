@@ -164,6 +164,7 @@ void DDraw::TearDown() {
         alive = false;
         D3D7Destroy(this);  // before the surfaces, as ddraw.dll releases its Direct3D object
         D3DLegacyDestroy(this);
+        DropGdiStandIn();  // (dd2d9's own reference: the game's surfaces it never released stay)
         if (primary) {
             primary->isPrimary = false;
             primary = nullptr;
@@ -245,7 +246,7 @@ HRESULT DDraw::CreateClipper(DWORD flags, IDirectDrawClipper** out, IUnknown* ou
 // The GDI surface is the one holding the memory the primary surface started with (the
 // screen GDI draws on): after a flip, a back buffer.
 Surface* DDraw::GdiSurface() const {
-    if (!primary) return nullptr;
+    if (!primary || primary == gdiStandIn) return nullptr;
     Surface* s = primary;
     for (int i = 0; i < 4096; i++) {
         if (s->buf == gdiBuf_) return s;

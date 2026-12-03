@@ -668,6 +668,7 @@ bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UIN
     static float L[kLitMaxLights * 8][4];  // (g_lock held)
     GpuContext::LitParams lp;
     if (!GpuLitParams(d, fvf, light, &lp, L)) return false;
+    d->ctx.SetFogProjection(&d->proj._11);
     return d->ctx.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, d->rs[7] != D3DZB_FALSE);
 }
 

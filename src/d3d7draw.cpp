@@ -107,23 +107,27 @@ HRESULT Device7::Clear(DWORD count, D3DRECT* rects, DWORD flags, D3DCOLOR color,
 // ---- drawing
 
 // idx with the indices past the vertices given (n) made vertex 0 (the GPU would read past
-// them); null without the memory for the copy.
+// them); null without the memory for the copy. Checked by their range (IndexRange16, eight at
+// a time: one at a time this was most of dd2d9's time in a draw of a mesh from memory).
 const WORD* Device7::SafeIndices(const WORD* idx, DWORD ni, DWORD n) {
-    for (DWORD i = 0; i < ni; i++) {
-        if (idx[i] >= n) {
-            if (!Reserve(&safeIdx_, ni)) return nullptr;
-            safeIdx_.assign(idx, idx + ni);
-            for (WORD& k : safeIdx_)
-                if (k >= n) k = 0;
-            return safeIdx_.data();
-        }
+    if (n > 0xFFFF || !ni) return idx;  // (every 16-bit index is below it)
+    WORD lo, hi;
+    IndexRangeOf(idx, ni, &lo, &hi);
+    if (hi < n) {
+        g_indexMemo = {idx, ni, lo, hi};  // (the call's IndexMemoScope lets it go)
+        return idx;
     }
-    return idx;
+    if (!Reserve(&safeIdx_, ni)) return nullptr;
+    safeIdx_.assign(idx, idx + ni);
+    for (WORD& k : safeIdx_)
+        if (k >= n) k = 0;
+    return safeIdx_.data();
 }
 
 // fromVB: the vertices are a vertex buffer's (a transformed one's leave the clip status alone).
 HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx,
                             DWORD ni, bool fromVB) try {
+    const IndexMemoScope memo;  // (SafeIndices's range, for the rest of this call)
     if (!ValidPrim(t)) return D3D_OK;  // no such primitive: XP returns D3D_OK too (what it draws is undefined, V §5.3)
     const UINT prims = PrimCount(t, idx ? ni : n);
     if (!prims || !n) return D3D_OK;
@@ -146,11 +150,8 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
         // for a few triangles); those below the lowest are left zero, never read.
         DWORD lo = 0;
         if (idx) {
-            WORD mn = 0xFFFF, mx = 0;
-            for (DWORD i = 0; i < ni; i++) {
-                mn = std::min(mn, idx[i]);
-                mx = std::max(mx, idx[i]);
-            }
+            WORD mn, mx;
+            IndexRangeOf(idx, ni, &mn, &mx);
             if (mn <= mx) lo = mn, n = DWORD(mx) + 1;  // (all below n: SafeIndices)
         }
         std::vector<uint8_t>& withNormal = withNormal_;
@@ -520,6 +521,7 @@ DWORD Device7::ClipSpacePlanes(float (*out)[4]) const {
 }
 
 HRESULT Device7::DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni) {
+    const IndexMemoScope memo;  // (SafeIndices's range below: gone with this call however it ends)
     // Not past the buffer's end (XP reads beyond it).
     if (start >= vb->count_) return D3D_OK;
     n = std::min(n, vb->count_ - start);

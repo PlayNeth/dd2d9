@@ -340,6 +340,7 @@ void SubmitPVerts(Device* d, D3DPRIMITIVETYPE t, const Emitter& e, const WORD* i
     Device::Use u(d);
     if (!u.ok) return;
     d->BindTextures9();
+    d->ctx.SetFogProjection(&d->proj._11);
     const DWORD fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (e.ntex << D3DFVF_TEXCOUNT_SHIFT);
     d->ctx.Draw(t, fvf, e.buf.data() + size_t(first) * e.stride, e.stride, count ? count : e.count, idx, ni, prims,
                 d->rs[7] != D3DZB_FALSE, segs, nseg);
@@ -602,6 +603,7 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
                 idx = t_safeIdx.data();
                 break;
             }
+        ctx.SetFogProjection(&proj._11);
         ctx.Draw(t, fvf & ~DWORD(0x001), v, stride, n, idx, ni, prims, rs[7] != D3DZB_FALSE);
         return D3D_OK;
     }

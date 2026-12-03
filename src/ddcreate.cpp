@@ -351,6 +351,7 @@ HRESULT DDraw::CreateSurfaceImpl(const void* inDesc, void** out, IUnknown* outer
         // it, this one can't have a primary at all.
         if (flip && !Exclusive()) return DDERR_NOEXCLUSIVEMODE;
         if (!Exclusive() && OtherExclusive()) return DDERR_NOEXCLUSIVEMODE;
+        if (primary && primary == gdiStandIn) DropGdiStandIn();  // (dd2d9's: makes way for the game's)
         if (primary) {  // lost or not, as ddraw.dll
             DD2D9_LOG("CreateSurface: the primary surface %p still exists", static_cast<void*>(primary));
             return DDERR_PRIMARYSURFACEALREADYEXISTS;

@@ -28,6 +28,7 @@ bool GpuContext::Begin(bool* fresh) {
         // caller sends all again): unknown now, sent at the next draw.
         p_->biasSet = p_->slopeSet = -2.0f;
         p_->clippingSet = 2;
+        p_->fogWSet = -1;
         *fresh = true;
     }
     return true;
@@ -122,6 +123,19 @@ void GpuContext::SetTransform(DWORD type, const float* m16) {
         if (!std::isfinite(p_->wNear) || p_->wNear <= 0.0f) p_->wProj = false, p_->wNear = 0.0f;
     }
     if (p_->dev) p_->dev->SetTransform(D3DTRANSFORMSTATETYPE(type), reinterpret_cast<const D3DMATRIX*>(m16));
+}
+
+void GpuContext::SetFogProjection(const float* m16) {
+    const int w = m16[3] != 0.0f || m16[7] != 0.0f || m16[11] != 0.0f || m16[15] != 1.0f;
+    if (!p_->dev || (w == p_->fogWSet && p_->fogWEpoch == g_deviceStateEpoch)) return;
+    D3DMATRIX m = {};
+    m._11 = m._22 = m._33 = 1.0f;
+    if (w) m._34 = 1.0f;  // (x, y, z, z): a perspective
+    else m._44 = 1.0f;    // identity
+    p_->dev->SetTransform(D3DTS_PROJECTION, &m);
+    p_->projDirty = true;  // (Draw's own projection, untransformed vertices: sent again)
+    p_->fogWSet = w;
+    p_->fogWEpoch = g_deviceStateEpoch;
 }
 
 void GpuContext::SetViewport(DWORD x, DWORD y, DWORD w, DWORD h, float minZ, float maxZ) {

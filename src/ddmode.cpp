@@ -121,6 +121,10 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
     // game's own exclusive mode. Before the display lock: see gdiscreen.cpp.)
     if (flags & DDSCL_EXCLUSIVE) GdiFullscreenYield(this);
     DisplayGuard dg;
+    {
+        Guard l;
+        DropGdiStandIn();  // (ddgdi.cpp: made again by the next blit if it still applies)
+    }
     // Called again from the window procedure while this runs (WM_ACTIVATEAPP from the
     // activation below): dd2d9 ignores the inner call (ddraw.dll would run it).
     if (inCoop_) {
@@ -340,6 +344,10 @@ HRESULT DDraw::SetDisplayMode(DWORD w, DWORD h, DWORD bpp, DWORD rr, DWORD flags
     // ddraw.dll leaves impossible modes to the display, which refuses them.
     if (!w || !h || w > 16384 || h > 16384) return DDERR_UNSUPPORTED;
     if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return DDERR_UNSUPPORTED;
+    {
+        Guard l;
+        DropGdiStandIn();
+    }
     // In the background (Alt+Tab: OnActivate set it all aside), the mode is only noted: it is
     // set up when the game comes back (OnActivate). A game handling WM_ACTIVATEAPP with a
     // mode change had the display switched and its device window shown topmost over the
@@ -533,6 +541,10 @@ HRESULT DDraw::RestoreDisplayMode() {
     if (g_exclusiveDD && g_exclusiveDD != this) return DDERR_NOEXCLUSIVEMODE;
     if (AnyLocked()) return DDERR_SURFACEBUSY;
     if (!modeSet_ && !switched_) return DD_OK;  // nothing set: nothing to restore, nothing lost
+    {
+        Guard l;
+        DropGdiStandIn();
+    }
     const bool away = Exclusive() && suspended_;  // (see SetDisplayMode: it stays set aside)
     RestoreDisplay();
     {

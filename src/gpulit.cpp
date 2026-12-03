@@ -120,7 +120,7 @@ static void Issue(IDirect3DDevice9* dev, DWORD primType, const void* verts, UINT
                   const WORD* indices, UINT indexCount, UINT primCount) {
     if (indices) {
         WORD lo, hi;
-        IndexRange16(indices, indexCount, &lo, &hi);
+        IndexRangeOf(indices, indexCount, &lo, &hi);
         if (lo > hi || hi >= vertexCount) return;
         dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(primType), lo, UINT(hi - lo) + 1, primCount, indices, D3DFMT_INDEX16,
                                     verts, stride);
@@ -134,10 +134,12 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     Impl& p = *p_;
     if (!p.dev || !primCount || !verts || !vertexCount) return true;
     if (p.wEmulate || lp.nLights > kLitMaxLights) return false;  // (the depth from rhw: Draw's)
-    // Table fog: with a vertex shader D3D9 may take its depth from w (Wine's does, through a
-    // perspective projection), where the transformed vertices' draw takes it from z, as the
-    // hardware of the era did (ddtest mesh). Drawn the usual way.
-    if (p.rsMirror[D3DRS_FOGENABLE] == TRUE && p.rsMirror[D3DRS_FOGTABLEMODE] != D3DFOG_NONE) return false;
+    // Table fog: D3D9 takes its depth from the projection it has (Direct3D 3-6: the stand-in,
+    // SetFogProjection), w for a perspective one, the same w as the transformed vertices'
+    // draw; z for the rest, where the shader's w is 1, so a D3D9 that takes z before the
+    // division by w gets the same. Not Direct3D 7's z (DXVK takes w for every vertex shader,
+    // z for its own pipeline): drawn the usual way.
+    if (p.TableFogDepth() == 0 && p.fogWSet < 0) return false;
     p.SetVs(kLitVs, &p.litVs);
     if (!p.litVs) return false;
     p.flat2d = false;

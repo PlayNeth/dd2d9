@@ -275,6 +275,7 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
         if (!u.ok) return true;
         BindTextures9();
         g.lp.lights = reinterpret_cast<const float(*)[4]>(execLights.data() + g.lightsAt);
+        ctx.SetFogProjection(&proj._11);
         return ctx.DrawLit(g.lp, batchType, g.fvf, g.src, 32, g.n, own.data(), DWORD(own.size()),
                            PrimCount(batchType, DWORD(own.size())), rs[7] != D3DZB_FALSE);
     };

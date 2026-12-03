@@ -3,6 +3,46 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.12.2
+- **Direct3D 3-6 meshes with table fog drawn by the GPU's shader too** (1.12.0 drew them the
+  CPU's way): wrapbench's d3d6-tablefog on RADV from 2728 frames a second to 17694,
+  d3d6-mesh's rate. Which depth table fog takes is now the game's projection's to decide, as
+  Direct3D does with a device that has WFOG (dd2d9's caps): w through a perspective
+  projection, z otherwise. Direct3D 9 is given a projection of that kind for these draws
+  (they are transformed by dd2d9 and D3D9 had none of theirs), so Windows' Direct3D 9 and
+  DXVK 3 take the same depth from the shader's draws and the CPU's. On Wine's Direct3D 9,
+  which takes z for transformed vertices whatever the projection (todo in Wine's own
+  `test_fog`), transformed vertices with table fog from w are drawn by the `gputl` shader,
+  which it does take w from: table fog through a perspective projection on Wine was z until
+  now, w from this version (`ddtest mesh`'s perspective check, dd2d9's own, changed with it).
+  With a projection that isn't a perspective one, DXVK takes w (1 there) for every draw, as
+  before.
+- **A render target written through Lock after Direct3D drew into it sends only the part
+  that changed back to the GPU** (a HUD or effect drawn in software over the 3D, through a
+  Lock of the whole back buffer). It was read back whole, as it must be, and went back up
+  whole; now the CPU copy is compared with what was read back, and only the rectangle of
+  the pixels that changed goes up: the rows between the first and
+  last changed ones, found from the top and the bottom, and the columns between the leftmost
+  and rightmost changed pixel in them. wrapbench's d3d7-lock (a 200x24 bar written each
+  frame) on RADV: 1842 to 2069 frames a second.
+- **A DirectDraw game that sets a mode in exclusive mode and draws with GDI alone is shown
+  scaled.** Old Master Q's Monopoly (老夫子大富翁) calls SetDisplayMode(1024, 768, 16) and
+  draws its menus with BitBlt to its window, making no primary: ddraw.dll's mode was the
+  screen, but with the mode shown scaled (borderless, window) the window covers the
+  desktop's mode, and the picture stayed at 1024x768 in its top-left corner, the rest
+  white, while the mouse went by the scaled picture. Its blits (BitBlt, StretchBlt, PatBlt,
+  StretchDIBits, SetDIBitsToDevice) now go into a primary of dd2d9's own on its object,
+  shown like any primary; the game never sees it (not listed as its GDI surface, no
+  reference of its), and it goes when the game makes its own primary or changes its
+  cooperative level or mode. Not in an 8-bit mode, nor with `gdifullscreen=off`.
+- **Direct3D 7's indexed draws cost dd2d9 less.** Every index was checked one at a time for
+  one past the vertices given (which becomes vertex 0, as XP's runtime tolerated): over half
+  of dd2d9's time in a mesh drawn from memory or a vertex buffer. The check now takes the
+  indices' range, eight at a time, and the range is kept for the rest of the call instead of
+  being found again by the steps after it (the zero normal, lighting on the CPU, the draw).
+  wrapbench on RADV: d3d7-mesh 13869 to 17009 frames a second, d3d7-vb 13899 to 16731,
+  d3d7-palette 13039 to 16946.
+
 ## 1.12.1
 - **Draws of transformed vertices cost dd2d9 less** (Direct3D 3-7: HUDs, menus, 2D through
   Direct3D, and games that transform their own vertices). The scan every such draw makes of

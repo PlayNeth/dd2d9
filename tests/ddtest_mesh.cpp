@@ -174,12 +174,19 @@ int RunMesh() {
         dev->SetRenderState(D3DRENDERSTATE_FOGTABLEEND, ew);
         const HRESULT r = draw(D3DVT_LVERTEX, lq, 4);
         const DWORD got = centre();
-        // The same through a perspective projection (w = z): the quad at z 2, depth
-        // (2 - 1) / 2 = 0.5 again, w 2. The fog follows the depth, as for the quad above.
+        // Through a perspective projection (w = z) the fog takes w, as Direct3D does with a
+        // device that has WFOG (dd2d9's caps) and such a projection: the quad at z 2, depth
+        // (2 - 1) / 2 = 0.5, w 2; fog from 1 to 3, half the fog's red again (from the depth:
+        // none).
         D3DMATRIX pr = {};
         pr._11 = pr._22 = pr._33 = pr._34 = 1.0f;
         pr._43 = -1.0f;
         dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &pr);
+        st = 1.0f, en = 3.0f;
+        memcpy(&sw, &st, 4);
+        memcpy(&ew, &en, 4);
+        dev->SetRenderState(D3DRENDERSTATE_FOGTABLESTART, sw);
+        dev->SetRenderState(D3DRENDERSTATE_FOGTABLEEND, ew);
         auto lv2 = [](float x, float y) { return D3DLVERTEX{{x}, {y}, {2.0f}, 0, {0xFFFFFFFF}, {0}, {0}, {0}}; };
         const D3DLVERTEX lp[4] = {lv2(-1, 1), lv2(1, 1), lv2(-1, -1), lv2(1, -1)};
         const HRESULT r2 = draw(D3DVT_LVERTEX, lp, 4);
@@ -192,8 +199,8 @@ int RunMesh() {
               "mesh: linear table fog (0 to 1) on untransformed white vertices at depth 0.5: 0x%06lx (dd2d9's own: "
               "0x%06lx, within 2)", got, want);
         CHECK(SUCCEEDED(r2) && near2(got2, want),
-              "mesh: the same through a perspective projection, depth 0.5 at w 2: 0x%06lx (dd2d9's own: 0x%06lx, "
-              "within 2)", got2, want);
+              "mesh: linear table fog (1 to 3) through a perspective projection, w 2 (depth 0.5): 0x%06lx "
+              "(dd2d9's own: 0x%06lx, within 2)", got2, want);
     }
     // The clip status once the game reads it: a triangle reaching past the right edge.
     {

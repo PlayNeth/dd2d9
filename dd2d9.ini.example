@@ -183,6 +183,9 @@ fpslimit=0
 ;   auto - when dd2d9 was loaded by its winmm.dll (default)
 ;   on   - whenever a game with no DirectDraw object of its own changes the display
 ;   off  - never
+; Unless off, a DirectDraw game in exclusive mode that sets a mode of 16 bits or more and
+; draws with GDI blits to its window, without a primary (Old Master Q's Monopoly), has them
+; drawn into a primary of dd2d9's own, shown scaled as the game's would be.
 gdifullscreen=auto
 
 ; A DirectInput mouse's buffered moves (what games read with GetDeviceData) merged: on

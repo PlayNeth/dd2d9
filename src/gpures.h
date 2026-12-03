@@ -104,6 +104,11 @@ public:
     void SetTextureStageState(DWORD stage, DWORD type, DWORD value);
     void SetSamplerState(DWORD stage, DWORD type, DWORD value);
     void SetTransform(DWORD type, const float* m16);
+    // Direct3D 3-6 (their transform is dd2d9's, D3D9's projection otherwise unused): the
+    // depth table fog takes, from the game's projection as D3D9 decides it, w for a
+    // perspective one (_14, _24, _34 not all 0 or _44 not 1), z for the rest. D3D9 is given
+    // a stand-in projection of that kind; sent at once when changed.
+    void SetFogProjection(const float* m16);
     void SetViewport(DWORD x, DWORD y, DWORD w, DWORD h, float minZ, float maxZ);
     void SetMaterial(const void* material);  // D3DMATERIAL7 = D3DMATERIAL9
     void SetLight(DWORD index, const void* light);  // D3DLIGHT7 = D3DLIGHT9

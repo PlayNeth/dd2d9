@@ -127,6 +127,11 @@ struct GpuSurf final : Gpu::Owner {
     IDirect3DSurface9* rb16 = nullptr;
     IDirect3DSurface9* rb16Sys = nullptr;
     bool rb16Failed = false;
+    // The read-back staging (`sysmem` or `rb16Sys`) whose rows are the GPU copy's as the CPU
+    // copy got them (RowFromGpu without conversion), while `serial` is still mirrorSerial: the
+    // upload then sends only the rows the CPU changed since (UploadSurf). Null: none.
+    IDirect3DSurface9* mirror = nullptr;
+    unsigned mirrorSerial = 0;
     // Upload staging (D3DPOOL_DEFAULT, lockable), up to kUploads used in turn: locked while
     // the GPU still copies from it, a surface waits for that copy, and a game writing into
     // its back buffer between draws (HUD text through Lock or GetDC, every frame) would drain
@@ -203,7 +208,7 @@ struct GpuSurf final : Gpu::Owner {
         if (sysmem) sysmem->Release();
         if (rb16) rb16->Release();
         if (rb16Sys) rb16Sys->Release();
-        rb16 = rb16Sys = nullptr;
+        rb16 = rb16Sys = mirror = nullptr;
         rb16Failed = false;
         for (IDirect3DSurface9*& u : upload) {
             if (u) u->Release();
@@ -470,6 +475,8 @@ struct GpuContext::Impl final : Gpu::Owner {
     // transformed vertices (Draw).
     DWORD gameClipping = TRUE;
     DWORD clippingSet = 2;
+    int fogWSet = -1;      // SetFogProjection's stand-in as D3D9 has it (1 w, 0 z, -1 unknown),
+    LONG fogWEpoch = -1;   // while g_deviceStateEpoch holds this
     DWORD maxAnisoSet[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     DWORD anisoLimit = 0;  // anisotropy= within what the GPU can (0: not known yet, or none)
     // The game's projection, sent changed at the next draw of untransformed vertices where
@@ -540,6 +547,17 @@ struct GpuContext::Impl final : Gpu::Owner {
     void VsConstB(const BOOL* data);  // b0-b15
     void VsConstI0(const int* data);
     bool TlVs();  // tlVs made (false: it can't be)
+    // Table fog's depth by D3D9's projection (SetFogProjection's stand-in, or the game's own
+    // as SetTransform sent it): -1 no table fog, 0 z, 1 w (a perspective projection).
+    // - z: some D3D9s take it from a vertex shader's output position before the division by
+    //   w (Wine's, NVIDIA's), which is the screen's z only where w is 1;
+    // - w: Wine's takes z for transformed vertices drawn without a shader, where Windows'
+    //   and DXVK take w (Wine's d3d9 test_fog, todo there), so those go through tlVs.
+    int TableFogDepth() const {
+        if (rsMirror[D3DRS_FOGENABLE] != TRUE || rsMirror[D3DRS_FOGTABLEMODE] == D3DFOG_NONE) return -1;
+        if (fogWSet >= 0) return fogWSet;
+        return proj._14 != 0.0f || proj._24 != 0.0f || proj._34 != 0.0f || proj._44 != 1.0f;
+    }
 };
 
 }  // namespace dd2d9

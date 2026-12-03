@@ -58,6 +58,31 @@ inline void IndexRange16(const WORD* idx, size_t n, WORD* lo, WORD* hi) {
     *lo = l, *hi = h;
 }
 
+// The range IndexRange16 found for one set of indices, kept while one Direct3D 7 draw call
+// lasts (Device7::DrawCommon and DrawVB, IndexMemoScope): the checks after SafeIndices's (the zero
+// normal's copy, LightOnCpu, GpuContext::Draw) take it instead of going through the indices
+// again. Only the same pointer and count; nothing outlives the call (the game may rewrite its
+// indices between calls). g_lock.
+struct IndexMemo {
+    const WORD* idx = nullptr;
+    size_t n = 0;
+    WORD lo = 0, hi = 0;
+};
+extern IndexMemo g_indexMemo;
+inline void IndexRangeOf(const WORD* idx, size_t n, WORD* lo, WORD* hi) {
+    if (idx && idx == g_indexMemo.idx && n == g_indexMemo.n) {
+        *lo = g_indexMemo.lo, *hi = g_indexMemo.hi;
+        return;
+    }
+    IndexRange16(idx, n, lo, hi);
+}
+struct IndexMemoScope {
+    IndexMemoScope() = default;
+    IndexMemoScope(const IndexMemoScope&) = delete;
+    IndexMemoScope& operator=(const IndexMemoScope&) = delete;
+    ~IndexMemoScope() { g_indexMemo = IndexMemo{}; }
+};
+
 // GpuContext::Draw sets a vertex declaration or a stage's texture only when it isn't the one
 // it set last on that device (Gpu::lastDecl, Gpu::lastTex). Anything else that sets a
 // device's vertex format or textures (GPU blits, the presenter, overlays) goes through

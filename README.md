@@ -178,7 +178,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 | `d3d` | `auto`: dd2d9's own Direct3D 3–7; `off`: no Direct3D (2D only) |
 | `d3d9` | `system` (Windows' or the prefix's `d3d9.dll`, even when the game folder has DXVK's), `game` (the one the game loads) |
 | `fpslimit` | `0` (off); frames per second at most |
-| `gdifullscreen` | `auto`: on when dd2d9 was loaded by its `winmm.dll` or another wrapper that asks for it (a game that loads no `ddraw.dll`); `on`; `off`. A game with no DirectDraw object of its own that switches the display with `ChangeDisplaySettings` gets a display mode of dd2d9's own (always 32-bit), in exclusive mode on its window, and its GDI blits to that window are drawn into it; a switch back to the desktop's mode, or to none, ends it |
+| `gdifullscreen` | `auto`: on when dd2d9 was loaded by its `winmm.dll` or another wrapper that asks for it (a game that loads no `ddraw.dll`); `on`; `off`. A game with no DirectDraw object of its own that switches the display with `ChangeDisplaySettings` gets a display mode of dd2d9's own (always 32-bit), in exclusive mode on its window, and its GDI blits to that window are drawn into it; a switch back to the desktop's mode, or to none, ends it. Not `off` also covers a DirectDraw game in exclusive mode that sets a mode (16 bits or more) and draws with GDI blits to its window without making a primary: those go into a primary of dd2d9's own, shown scaled as the game's would be |
 | `mousemerge` | `on`: a DirectInput mouse's buffered moves (`GetDeviceData`; DirectInput 1–8) merged, one entry per axis between two button changes, its buffer made 128 entries or more (a 1000–8000 Hz mouse made Need for Speed III stutter); `off`: as DirectInput gives them |
 | `antialiasing` | `0` (off); `2`, `4` or `8` samples |
 | `antialias2d` | `off`: with `antialiasing`, 2D drawn through Direct3D (HUDs, menus: screen-aligned, the depth test off or always passing, no depth written) stays pixel-sharp; `on`: antialiased like the 3D |
@@ -192,7 +192,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 | `gpumesh` | `on`: Direct3D 3–6 untransformed vertices transformed, lit and fogged by a vertex shader with XP's lighting models; `off`: on the CPU, as XP's front end did |
 | `gpuexec` | `on`: execute buffers' vertices too (their positions and clip codes still on the CPU); `off`: on the CPU |
 | `gpulights` | `on`: Direct3D 7 draws with more than 8 lights enabled lit by a vertex shader; `off`: on the CPU |
-| `gputl` | `on`: transformed vertices' fix-ups (emulated W depth, rhw, `alternatepixelcenter`) made by a vertex shader; `off`: in a copy on the CPU |
+| `gputl` | `on`: transformed vertices' fix-ups (emulated W depth, rhw, `alternatepixelcenter`) made by a vertex shader, which also draws those with table fog through a perspective projection (Wine's Direct3D 9 takes its depth from w there only); `off`: in a copy on the CPU |
 | `gpureadback` | `on`: 16-bit render targets drawn in 32 bits converted on the GPU before they are read back; `off`: on the CPU |
 | `alternatepixelcenter` | `off`; `on`: Direct3D drawn half a pixel up and left, as some old drivers offered |
 | `ram` | `1024`: MB of memory games are told about, at most `2047`; `0`: the real values |

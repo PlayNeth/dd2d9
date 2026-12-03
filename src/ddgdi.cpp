@@ -47,9 +47,121 @@ bool PresentsOnWindow(HWND hwnd) {
     return false;
 }
 
+void DrawAsWindowDC(HDC p, HDC dc, int ox, int oy, POINT view, POINT win, HRGN clip, void (*draw)(HDC, void*), void* ctx) {
+    const int saved = SaveDC(p);
+    SelectClipRgn(p, clip);
+    SetViewportOrgEx(p, ox + view.x, oy + view.y, nullptr);
+    SetWindowOrgEx(p, win.x, win.y, nullptr);
+    SetStretchBltMode(p, GetStretchBltMode(dc));
+    SetBkColor(p, GetBkColor(dc));
+    SetTextColor(p, GetTextColor(dc));
+    SelectObject(p, GetCurrentObject(dc, OBJ_BRUSH));
+    POINT brushOrg;
+    if (GetBrushOrgEx(dc, &brushOrg)) SetBrushOrgEx(p, ox + brushOrg.x, oy + brushOrg.y, nullptr);
+    draw(p, ctx);
+    GdiFlush();
+    RestoreDC(p, saved);
+}
+
+// ---------------------------------------------------------------- GDI in an emulated mode
+
+// A DirectDraw game in exclusive mode, in a mode dd2d9 shows scaled or windowed
+// (EmulatedMode), that draws its picture with GDI blits to its window and makes no primary
+// (Old Master Q's Monopoly, 老夫子大富翁: SetDisplayMode(1024, 768, 16), its menus drawn with
+// BitBlt). ddraw.dll's mode was the screen, the window over all of it; here the window covers
+// the desktop's mode, and the blits landed at the mode's size in its top-left corner. They
+// go into a primary of dd2d9's own on the game's object instead (DDraw::gdiStandIn), shown
+// as the game's own would be. Not with gdifullscreen=off, nor in an 8-bit mode (GDI would
+// match the game's colours against a palette no one sets). g_lock held.
+namespace {
+DDraw* StandInObject(HWND root) {
+    if (g_config.gdiFullscreen == kMinimizeOff) return nullptr;
+    for (DDraw* d : g_ddraws) {
+        if (d->ownUse || !d->alive || !d->Exclusive() || !d->EmulatedMode() || d->Suspended() || d->Window() != root)
+            continue;
+        if (d->primary && d->primary != d->gdiStandIn) continue;  // (the game's own)
+        DWORD w, h, bpp;
+        d->DisplayMode(&w, &h, &bpp);
+        return bpp >= 16 ? d : nullptr;
+    }
+    return nullptr;
+}
+
+bool DrawIntoStandIn(HDC dc, void (*draw)(HDC, void*), void* ctx) {
+    const HWND w = WindowFromDC(dc);
+    if (!w) return false;
+    const HWND root = GetAncestor(w, GA_ROOT);
+    {
+        Guard l;
+        if (!StandInObject(root)) return false;  // (most calls: answered before the rest)
+    }
+    if (GetMapMode(dc) != MM_TEXT || GetGraphicsMode(dc) != GM_COMPATIBLE) return false;
+    POINT org, view, win, client = {0, 0};
+    if (!GetDCOrgEx(dc, &org) || !GetViewportOrgEx(dc, &view) || !GetWindowOrgEx(dc, &win) || !ClientToScreen(root, &client))
+        return false;
+    // The DC's origin from the window's client area: the mode's coordinates (the game's view
+    // of its window is the mode, see input.cpp), as gdifullscreen's.
+    const int ox = org.x - client.x, oy = org.y - client.y;
+    HRGN clip = nullptr;
+    if (HRGN r = CreateRectRgn(0, 0, 0, 0)) {
+        if (GetClipRgn(dc, r) == 1) {
+            OffsetRgn(r, ox, oy);
+            clip = r;
+        } else {
+            DeleteObject(r);
+        }
+    }
+    bool done = false;
+    {
+        Guard l;
+        DDraw* const d = StandInObject(root);
+        Surface* const s = d ? d->GdiStandIn() : nullptr;
+        HDC p = nullptr;
+        if (s && SUCCEEDED(s->GetDC(&p))) {
+            DrawAsWindowDC(p, dc, ox, oy, view, win, clip, draw, ctx);
+            s->ReleaseDC(p, 7);
+            done = true;
+        }
+    }
+    if (clip) DeleteObject(clip);
+    return done;
+}
+}  // namespace
+
+Surface* DDraw::GdiStandIn() {
+    DWORD w, h, bpp;
+    DisplayMode(&w, &h, &bpp);
+    if (gdiStandIn && (gdiStandIn->IsLost(false) || DWORD(gdiStandIn->buf->w) != w || DWORD(gdiStandIn->buf->h) != h))
+        DropGdiStandIn();
+    if (gdiStandIn) return gdiStandIn;
+    DDSURFACEDESC sd = {};
+    sd.dwSize = sizeof(sd);
+    sd.dwFlags = DDSD_CAPS;
+    sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    void* out = nullptr;
+    // (Through IDirectDraw: no reference on the object, as a game's IDirectDraw primary.)
+    if (FAILED(CreateSurfaceImpl(&sd, &out, nullptr, 1)) || !primary) return nullptr;
+    gdiStandIn = primary;
+    gdiStandInIface = static_cast<IDirectDrawSurface*>(out);
+    DD2D9_LOG("gdi: the game draws into window %p with GDI in its %lux%lu mode, with no primary: drawn into one of "
+              "dd2d9's, shown as the mode",
+              static_cast<void*>(hwnd_), w, h);
+    return gdiStandIn;
+}
+
+void DDraw::DropGdiStandIn() {
+    if (!gdiStandInIface) return;
+    IDirectDrawSurface* const s = gdiStandInIface;
+    gdiStandIn = nullptr;
+    gdiStandInIface = nullptr;
+    DD2D9_LOG("gdi: dd2d9's primary for the game's GDI blits released");
+    s->Release();
+}
+
 bool DrawIntoShownPrimary(HDC dc, void (*draw)(HDC, void*), void* ctx) {
     if (!dc || GetObjectType(dc) != OBJ_DC) return false;  // (a memory DC: not the screen)
     if (GdiFullscreenDraw(dc, draw, ctx)) return true;     // (gdifullscreen=: its own display mode)
+    if (DrawIntoStandIn(dc, draw, ctx)) return true;       // (a DirectDraw game's GDI in a mode dd2d9 shows)
     const HWND hwnd = WindowFromDC(dc);
     if (!hwnd) return false;
     // Most such calls go to a window no primary is shown in (every one, in exclusive mode):
@@ -84,21 +196,7 @@ bool DrawIntoShownPrimary(HDC dc, void (*draw)(HDC, void*), void* ctx) {
         Surface* const s = ShownPrimary(hwnd);
         HDC p = nullptr;
         if (s && SUCCEEDED(s->GetDC(&p))) {
-            const int saved = SaveDC(p);
-            SelectClipRgn(p, clip);
-            SetViewportOrgEx(p, org.x + view.x, org.y + view.y, nullptr);
-            SetWindowOrgEx(p, win.x, win.y, nullptr);
-            // What the blits use of the DC: the stretch mode, the colours a monochrome
-            // source takes, the brush (PatBlt, and raster operations with a pattern).
-            SetStretchBltMode(p, GetStretchBltMode(dc));
-            SetBkColor(p, GetBkColor(dc));
-            SetTextColor(p, GetTextColor(dc));
-            SelectObject(p, GetCurrentObject(dc, OBJ_BRUSH));
-            POINT brushOrg;
-            if (GetBrushOrgEx(dc, &brushOrg)) SetBrushOrgEx(p, org.x + brushOrg.x, org.y + brushOrg.y, nullptr);
-            draw(p, ctx);
-            GdiFlush();
-            RestoreDC(p, saved);
+            DrawAsWindowDC(p, dc, org.x, org.y, view, win, clip, draw, ctx);
             s->ReleaseDC(p, 7);
             done = true;
             static HWND logged;

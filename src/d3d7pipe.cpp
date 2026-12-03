@@ -411,7 +411,7 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
     DWORD lo = 0;
     if (idx) {
         WORD l, h;
-        IndexRange16(idx, ni, &l, &h);
+        IndexRangeOf(idx, ni, &l, &h);
         if (l <= h) lo = l, *n = DWORD(h) + 1;  // (all below n: SafeIndices)
     }
     const DWORD count = *n;

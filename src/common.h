@@ -343,6 +343,11 @@ bool GdiFullscreenChange(bool hasMode, bool sized, DWORD w, DWORD h, DWORD flags
 // The game's blit to the window of that display mode drawn into its primary, as
 // DrawIntoShownPrimary does for a windowed one. Any thread.
 bool GdiFullscreenDraw(HDC dc, void (*draw)(HDC, void*), void* ctx);
+// `draw` into `p` (a surface's DC) as `dc` (a window's) would draw: the window DC's origin at
+// (ox, oy) of the surface, with dc's viewport and window origins (`view`, `win`), `clip` (in
+// the surface's coordinates; null: none), and the state blits use: the stretch mode, the
+// colours a monochrome source takes, the brush and its origin. (ddgdi.cpp)
+void DrawAsWindowDC(HDC p, HDC dc, int ox, int oy, POINT view, POINT win, HRGN clip, void (*draw)(HDC, void*), void* ctx);
 // gdiscreen.cpp's lock, made in DllMain.
 void GdiScreenInit();
 class DDraw;

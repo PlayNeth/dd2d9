@@ -582,9 +582,12 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         }
         // gputl=on: those fix-ups made by a vertex shader instead of in a copy
         // (not where the draw is cut at depth 0 and 1 below, nor with emulated W buffering's
-        // depth from a bad rhw: the copy's).
+        // depth from a bad rhw: the copy's; nor with table fog from z, whose w is not 1 here),
+        // and table fog from w drawn by it even without them (TableFogDepth).
         const bool cutting = zEnabled && scan.zOut && !wz && primType != D3DPT_POINTLIST;
-        if ((clampZ || badRhw || shift || wz) && g_config.gpuTl && !cutting && !(wz && scan.badRhw) && p.TlVs()) {
+        const int fogDepth = p.TableFogDepth();
+        if ((clampZ || badRhw || shift || wz || fogDepth == 1) && g_config.gpuTl && !cutting && !(wz && scan.badRhw) &&
+            fogDepth != 0 && p.TlVs()) {
             useTlVs = true;
             const double sw = std::max<DWORD>(p.vpSent.Width, 1), sh = std::max<DWORD>(p.vpSent.Height, 1);
             tlC[0][0] = float(2.0 / sw);
@@ -719,7 +722,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         // Only the vertices the indices use are copied to the GPU (D3D9 takes them from the
         // lowest one): a few triangles from a big vertex buffer don't send all of it.
         WORD lo, hi;
-        IndexRange16(indices, indexCount, &lo, &hi);
+        IndexRangeOf(indices, indexCount, &lo, &hi);
         // No indices, or one past the vertices: D3D9 would read past what it copied. (The
         // callers replace such indices with vertex 0 already, as XP's runtime tolerated them.)
         if (lo > hi || hi >= vertexCount) return;

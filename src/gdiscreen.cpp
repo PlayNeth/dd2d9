@@ -346,19 +346,7 @@ bool GdiFullscreenDraw(HDC dc, void (*draw)(HDC, void*), void* ctx) {
                 hr = g_screen.primary->GetDC(&p);
             }
             if (SUCCEEDED(hr)) {
-                const int saved = SaveDC(p);
-                if (clip) SelectClipRgn(p, clip);
-                SetViewportOrgEx(p, ox + view.x, oy + view.y, nullptr);
-                SetWindowOrgEx(p, win.x, win.y, nullptr);
-                SetStretchBltMode(p, GetStretchBltMode(dc));
-                SetBkColor(p, GetBkColor(dc));
-                SetTextColor(p, GetTextColor(dc));
-                SelectObject(p, GetCurrentObject(dc, OBJ_BRUSH));
-                POINT brushOrg;
-                if (GetBrushOrgEx(dc, &brushOrg)) SetBrushOrgEx(p, ox + brushOrg.x, oy + brushOrg.y, nullptr);
-                draw(p, ctx);
-                GdiFlush();
-                RestoreDC(p, saved);
+                DrawAsWindowDC(p, dc, ox, oy, view, win, clip, draw, ctx);
                 g_screen.primary->ReleaseDC(p);
                 done = true;
                 static bool logged;

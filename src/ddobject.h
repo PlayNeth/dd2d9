@@ -176,6 +176,14 @@ public:
     void* d3dLegacy = nullptr;  // dd2d9's own Direct3D 3-6 object (d3d6obj.cpp), while it lives
     bool dd7 = false;           // made by DirectDrawCreateEx (ddraw.dll's DDRAWILCL_DIRECTDRAW7)
     bool ownUse = false;        // dd2d9's own (gdifullscreen's screen): not what the game runs on (NoteInterface)
+    // A primary of dd2d9's own on this object, for the game's GDI blits to its window in a
+    // mode dd2d9 shows scaled or windowed, with no primary of the game's (ddgdi.cpp). The game
+    // never sees it: no reference of its, not its GDI surface; gone (DropGdiStandIn) when it
+    // makes its own primary or changes its cooperative level or display mode. g_lock.
+    Surface* gdiStandIn = nullptr;
+    IDirectDrawSurface* gdiStandInIface = nullptr;  // (the reference that keeps it)
+    Surface* GdiStandIn();     // made if missing, again if lost or of another size; g_lock held
+    void DropGdiStandIn();     // g_lock held
     DWORD CoopFlags() const { return coop_; }
     bool alive = true;
     bool initialized = true;
