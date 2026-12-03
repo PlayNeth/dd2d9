@@ -9,10 +9,12 @@
 
 namespace dd2d9 {
 
-// One pass over transformed vertices (x, y, z, rhw first; stride 16 or more), each vertex
-// one vector, in vertex order: minps and maxps with the vertex first give std::min's and
-// std::max's answers (NaN, and the zeros' signs, included), so the loops this replaces decide
-// the same.
+// One pass over transformed vertices (x, y, z, rhw first; stride 16 or more): four at a time,
+// transposed so that each lane is a vertex (x, y, z and rhw a vector each), then the ones
+// left one by one. minps and maxps with the vertex first give std::min's and std::max's
+// answers (NaN included), so the loops this replaces decide the same (a zero's sign aside,
+// which no use of x0..y1 sees); vertex 0 isn't compared with itself for `flat` (a NaN z or
+// rhw there keeps a one-vertex draw flat, as before). Twice as fast as a vertex a vector.
 struct TlScan {
     float x0, y0, x1, y1;  // x and y from lowest to highest
     bool flat;             // every vertex at vertex 0's z and rhw
@@ -21,33 +23,61 @@ struct TlScan {
     float minRhw, maxRhw;  // the others' (0: none)
 };
 static TlScan ScanTl(const uint8_t* src, UINT stride, UINT n) {
-    if (!n) return TlScan{};  // (a draw of no vertices among several: vertex 0 may lie past the buffer)
-    const __m128 v0 = _mm_loadu_ps(reinterpret_cast<const float*>(src));
-    const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1.0f), inf = _mm_set1_ps(INFINITY);
+    if (!n) return TlScan{};
+    const float* f0 = reinterpret_cast<const float*>(src);
+    const __m128 zero = _mm_setzero_ps(), one = _mm_set1_ps(1.0f), inf = _mm_set1_ps(INFINITY), all = _mm_cmpeq_ps(zero, zero);
     const __m128 normMin = _mm_set1_ps(FLT_MIN), normMax = _mm_set1_ps(FLT_MAX);
-    __m128 lo = v0, hi = v0, eq = _mm_cmpeq_ps(zero, zero), out = zero, bad = zero, gMin = inf, gMax = zero;
-    for (UINT i = 0; i < n; i++) {
-        const __m128 v = _mm_loadu_ps(reinterpret_cast<const float*>(src + size_t(i) * stride));
-        if (i) {
-            lo = _mm_min_ps(v, lo);  // v < lo ? v : lo, as std::min(lo, v)
-            hi = _mm_max_ps(v, hi);  // v > hi ? v : hi, as std::max(hi, v)
-            eq = _mm_and_ps(eq, _mm_cmpeq_ps(v, v0));
-        }
-        out = _mm_or_ps(out, _mm_or_ps(_mm_cmplt_ps(v, zero), _mm_cmpgt_ps(v, one)));
-        const __m128 good = _mm_and_ps(_mm_cmpge_ps(v, normMin), _mm_cmple_ps(v, normMax));
-        bad = _mm_or_ps(bad, _mm_andnot_ps(good, _mm_cmpeq_ps(zero, zero)));
-        gMin = _mm_min_ps(_mm_or_ps(_mm_and_ps(good, v), _mm_andnot_ps(good, inf)), gMin);
-        gMax = _mm_max_ps(_mm_and_ps(good, v), gMax);
+    const __m128 x0 = _mm_set1_ps(f0[0]), y0 = _mm_set1_ps(f0[1]), z0 = _mm_set1_ps(f0[2]), w0 = _mm_set1_ps(f0[3]);
+    __m128 xlo = x0, xhi = x0, ylo = y0, yhi = y0, eq = all, out = zero, bad = zero, gMin = inf, gMax = zero;
+    UINT i = 0;
+    for (; i + 4 <= n; i += 4) {
+        __m128 x = _mm_loadu_ps(reinterpret_cast<const float*>(src + size_t(i) * stride));
+        __m128 y = _mm_loadu_ps(reinterpret_cast<const float*>(src + size_t(i + 1) * stride));
+        __m128 z = _mm_loadu_ps(reinterpret_cast<const float*>(src + size_t(i + 2) * stride));
+        __m128 w = _mm_loadu_ps(reinterpret_cast<const float*>(src + size_t(i + 3) * stride));
+        _MM_TRANSPOSE4_PS(x, y, z, w);
+        xlo = _mm_min_ps(x, xlo), xhi = _mm_max_ps(x, xhi);
+        ylo = _mm_min_ps(y, ylo), yhi = _mm_max_ps(y, yhi);
+        __m128 same = _mm_and_ps(_mm_cmpeq_ps(z, z0), _mm_cmpeq_ps(w, w0));
+        if (!i) same = _mm_or_ps(same, _mm_castsi128_ps(_mm_setr_epi32(-1, 0, 0, 0)));  // (vertex 0 itself: not compared)
+        eq = _mm_and_ps(eq, same);
+        out = _mm_or_ps(out, _mm_or_ps(_mm_cmplt_ps(z, zero), _mm_cmpgt_ps(z, one)));
+        const __m128 good = _mm_and_ps(_mm_cmpge_ps(w, normMin), _mm_cmple_ps(w, normMax));
+        bad = _mm_or_ps(bad, _mm_andnot_ps(good, all));
+        gMin = _mm_min_ps(_mm_or_ps(_mm_and_ps(good, w), _mm_andnot_ps(good, inf)), gMin);
+        gMax = _mm_max_ps(_mm_and_ps(good, w), gMax);
     }
-    alignas(16) float l[4], h[4], mn[4], mx[4];
-    _mm_store_ps(l, lo), _mm_store_ps(h, hi), _mm_store_ps(mn, gMin), _mm_store_ps(mx, gMax);
+    // The lanes together (lane 0's first), then the vertices left, one by one.
+    auto fold = [](__m128 a, bool mn) {
+        alignas(16) float t[4];
+        _mm_store_ps(t, a);
+        __m128 r = _mm_set_ss(t[0]);
+        for (int k = 1; k < 4; k++) r = mn ? _mm_min_ss(_mm_set_ss(t[k]), r) : _mm_max_ss(_mm_set_ss(t[k]), r);
+        return r;
+    };
+    __m128 lo = _mm_unpacklo_ps(fold(xlo, true), fold(ylo, true)), hi = _mm_unpacklo_ps(fold(xhi, false), fold(yhi, false));
+    bool flat = _mm_movemask_ps(eq) == 0xF, zOut = _mm_movemask_ps(out) != 0, badRhw = _mm_movemask_ps(bad) != 0;
+    __m128 mnv = fold(gMin, true), mxv = fold(gMax, false);
+    for (; i < n; i++) {
+        const __m128 v = _mm_loadu_ps(reinterpret_cast<const float*>(src + size_t(i) * stride));
+        lo = _mm_min_ps(v, lo), hi = _mm_max_ps(v, hi);
+        const __m128 zw = _mm_movehl_ps(v, v);  // z, rhw
+        const float z = _mm_cvtss_f32(zw), w = _mm_cvtss_f32(_mm_shuffle_ps(zw, zw, 1));
+        if (i) flat = flat && f0[2] == z && f0[3] == w;  // (vertex 0 itself: not compared)
+        zOut = zOut || z < 0.0f || z > 1.0f;
+        const bool good = w >= FLT_MIN && w <= FLT_MAX;
+        badRhw = badRhw || !good;
+        mnv = _mm_min_ss(_mm_set_ss(good ? w : INFINITY), mnv);
+        mxv = _mm_max_ss(_mm_set_ss(good ? w : 0.0f), mxv);
+    }
+    alignas(16) float l[4], h[4];
+    _mm_store_ps(l, lo), _mm_store_ps(h, hi);
     TlScan r;
     r.x0 = l[0], r.y0 = l[1], r.x1 = h[0], r.y1 = h[1];
-    r.flat = (_mm_movemask_ps(eq) & 0xC) == 0xC;
-    r.zOut = (_mm_movemask_ps(out) & 4) != 0;
-    r.badRhw = (_mm_movemask_ps(bad) & 8) != 0;
-    r.minRhw = mn[3] == INFINITY ? 0.0f : mn[3];
-    r.maxRhw = mx[3];
+    r.flat = flat, r.zOut = zOut, r.badRhw = badRhw;
+    const float mn = _mm_cvtss_f32(mnv);
+    r.minRhw = mn == INFINITY ? 0.0f : mn;
+    r.maxRhw = _mm_cvtss_f32(mxv);
     return r;
 }
 

@@ -138,6 +138,11 @@ void Device7::ClearDirty() {
 // What the setters stored since the last Use, to D3D9.
 void Device7::Flush() {
     dirty_ = false;
+    inFlush_ = true;
+    struct Done {  // (whichever way Flush ends: PushKeyAlpha sends at once again)
+        bool& f;
+        ~Done() { f = false; }
+    } done{inFlush_};
     for (DWORD w = 0; w < 8; w++)
         for (DWORD m = std::exchange(rsDirty_[w], 0u); m; m &= m - 1) PushRS(w * 32 + DWORD(__builtin_ctz(m)));
     for (DWORD i = 0; i < 8; i++)
@@ -159,6 +164,8 @@ void Device7::Flush() {
         const DWORD i = DWORD(__builtin_ctz(m));
         if (i < caps_.wMaxUserClipPlanes) ctx_.SetClipPlane(i, planes_[i]);
     }
+    inFlush_ = false;
+    if (keyPending_) SendKeyAlpha();
 }
 
 // S §Implementation notes, render states: only those D3D9 has with the same meaning.
@@ -216,10 +223,19 @@ void Device7::PushRS(DWORD s) {
 // COLORKEYENABLE: keyed texels were uploaded transparent; an alpha test drops them, with
 // stage 0's alpha op changed where needed (d3dxlate.h: KeyedAlphaState).
 void Device7::PushKeyAlpha() {
+    if (inFlush_) keyPending_ = true;  // (a texture and ALPHABLENDENABLE changed together: sent once)
+    else SendKeyAlpha();
+}
+
+void Device7::SendKeyAlpha() {
+    keyPending_ = false;
     ctx_.SetColorKeyEnable(rs_[41] == TRUE);
     keySent_ = rs_[41] == TRUE && tex_[0] && tex_[0]->hasCk[kCkSrcBlt];
+    // Whether a later stage or the target reads stage 0's alpha: only asked where
+    // KeyedAlphaState reads it (the key on, no blending, no alpha test).
+    const bool asked = keySent_ && tss_[0][D3DTSS_COLOROP] != D3DTOP_DISABLE && rs_[27] != TRUE && rs_[15] != TRUE;
     const DWORD* const later[7] = {tss_[1], tss_[2], tss_[3], tss_[4], tss_[5], tss_[6], tss_[7]};
-    const KeyedAlpha k = KeyedAlphaState(rs_, tss_[0], tex_[0], Stage0AlphaUsed(later, rt_->buf->fmt.a != 0));
+    const KeyedAlpha k = KeyedAlphaState(rs_, tss_[0], tex_[0], asked && Stage0AlphaUsed(later, rt_->buf->fmt.a != 0));
     const DWORD v[6] = {k.test[0], k.test[1], k.test[2], k.alphaOp, k.alphaArg1, k.alphaArg2};
     // (Every stage-0 texture change comes here: only what changed goes to D3D9.)
     for (int i = 0; i < 6; i++) {

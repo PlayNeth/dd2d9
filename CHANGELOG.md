@@ -3,6 +3,18 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 1.12.1
+- **Draws of transformed vertices cost dd2d9 less** (Direct3D 3-7: HUDs, menus, 2D through
+  Direct3D, and games that transform their own vertices). The scan every such draw makes of
+  its vertices (their screen range, depths, rhw) takes four at a time: twice as fast, with
+  the same results (400,000 sets of vertices compared, NaN, infinities and denormals
+  among them).
+- **Direct3D 7's state changes between draws cost dd2d9 less.** The alpha test and stage 0's
+  alpha op that the colour key's emulation sets were worked out again for each change that
+  bears on them: a draw after a new texture and a new ALPHABLENDENABLE did it twice. Now once
+  per draw, and the check of whether a later stage reads stage 0's alpha only where its
+  answer is used. wrapbench's d3d7-states, here: dd2d9's share of each frame 19% smaller.
+
 ## 1.12.0
 - **Direct3D 3-6 meshes and execute buffers transformed and lit on the GPU** (`gpumesh`,
   `gpuexec`, on by default). XP's DirectX 3-6 had no hardware T&L: its front end transformed,

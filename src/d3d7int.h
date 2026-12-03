@@ -373,6 +373,8 @@ private:
     void PushRS(DWORD s);
     void PushTSS(DWORD stage, DWORD t);
     void PushKeyAlpha();  // the alpha test and stage 0's alpha op, with COLORKEYENABLE's emulation
+    void SendKeyAlpha();  // (PushKeyAlpha's work: once at the end of a Flush, however many asked)
+    bool inFlush_ = false, keyPending_ = false;
     void PushTransform(DWORD t);
     void PushLight(DWORD i);
     void SendLightEnables(bool all);
