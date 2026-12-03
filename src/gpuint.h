@@ -9,12 +9,14 @@
 #include "convert.h"
 
 #include "gpu.h"
+#include "gpups.h"
 #include "objects.h"
 
 #include <d3d9.h>
 
 #include <algorithm>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -391,10 +393,29 @@ struct GpuTex final : Gpu::Owner, GpuTexCopy {
         alt = GpuTexCopy();
     }
 
+    // gpups: an 8-bit texture of one level as its indices (L8, `idx`) and its palette's 256
+    // texels (`idxPal`, as WriteLevel makes each entry): a palette change sends 1 KB, not the
+    // whole texture converted again; the pixel shader looks each index up (EnsurePalIndex).
+    IDirect3DTexture9* idx = nullptr;
+    IDirect3DTexture9* idxPal = nullptr;
+    const Buffer* idxBuf = nullptr;
+    unsigned idxSerial = 0;
+    const Palette* idxPalOf = nullptr;
+    DWORD idxPalVersion = 0, idxKey = 0;
+    bool idxKeyed = false, idxPalMade = false;
+    void DropIdx() {
+        if (idx) idx->Release();
+        if (idxPal) idxPal->Release();
+        idx = idxPal = nullptr;
+        idxBuf = nullptr;
+        idxPalMade = false;
+    }
+
     GpuTex(Gpu* g, Surface* s) : gpu(g), top(s) {}
     void DropAll() {
         Drop();
         DropAlt();
+        DropIdx();
     }
     void Drop() {
         if (tex) tex->Release();
@@ -416,6 +437,9 @@ struct GpuTex final : Gpu::Owner, GpuTexCopy {
 };
 
 IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool colorKey);
+// gpups: an 8-bit texture of one level as indices and palette (GpuTex::idx); null where it
+// isn't one (then EnsureTex's converted copy).
+IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool colorKey, IDirect3DTexture9** palette);
 
 // ---------------------------------------------------------------- drawing context (gpucontext.cpp, gpudraw.cpp)
 
@@ -450,6 +474,42 @@ struct GpuContext::Impl final : Gpu::Owner {
     DWORD addr[8][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}};
     DWORD addrSet[8][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}};
     DWORD tci[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    // Texture stage states as last set through this context (gpups: the shader's key).
+    DWORD tss[8][33] = {};
+
+    // gpups (gpups.cpp): the shaders made, by key; what D3D9 has bound and the constants sent
+    // (for `dev` while g_deviceStateEpoch holds); FOGENABLE sent off for the shader's fog.
+    std::unordered_map<std::string, IDirect3DPixelShader9*> psCache;
+    IDirect3DPixelShader9* psBound = nullptr;
+    LONG psEpoch = -1;
+    float psConst[32][4] = {};
+    bool psConstKnown = false;
+    bool fogOffSent = false;
+    bool psFailedLogged = false;
+    // What UsePs last worked from: unchanged (no state it reads set since, psSerial; the same
+    // textures, vertex shader and fog projection), its answer stands without a look at the
+    // state. psSerial moves with each texture stage state and the render states it reads.
+    unsigned psSerial = 1, psSerialSeen = 0;
+    uint8_t psTexSeen[8] = {};  // each stage's texture's kind (PsKey::Stage::texType's, 2 for any bound)
+    bool psOurVsSeen = false, psDepthSeen = false;
+    int psFogWSeen = -2;
+    PsKey psLastKey = {};
+    IDirect3DPixelShader9* psLast = nullptr;
+    bool psLastFog = false;
+    // Binds the shader for the state now (or none: gpups=off, past ps_2_0's limits), its
+    // constants; `ourVs` dd2d9's vertex shader draws (texture coordinates as TCI names them,
+    // t7 free for the depth where `depthT7`). Returns whether the shader does table fog (the
+    // vertex shader is then to write t7).
+    bool UsePs(bool ourVs, bool depthT7);
+    void ReleasePs();
+    // gpups' 8-bit textures (BindTextures): the stages drawn from indices and a palette,
+    // their sizes; the palettes D3D9 has at samplers 8 + stage while palEpoch holds.
+    bool palStage[8] = {};
+    UINT palW[8] = {}, palH[8] = {};
+    bool palAllowed = true;  // (off: a converted copy, UsePs had no shader for it)
+    IDirect3DTexture9* palBound[kMaxTexStages] = {};
+    LONG palEpoch = -1;
+    void BindPalette(DWORD stage, IDirect3DTexture9* palette);
     bool cutoutStage[8] = {};
     bool wEmulate = false;  // ZENABLE = D3DZB_USEW on a GPU without W buffering
     int nativeW = -1;       // the GPU's own W buffering: -1 not asked yet
@@ -500,6 +560,13 @@ struct GpuContext::Impl final : Gpu::Owner {
     std::vector<uint8_t> scratch;
 
     explicit Impl(Gpu& g) : gpu(g) {
+        for (DWORD s = 0; s < 8; s++) {  // D3D9's defaults
+            tss[s][D3DTSS_COLOROP] = s ? D3DTOP_DISABLE : D3DTOP_MODULATE;
+            tss[s][D3DTSS_ALPHAOP] = s ? D3DTOP_DISABLE : D3DTOP_SELECTARG1;
+            tss[s][D3DTSS_COLORARG1] = tss[s][D3DTSS_ALPHAARG1] = D3DTA_TEXTURE;
+            tss[s][D3DTSS_COLORARG2] = tss[s][D3DTSS_ALPHAARG2] = D3DTA_CURRENT;
+            tss[s][D3DTSS_TEXCOORDINDEX] = s;
+        }
         GpuGuard l(gpu);  // the presenter thread walks the owners with only the Gpu lock
         gpu.AddOwner(this);
     }
@@ -520,6 +587,7 @@ struct GpuContext::Impl final : Gpu::Owner {
         if (litVs) litVs->Release();
         if (tlVs) tlVs->Release();
         litVs = tlVs = nullptr;
+        ReleasePs();
     }
 
     // pos4: transformed vertices' position as POSITION (for tlVs).

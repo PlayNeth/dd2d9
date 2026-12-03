@@ -487,6 +487,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
         r = RunFullscreen8(w, h);
     }
     else if (strstr(cmd, "mesh")) r = RunMesh();
+    else if (strstr(cmd, "texops")) r = RunTexOps();
+    else if (strstr(cmd, "gpu2d")) r = RunGpu2d();
     else if (strstr(cmd, "mouse")) r = RunMouse() | RunNoWindowChanges();
     else if (strstr(cmd, "audit")) r = RunAudit(strstr(cmd, "borderless") != nullptr);
     else if (strstr(cmd, "overlay"))

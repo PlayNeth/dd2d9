@@ -75,6 +75,8 @@ struct Config {
     bool gpuLights = true;         // gpulights: Direct3D 7 with more lights than D3D9 lights at once
     bool gpuTl = true;             // gputl: transformed vertices' fix-ups (W depth, rhw, pixel centre) in a vertex shader
     bool gpuReadback = true;       // gpureadback: 32-bit-drawn 16-bit targets converted on the GPU before read-back
+    bool gpu2d = true;             // gpu2d: Blts onto a render target whose newest pixels are on the GPU drawn there
+    bool gpuPs = true;             // gpups: the fixed pixel pipeline (texture stages, specular, table fog) in a pixel shader
     int log = 0;                   // 0 off, 1 info, 2 trace (every blit, lock, flip and palette change)
     std::wstring logFile;          // empty: dd2d9.log next to the game's executable
 };

@@ -197,19 +197,28 @@ gdifullscreen=auto
 ; 128 entries or more. off: as DirectInput gives them.
 mousemerge=on
 
-; Work done on the GPU instead of the CPU, each on (default) or off (as 1.11 did it):
+; Work done on the GPU instead of the CPU, each on (default) or off (as before: 1.11 did it so,
+; 1.12 for gpups and 1.13 for gpu2d):
 ;   gpumesh     Direct3D 3-6 untransformed vertices transformed, lit and fogged by a vertex
 ;               shader with XP's lighting models (Direct3D 3/5 and 6 lights, fog)
 ;   gpuexec     execute buffers' vertices too (DirectX 3/5; their clip codes stay on the CPU)
 ;   gpulights   Direct3D 7 draws with more than 8 lights enabled
 ;   gputl       transformed vertices' fix-ups (emulated W buffering, rhw, the pixel centre)
 ;   gpureadback 16-bit render targets drawn in 32 bits converted before they are read back
+;   gpups       the texture stages, specular and table fog in pixel shaders dd2d9 makes: table
+;               fog from each pixel's own depth (the same on every Direct3D 9), 8-bit
+;               textures looked up from their palette (a palette change sends 1 KB)
+;   gpu2d       DirectDraw's Blts and colour fills drawn on the GPU: over a 3D frame (no read
+;               back of it), and into flip chains kept there unless the game keeps reading
+;               them back
 ; Turn one off if a game looks or runs wrong with it.
 gpumesh=on
 gpuexec=on
 gpulights=on
 gputl=on
 gpureadback=on
+gpups=on
+gpu2d=on
 
 ; Direct3D in 32 bits for 16-bit games: their render targets are drawn in 32 bits on the
 ; GPU (blending, fog and gradients without 16-bit banding) and converted when the game

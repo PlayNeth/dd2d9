@@ -28,6 +28,9 @@ bool GpuContext::Begin(bool* fresh) {
         // caller sends all again): unknown now, sent at the next draw.
         p_->biasSet = p_->slopeSet = -2.0f;
         p_->clippingSet = 2;
+        p_->psEpoch = -1;  // (another context's shader may be bound: UsePs)
+        p_->palEpoch = -1;  // (and its palettes, BindPalette)
+        p_->fogOffSent = false;
         p_->fogWSet = -1;
         *fresh = true;
     }
@@ -35,7 +38,15 @@ bool GpuContext::Begin(bool* fresh) {
 }
 
 void GpuContext::SetRenderState(DWORD state, DWORD value) {
+    const bool changed = state >= 256 || p_->rsMirror[state] != value;
     if (state < 256) p_->rsMirror[state] = value;  // as the game set it (drawtrace)
+    if (state == D3DRS_FOGENABLE) p_->fogOffSent = false;  // (D3D9 has the game's now, see UsePs)
+    if (changed) switch (state) {  // what UsePs reads
+        case D3DRS_FOGENABLE: case D3DRS_SPECULARENABLE: case D3DRS_FOGCOLOR: case D3DRS_FOGTABLEMODE:
+        case D3DRS_FOGSTART: case D3DRS_FOGEND: case D3DRS_FOGDENSITY: case D3DRS_TEXTUREFACTOR:
+        case D3DRS_FOGVERTEXMODE: p_->psSerial++; break;
+        default: break;
+        }
     if (state == D3DRS_CLIPPING) {  // sent per draw (Draw)
         p_->gameClipping = value;
         return;
@@ -89,6 +100,10 @@ void GpuContext::SetRenderState(DWORD state, DWORD value) {
 
 void GpuContext::SetTextureStageState(DWORD stage, DWORD type, DWORD value) {
     if (type == D3DTSS_TEXCOORDINDEX && stage < 8) p_->tci[stage] = value;
+    if (stage < 8 && type < 33 && p_->tss[stage][type] != value) {
+        p_->tss[stage][type] = value;
+        p_->psSerial++;  // (UsePs: only a change; SendKeyAlpha sends the same ones again often)
+    }
     if (p_->dev) p_->dev->SetTextureStageState(stage, D3DTEXTURESTAGESTATETYPE(type), value);
 }
 
@@ -107,6 +122,7 @@ void GpuContext::SetSamplerState(DWORD stage, DWORD type, DWORD value) {
 void GpuContext::SetTransform(DWORD type, const float* m16) {
     if (type == D3DTS_PROJECTION) {
         memcpy(&p_->proj, m16, sizeof(p_->proj));
+        p_->psSerial++;  // (table fog's depth: UsePs)
         p_->projDirty = g_config.pixelCenter || p_->fold[0] != 1.0f || p_->fold[1] != 0.0f || p_->fold[2] != 1.0f ||
                         p_->fold[3] != 0.0f;
         // The depth this projection gives a point at a given w (emulated W buffering of
@@ -284,13 +300,48 @@ void GpuContext::Impl::BindTextures() {
     };
     known();
     for (DWORD i = 0; i < 8; i++) {
-        IDirect3DBaseTexture9* t = tex[i] ? EnsureTex(gpu, dev, tex[i], colorKey) : nullptr;
+        // gpups: an 8-bit texture as indices and palette, looked up by the pixel shader
+        // (UsePs; palAllowed off where it can't make one).
+        IDirect3DTexture9* palette = nullptr;
+        IDirect3DBaseTexture9* t = tex[i] && g_config.gpuPs && palAllowed && i < kMaxTexStages
+                                       ? EnsurePalIndex(gpu, dev, tex[i], colorKey, &palette)
+                                       : nullptr;
+        const bool pal = t != nullptr;
+        if (!t && tex[i]) t = EnsureTex(gpu, dev, tex[i], colorKey);
         known();  // (EnsureTex may draw on the GPU itself, RtTexture's copy: its SetTexture9 bumps the epoch)
         if (t != gpu.lastTex[i]) {
             dev->SetTexture(i, t);
             gpu.lastTex[i] = t;
         }
         cutoutStage[i] = t && (TextureHasAlpha(tex[i]) || (tex[i]->gpuTex && tex[i]->gpuTex->shownKeyed));
+        palStage[i] = pal;
+        if (pal) {
+            palW[i] = UINT(tex[i]->buf->w), palH[i] = UINT(tex[i]->buf->h);
+            BindPalette(i, palette);
+            // The indices read one by one (the shader filters what they look up).
+            const DWORD fs[][2] = {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
+                                   {D3DSAMP_MIPFILTER, D3DTEXF_NONE}};
+            DWORD* set[] = {&minFilterSet[i], &magFilterSet[i], &mipFilterSet[i]};
+            for (int k = 0; k < 3; k++)
+                if (*set[k] != fs[k][1]) {
+                    dev->SetSamplerState(i, D3DSAMPLERSTATETYPE(fs[k][0]), fs[k][1]);
+                    *set[k] = fs[k][1];
+                }
+            continue;
+        }
+        // (The game's filtering back where an 8-bit texture had it made point.)
+        if (minFilterSet[i] != minFilter[i] && !(g_config.anisotropy > 1 || g_config.texLinear)) {
+            dev->SetSamplerState(i, D3DSAMP_MINFILTER, minFilter[i]);
+            minFilterSet[i] = minFilter[i];
+        }
+        if (magFilterSet[i] != magFilter[i] && !(g_config.anisotropy > 1 || g_config.texLinear)) {
+            dev->SetSamplerState(i, D3DSAMP_MAGFILTER, magFilter[i]);
+            magFilterSet[i] = magFilter[i];
+        }
+        if (mipFilterSet[i] != mipFilter[i] && !g_config.mipmaps) {
+            dev->SetSamplerState(i, D3DSAMP_MIPFILTER, mipFilter[i]);
+            mipFilterSet[i] = mipFilter[i];
+        }
         if (g_config.anisotropy > 1 || g_config.texLinear) {
             if (g_config.anisotropy > 1 && !anisoLimit) {
                 D3DCAPS9 caps = {};
@@ -339,6 +390,24 @@ void GpuContext::Impl::BindTextures() {
             dev->SetSamplerState(i, D3DSAMP_MIPFILTER, want);
             mipFilterSet[i] = want;
         }
+    }
+}
+
+// gpups: an 8-bit texture's palette at sampler 8 + stage (point, clamped).
+void GpuContext::Impl::BindPalette(DWORD stage, IDirect3DTexture9* palette) {
+    if (palEpoch != g_deviceStateEpoch) {
+        palEpoch = g_deviceStateEpoch;
+        for (auto& p : palBound) p = reinterpret_cast<IDirect3DTexture9*>(~uintptr_t(0));
+        for (DWORD s = 0; s < kMaxTexStages; s++) {
+            const DWORD ss[][2] = {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
+                                   {D3DSAMP_MIPFILTER, D3DTEXF_NONE},  {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},
+                                   {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE}};
+            for (const auto& e : ss) dev->SetSamplerState(8 + s, D3DSAMPLERSTATETYPE(e[0]), e[1]);
+        }
+    }
+    if (palBound[stage] != palette) {
+        dev->SetTexture(8 + stage, palette);
+        palBound[stage] = palette;
     }
 }
 

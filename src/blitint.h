@@ -92,5 +92,9 @@ bool SameLayout(const Format& a, const Format& b);
 // rectangles, and that a conversion doesn't involve a bump map.
 void DrawBlit(Buffer* db, const RECT& d, const Buffer* sb, const RECT& s, const BlitParams& p,
               const std::vector<RECT>& clips);
+// gpu2d: the source column and row DrawBlit takes for each column and row of `dc`, a clip
+// rectangle of the destination d0, in a blit from s0 (blitcore.cpp).
+void StretchMaps(const RECT& d0, const RECT& s0, const RECT& dc, bool mirrorX, bool mirrorY, std::vector<int>* xs,
+                 std::vector<int>* ys);
 
 }  // namespace dd2d9

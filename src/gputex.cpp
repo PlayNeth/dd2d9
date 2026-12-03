@@ -603,6 +603,60 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
     return t->tex;
 }
 
+IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool colorKey, IDirect3DTexture9** palette) {
+    const Format& f = s->buf->fmt;
+    if (!f.pal8 || s->NextMipLevel() || (s->desc.ddsCaps.dwCaps2 & DDSCAPS2_CUBEMAP)) return nullptr;
+    if (s->gpuTex && s->gpuTex->gpu != &gpu) return nullptr;
+    if (!s->gpuTex) s->gpuTex = NewOwner<GpuTex>(gpu, s);
+    GpuTex* t = s->gpuTex;
+    Buffer* b = s->buf;
+    if (b->gpu && b->cpuStale && b->gpu->surf) ReadBack(gpu, d, b->gpu);  // (drawn into by Direct3D)
+    D3DSURFACE_DESC ld;
+    if (t->idx && (FAILED(t->idx->GetLevelDesc(0, &ld)) || ld.Width != UINT(b->w) || ld.Height != UINT(b->h))) t->DropIdx();
+    if (!t->idx) {
+        if (FAILED(d->CreateTexture(b->w, b->h, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED, &t->idx, nullptr))) t->idx = nullptr;
+        if (t->idx && FAILED(d->CreateTexture(256, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t->idxPal, nullptr)))
+            t->idxPal = nullptr;
+        if (!t->idx || !t->idxPal) {
+            t->DropIdx();
+            return nullptr;
+        }
+        t->idxBuf = nullptr;
+        static bool logged;  // (Gpu lock)
+        if (!logged) {
+            logged = true;
+            DD2D9_LOG("Direct3D: 8-bit textures as their indices and palette, looked up by the pixel shader (gpups)");
+        }
+    }
+    if (t->idxBuf != b || t->idxSerial != b->cpuSerial) {
+        D3DLOCKED_RECT lr;
+        if (FAILED(t->idx->LockRect(0, &lr, nullptr, 0))) return nullptr;
+        for (int y = 0; y < b->h; y++) memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, b->Row(y), size_t(b->w));
+        t->idx->UnlockRect(0);
+        t->idxBuf = b;
+        t->idxSerial = b->cpuSerial;
+    }
+    const TexLook look(s, colorKey);
+    if (!t->idxPalMade || look.pal != t->idxPalOf || (look.pal && look.pal->version != t->idxPalVersion) ||
+        look.keyed != t->idxKeyed || look.key != t->idxKey) {
+        D3DLOCKED_RECT lr;
+        if (FAILED(t->idxPal->LockRect(0, &lr, nullptr, 0))) return nullptr;
+        uint8_t all[256];
+        for (int i = 0; i < 256; i++) all[i] = uint8_t(i);
+        const PALETTEENTRY* entries = look.pal ? look.pal->entries : s->dd->defaultPalette;
+        RowConverter(f, entries, look.keyed, look.key, PaletteHasAlpha(look.pal)).Run(all, static_cast<uint32_t*>(lr.pBits), 256);
+        t->idxPal->UnlockRect(0);
+        t->idxPalOf = look.pal;
+        t->idxPalVersion = look.pal ? look.pal->version : 0;
+        t->idxKeyed = look.keyed;
+        t->idxKey = look.key;
+        t->idxPalMade = true;
+    }
+    t->shownKeyed = look.keyed;
+    *palette = t->idxPal;
+    return t->idx;
+}
+
 void GpuSurfaceGone(Surface* s) {
     GpuTex* t = s->gpuTex;
     s->gpuTex = nullptr;

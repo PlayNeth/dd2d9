@@ -8,10 +8,12 @@
 ;         vertex diffuse's weight, .z the vertex specular's (the material's own: in c16-c19)
 ; c16-c19 the material's diffuse, ambient, specular, emissive, times their own weight
 ; c20     the ambient light                          c22     fog start, end, density, 1 / (end - start)
+;         (1e30 where start = end: no fog nearer than it, all fog from it)
 ; c24...  the lights, 8 each (gpulit.cpp)            i0      (lights, 0, 8)
 ; b0 lit, b1 specular, b2 the normal keeps its model length, b3 normalized, b4 local viewer,
 ; b5 vertex fog computed, b6 linear, b7 exp, b8 exp2, b9 range fog, b10 vertex diffuse,
-; b11 vertex specular, b12 specular alpha the material's, b13 fog start = end, b14 any light
+; b11 vertex specular, b12 specular alpha the material's, b13 any spot light, b14 any light,
+; b15 oT7 the clip-space z and w (gpups: the pixel shader's table fog, see gpups.cpp)
 vs_2_0
 def c21, 1.44269504, 0, 0, 0
 def c23, 0, 1, 0.0000000001, 1000
@@ -31,7 +33,8 @@ dcl_texcoord7 v11
 mul r0, v0.x, c0
 mad r0, v0.y, c1, r0
 mad r0, v0.z, c2, r0
-add oPos, r0, c3
+add r0, r0, c3
+mov oPos, r0
 ; P: camera space
 mul r1.xyz, v0.x, c4
 mad r1.xyz, v0.y, c5, r1
@@ -149,7 +152,8 @@ if b0
     mad r8.w, r1.w, r10.z, r8.w
     add r8.w, r8.w, r11.z
     ; spot: ca = -L.dir; out beyond phi; between theta and phi the falloff, a power (6, 7)
-    ; or linear (3/5) (cones of -2 for the others: no effect)
+    ; or linear (3/5) (cones of -2 for the others: no effect; none of it without a spot light)
+    if b13
     mov r10.xyz, c27[aL]
     dp3 r11.x, r9, r10
     mov r10, c29[aL]
@@ -167,6 +171,7 @@ if b0
     add r1.w, r1.w, -c23.y
     mad r1.w, r11.z, r1.w, c23.y
     mul r9.w, r9.w, r1.w
+    endif
     ; ambient (Direct3D 7's lights have one), then diffuse
     mul r1.w, r9.w, r8.w
     mov r10.xyz, c31[aL]
@@ -217,12 +222,8 @@ if b5
   endif
   mov r11.y, c23.y
   if b6
-    if b13
-      slt r11.y, r11.x, c22.x
-    else
-      add r11.y, -r11.x, c22.y
-      mul r11.y, r11.y, c22.w
-    endif
+    add r11.y, -r11.x, c22.y
+    mul r11.y, r11.y, c22.w
   endif
   if b7
     mul r11.y, r11.x, c22.z
@@ -248,3 +249,6 @@ mov oT4, v8
 mov oT5, v9
 mov oT6, v10
 mov oT7, v11
+if b15
+  mov oT7, r0.zwzw
+endif

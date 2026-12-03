@@ -112,6 +112,8 @@ int RunExecute();
 int RunTargetGone();
 int RunLargeTarget();
 int RunMesh();
+int RunTexOps();
+int RunGpu2d();
 int RunPalTarget();
 int RunDrawnPrimary(DWORD bpp);
 int RunFormats();

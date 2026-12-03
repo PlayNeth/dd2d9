@@ -6,6 +6,10 @@
 //   ddbench window [seconds]
 //                           windowed primary: small Blts to the primary (a cursor / HUD
 //                           pattern), to see how much the presenter converts
+//   ddbench hud <w> <h> <bpp> [seconds]
+//                           a Direct3D 7 game's frame in a flip chain (clear, a triangle)
+//                           with colour-keyed BltFast sprites over it, as a HUD or cursor
+//                           drawn by DirectDraw: 0, 50 and 500 sprites a frame
 //   ddbench zlock [w h]     Direct3D 7 frames (clear, a triangle) on an offscreen target
 //                           with a 16-bit Z buffer, each frame waited for (a 1x1 read of
 //                           the target): the frame time without locking the Z buffer, with
@@ -18,6 +22,7 @@
 #include <d3d.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -467,6 +472,81 @@ static int RunZLock(int w, int h) {
     return int(sink & 0);
 }
 
+static int RunHud(int w, int h, int bpp, double seconds) {
+    HWND hwnd = MakeWindow(true, w, h);
+    IDirectDraw7* dd = nullptr;
+    if (FAILED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) return 1;
+    if (FAILED(dd->SetCooperativeLevel(hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN)) ||
+        FAILED(dd->SetDisplayMode(DWORD(w), DWORD(h), DWORD(bpp), 0, 0))) {
+        fprintf(g_out, "hud %dx%dx%d: mode set failed\n", w, h, bpp);
+        return 1;
+    }
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+    d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX | DDSCAPS_3DDEVICE;
+    d.dwBackBufferCount = 1;
+    IDirectDrawSurface7* front = nullptr;
+    if (FAILED(dd->CreateSurface(&d, &front, nullptr))) return 2;
+    DDSCAPS2 caps = {DDSCAPS_BACKBUFFER, 0, 0, {0}};
+    IDirectDrawSurface7* back = nullptr;
+    front->GetAttachedSurface(&caps, &back);
+    IDirect3D7* d3d = nullptr;
+    IDirect3DDevice7* dev = nullptr;
+    if (FAILED(dd->QueryInterface(IID_IDirect3D7, reinterpret_cast<void**>(&d3d))) ||
+        FAILED(d3d->CreateDevice(IID_IDirect3DHALDevice, back, &dev)))
+        return 4;
+    dev->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+    IDirectDrawSurface7* sheet = Offscreen(dd, 256, 256, 0);
+    Paint(sheet, true);
+    SetKey0(sheet);
+    struct V { float x, y, z, rhw; DWORD c; };
+    const float fw = float(w), fh = float(h);
+    for (int sprites : {0, 50, 500}) {
+        int frames = 0;
+        double draw = 0;
+        // (a first second unmeasured)
+        for (int pass = 0; pass < 2; pass++) {
+            frames = 0;
+            draw = 0;
+            const double start = Now();
+            while (Now() - start < (pass ? seconds : 1.0)) {
+                Pump();
+                const double t0 = Now();
+                const float a = float(frames % 360) * 0.0174533f;
+                V tri[3] = {{fw * 0.5f + fw * 0.3f * cosf(a), fh * 0.5f + fh * 0.3f * sinf(a), 0.5f, 1, 0xFFFF0000},
+                            {fw * 0.9f, fh * 0.9f, 0.5f, 1, 0xFF00FF00},
+                            {fw * 0.1f, fh * 0.9f, 0.5f, 1, 0xFF0000FF}};
+                dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF203040, 1.0f, 0);
+                dev->BeginScene();
+                dev->DrawPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, tri, 3, 0);
+                dev->EndScene();
+                for (int i = 0; i < sprites; i++) {
+                    const int cell = (i + frames) % 64;
+                    RECT r = {LONG(cell % 8 * 32), LONG(cell / 8 * 32), LONG(cell % 8 * 32 + 32), LONG(cell / 8 * 32 + 32)};
+                    back->BltFast(DWORD((i * 37 + frames * 3) % (w - 32)), DWORD((i * 53 + frames) % (h - 32)), sheet, &r,
+                                  DDBLTFAST_SRCCOLORKEY | DDBLTFAST_WAIT);
+                }
+                draw += Now() - t0;
+                front->Flip(nullptr, DDFLIP_NOVSYNC | DDFLIP_WAIT);
+                frames++;
+            }
+            if (pass)
+                fprintf(g_out, "hud %dx%dx%d, %3d sprites: %8.1f fps, draw %.3f ms/frame\n", w, h, bpp, sprites,
+                        frames / (Now() - start), draw / std::max(frames, 1) * 1e3);
+        }
+        fflush(g_out);
+    }
+    sheet->Release();
+    dev->Release();
+    d3d->Release();
+    back->Release();
+    front->Release();
+    dd->Release();
+    DestroyWindow(hwnd);
+    return 0;
+}
+
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     char path[MAX_PATH];
     GetModuleFileNameA(nullptr, path, MAX_PATH);
@@ -489,6 +569,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
         sscanf(cmd, "%*s %lf", &seconds);
         fprintf(g_out, "== ddbench window\n");
         r = RunWindow(seconds);
+    } else if (!strcmp(mode, "hud")) {
+        sscanf(cmd, "%*s %d %d %d %lf", &w, &h, &bpp, &seconds);
+        fprintf(g_out, "== ddbench hud\n");
+        r = RunHud(w, h, bpp, seconds);
     } else if (!strcmp(mode, "zlock")) {
         sscanf(cmd, "%*s %d %d", &w, &h);
         fprintf(g_out, "== ddbench zlock\n");

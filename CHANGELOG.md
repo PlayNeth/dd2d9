@@ -3,6 +3,70 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.0.0
+- **New option `gpu2d` (on): DirectDraw's own drawing on the GPU.** A Blt or colour fill
+  whose target has its newest pixels on the GPU is drawn there, instead of the whole target
+  read back, drawn on the CPU and sent up again:
+  - a render target Direct3D drew into: sprites, cursors and HUDs over a 3D frame
+    (`ddbench hud`, 50 colour-keyed sprites a frame over a Direct3D frame: 107 to 2034 fps
+    under wined3d on a software GPU);
+  - a flip chain's buffers in exclusive mode, kept on the GPU from their first such Blt and
+    presented from there. A buffer the CPU reads back 8 times (Lock, GetDC) is drawn on the
+    CPU from then on. On the user's machine (DXVK on RADV), `gpu2d` off and on: wrapbench's
+    2d-fill 3,791 to 10,728 fps, 2d-sprites 1,559 to 3,528; 2d-lock, 2d-gdi and 2d-8bit,
+    which lock or get a DC every frame, as before. (Not offscreen surfaces: a windowed
+    frame composed on the GPU and copied to the primary there ran 2d-window at a steady
+    85 fps instead of 2,900.)
+  Copies and source colour keys (the key made alpha 0, tested away) are queued and drawn
+  together when anything else uses the device; colour fills likewise, as quads of the colour.
+  Stretched and mirrored blits onto a render target Direct3D drew into take each pixel from
+  the source pixel the CPU blitter picks (XP's rule): its column and row maps are sent as
+  textures the pixel shader reads through. (Into a flip chain kept on the GPU they stay on
+  the CPU: the lookups cost the user's integrated GPU more than the CPU's blit, 2d-stretch
+  2,550 to 1,390 fps.) Destination keys, other ROPs, palettized and FourCC surfaces stay on
+  the CPU.
+- `ddtest gpu2d`, run with `gpu2d` on and off: plain and keyed BltFast, a keyed Blt through a
+  clipper, a source changed between blits, colour fills, a Direct3D draw after them (on top),
+  stretched, shrunk and mirrored blits compared pixel for pixel with the CPU's, a flip chain
+  in 16 and 32 bits read back after two frames and again after a third, a windowed frame
+  composed offscreen and blitted to the primary (on the CPU).
+- The log's settings lines list the GPU options (`gpumesh` to `gpu2d`) as they were read.
+- `ddbench hud`: a Direct3D frame with 0, 50 and 500 colour-keyed sprites blitted over it.
+- **New option `gpups` (on): the fixed pixel pipeline as pixel shaders dd2d9 makes.** The
+  texture stages (every Direct3D 7 op and argument modifier, TFACTOR, bump mapping), the
+  specular colour and table fog are made into a ps_2_0 shader for each combination the
+  game uses, assembled at runtime as tokens (no shader compiler: Wine's can't build these
+  for ps_2_0, and Windows' may be missing), cached, and only looked at again when a state
+  it reads changes. The rules Direct3D's fixed pipeline has are kept: each stage clamped, an
+  op reading the texture of a stage without one is SELECTARG1 CURRENT, DOTPRODUCT3 fills
+  the alpha, the specular colour added unclamped before fog. Past ps_2_0's limits (more than
+  five stages with textures, or two linearly filtered 8-bit textures in one draw), the
+  fixed pipeline as before (the 8-bit textures converted). Nor with the fixed pipeline's own
+  vertex fog: wined3d with a pixel shader bound drew that fog wrongly (Wine's
+  `test_negative_fixedfunction_fog`, EXP vertex fog; a `texops` check).
+- **Table fog from each pixel's own depth, the same on every Direct3D 9** (`gpups`). The
+  vertex shaders (lighting, transformed vertices) give the pixel shader the clip-space z and
+  w; z / w is the screen's depth interpolated as the rasterizer's, w is w, as the projection
+  decides (1.12.2's rule). Direct3D 9's own table fog differed: Wine's takes z for
+  transformed vertices whatever the projection, DXVK 2 drew none for them, DXVK 3 takes w
+  for every draw (no fog through an orthographic projection, which `ddtest mesh`'s check
+  showed on DXVK 3.2: it passes now). Direct3D 7 draws with table fog go through the
+  lighting shader for it (its lighting Lighter's, within one step of D3D9's).
+- **8-bit textures looked up from their palette in the shader** (`gpups`): a texture of one
+  level is sent as its indices (L8) and its palette's 256 texels (each entry as the CPU's
+  conversion makes it, colour key and palette alpha included), so a palette change sends
+  1 KB instead of the whole texture converted. Linear filtering is done by the shader from
+  the four nearest texels (as the converted texture filtered by the GPU). Mipmapped ones are
+  converted as before.
+- **The lighting shader skips the spot cone without a spot light** (a quarter of each
+  light's instructions in a point light's draw), and fog with its start equal to its end is
+  a constant instead of a branch (the boolean it took is the spot one now).
+- `ddtest texops`, run with `gpups` on and off: each op, the modifiers, two stages, the
+  specular add, a stage without a texture, a blend by the texture's alpha with no TEXTURE
+  argument, bump mapping, an 8-bit texture point and linear, EXP vertex fog, Direct3D 7
+  table fog through a perspective and an orthographic projection. Expected values dd2d9's
+  own (Direct3D's formulas worked through), not XP measurements.
+
 ## 1.12.2
 - **Direct3D 3-6 meshes with table fog drawn by the GPU's shader too** (1.12.0 drew them the
   CPU's way): wrapbench's d3d6-tablefog on RADV from 2728 frames a second to 17694,

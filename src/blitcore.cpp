@@ -623,4 +623,14 @@ void DrawBlit(Buffer* db, const RECT& d, const Buffer* sb, const RECT& s, const 
     }
 }
 
+// gpu2d: the source column of each column of `dc` (a clip rectangle of the destination d0)
+// and the source row of each row, as DrawBlit's blit from s0 picks them (BuildMap).
+void StretchMaps(const RECT& d0, const RECT& s0, const RECT& dc, bool mirrorX, bool mirrorY, std::vector<int>* xs,
+                 std::vector<int>* ys) {
+    BuildMap(*xs, d0.left, int64_t(d0.right) - d0.left, s0.left, int64_t(s0.right) - s0.left, mirrorX, false, dc.left,
+             dc.right, false);
+    BuildMap(*ys, d0.top, int64_t(d0.bottom) - d0.top, s0.top, int64_t(s0.bottom) - s0.top, mirrorY, false, dc.top,
+             dc.bottom, true);
+}
+
 }  // namespace dd2d9

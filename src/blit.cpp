@@ -194,6 +194,18 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
         MarkClipsDirty(this, clips);
         return DD_OK;
     }
+    // A plain or source-keyed copy onto a render target whose newest pixels are on the GPU
+    // (sprites over a 3D frame): drawn there.
+    const bool mirrorOnly = !(flags & DDBLT_DDFX) ||
+                            !(fx->dwDDFX & ~(DDBLTFX_MIRRORLEFTRIGHT | DDBLTFX_MIRRORUPDOWN | DDBLTFX_NOTEARING));
+    if (sb && src != this && sb != buf && !(flags & ~(kPlain | DDBLT_KEYSRC | DDBLT_DDFX)) && mirrorOnly &&
+        (!(flags & DDBLT_ROP) || fx->dwROP == SRCCOPY) &&
+        GpuSprite(this, d, src, s, clips, (flags & DDBLT_KEYSRC) != 0,
+                  (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORLEFTRIGHT),
+                  (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN))) {
+        MarkClipsDirty(this, clips);
+        return DD_OK;
+    }
     // Bump maps (du/dv, not colours), luminance and alpha-only surfaces only copy as they are,
     // as the emulation layer's blits.
     if (sb && !SameLayout(sb->fmt, buf->fmt) && (sb->fmt.CopyOnly() || buf->fmt.CopyOnly())) return DDERR_UNSUPPORTED;
@@ -203,6 +215,11 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     // A depth fill into a Z buffer on the GPU: no read back first (games fill every frame); the
     // GPU's copy gets the fill, or, with writes of the CPU's pending upload, the fill joins
     // them (GpuDepthFill). (Nor is it a Z lock: an antialiased one stays so, see GpuCpuAccess.)
+    // A colour fill of a render target whose newest pixels are on the GPU: done there.
+    if ((flags & DDBLT_COLORFILL) && GpuColorFill(this, clips, fx->dwFillColor)) {
+        MarkClipsDirty(this, clips);
+        return DD_OK;
+    }
     const bool zfill = (flags & DDBLT_DEPTHFILL) && GpuDepthFillable(buf);
     if (!zfill) CpuAccess(true, dstRect ? dstRect : &bounds);  // (the rectangle before clipping: at most that)
     else {

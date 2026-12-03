@@ -583,11 +583,13 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         // gputl=on: those fix-ups made by a vertex shader instead of in a copy
         // (not where the draw is cut at depth 0 and 1 below, nor with emulated W buffering's
         // depth from a bad rhw: the copy's; nor with table fog from z, whose w is not 1 here),
-        // and table fog from w drawn by it even without them (TableFogDepth).
+        // and table fog from w drawn by it even without them (TableFogDepth). With gpups, all
+        // table fog: the vertex shader gives the pixel shader the depth (gpups.cpp), z too.
         const bool cutting = zEnabled && scan.zOut && !wz && primType != D3DPT_POINTLIST;
         const int fogDepth = p.TableFogDepth();
-        if ((clampZ || badRhw || shift || wz || fogDepth == 1) && g_config.gpuTl && !cutting && !(wz && scan.badRhw) &&
-            fogDepth != 0 && p.TlVs()) {
+        const bool psFog = g_config.gpuPs && fogDepth >= 0;
+        if ((clampZ || badRhw || shift || wz || fogDepth == 1 || psFog) && g_config.gpuTl && !cutting &&
+            !(wz && scan.badRhw) && (fogDepth != 0 || psFog) && p.TlVs()) {
             useTlVs = true;
             const double sw = std::max<DWORD>(p.vpSent.Width, 1), sh = std::max<DWORD>(p.vpSent.Height, 1);
             tlC[0][0] = float(2.0 / sw);
@@ -702,6 +704,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
                   cutAt01 ? " CUT" : "");
     }
     p.gpu.OpenScene();
+    tlB[7] = p.UsePs(useTlVs, useTlVs);  // (gpups: its table fog's depth, in t7)
     if (useTlVs) {
         IDirect3DVertexDeclaration9* d4 = p.Decl(fvf, true);
         if (!d4) return;

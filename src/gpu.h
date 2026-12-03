@@ -93,6 +93,13 @@ inline void DeviceStateChanged() { InterlockedIncrement(&g_deviceStateEpoch); }
 HRESULT SetFvf9(IDirect3DDevice9* d, DWORD fvf);
 HRESULT SetTexture9(IDirect3DDevice9* d, DWORD stage, IDirect3DBaseTexture9* t);
 
+class Gpu;
+// gpu2d's sprites (gpusurf.cpp): the quads queued for one target and texture, drawn when
+// anything else takes the Gpu lock (Gpu::Lock), so they keep their place among every other
+// use of the device. Discard: their references dropped undrawn (the device going).
+void FlushSpritesOnLock(Gpu& g);
+void DiscardSprites(Gpu& g);
+
 class Gpu {
 public:
     // Something holding D3DPOOL_DEFAULT resources of this device: they must go before a
@@ -113,8 +120,18 @@ public:
 
     // Device use from any thread: in between these (D3D9's own MULTITHREADED lock covers
     // single calls, this one sequences of them).
-    void Lock() { EnterCriticalSection(&lock_); }
-    void Unlock() { LeaveCriticalSection(&lock_); }
+    // (The outermost Lock draws gpu2d's queued sprites first: see FlushSpritesOnLock.)
+    void Lock() {
+        EnterCriticalSection(&lock_);
+        if (++lockDepth_ == 1 && spritesPending) FlushSpritesOnLock(*this);
+    }
+    void Unlock() {
+        --lockDepth_;
+        LeaveCriticalSection(&lock_);
+    }
+    // gpu2d's queued sprites (gpusurf.cpp's SpriteBatch). Lock held.
+    void* sprites = nullptr;
+    bool spritesPending = false;
 
     // The device, created if needed and usable now (Reset if it was lost and can be);
     // nullptr while it is lost or can't be created. Lock held.
@@ -189,6 +206,7 @@ private:
     HWND MakeWindow();
 
     CRITICAL_SECTION lock_;
+    int lockDepth_ = 0;  // (the owning thread's Lock calls in, Lock held)
     IDirect3D9* d3d_ = nullptr;
     IDirect3DDevice9* dev_ = nullptr;
     HWND window_ = nullptr;  // the device's own (hidden) window, on a thread of its own

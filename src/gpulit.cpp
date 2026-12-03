@@ -139,7 +139,8 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     // draw; z for the rest, where the shader's w is 1, so a D3D9 that takes z before the
     // division by w gets the same. Not Direct3D 7's z (DXVK takes w for every vertex shader,
     // z for its own pipeline): drawn the usual way.
-    if (p.TableFogDepth() == 0 && p.fogWSet < 0) return false;
+    // (With gpups the pixel shader fogs, from the depth this shader gives it: any.)
+    if (p.TableFogDepth() == 0 && p.fogWSet < 0 && !g_config.gpuPs) return false;
     p.SetVs(kLitVs, &p.litVs);
     if (!p.litVs) return false;
     p.flat2d = false;
@@ -165,6 +166,7 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     BOOL b[16];
     memcpy(b, lp.b, sizeof b);
     b[14] = lp.nLights != 0;
+    b[15] = p.UsePs(true, true);  // (gpups: its table fog's depth, in oT7)
     p.UseVs(p.litVs);
     p.VsConstF(0, &c[0][0], 23);
     if (lp.nLights) p.VsConstF(24, &lp.lights[0][0], lp.nLights * 8);
@@ -178,7 +180,8 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     if (!logged[lp.rectFromVp]) {
         logged[lp.rectFromVp] = true;
         DD2D9_LOG("Direct3D: %s transformed and lit by a vertex shader (gpumesh, gpulights)",
-                  lp.rectFromVp ? "Direct3D 7 draws with more than 8 lights" : "Direct3D 3-6 untransformed vertices");
+                  lp.rectFromVp ? "Direct3D 7 draws with more than 8 lights (or with table fog, gpups)"
+                                 : "Direct3D 3-6 untransformed vertices");
     }
     p.gpu.OpenScene();
     Issue(p.dev, primType, verts, stride, vertexCount, indices, indexCount, primCount);

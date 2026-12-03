@@ -185,6 +185,8 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         {"gpulights", &g_config.gpuLights},
         {"gputl", &g_config.gpuTl},
         {"gpureadback", &g_config.gpuReadback},
+        {"gpups", &g_config.gpuPs},
+        {"gpu2d", &g_config.gpu2d},
     };
     for (const auto& b : kBools) {
         if (key != b.key) continue;

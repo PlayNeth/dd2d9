@@ -469,7 +469,8 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
 }
 
 // gpulights=on: a draw of a device with more lights enabled than D3D9 lights at once, lit
-// by the lighting vertex shader (gpulit.cpp) with Lighter's model, every enabled light. Only
+// by the lighting vertex shader (gpulit.cpp) with Lighter's model, every enabled light; and
+// with gpups, any untransformed draw with table fog (lit or not). Only
 // where the shader does all D3D9's fixed pipeline would have: no vertex blending, no user
 // clip planes, texture coordinates passed through (each stage in use its own set, no
 // generated or transformed ones).
@@ -524,14 +525,14 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     if (st == en && std::isfinite(st) && rs_[35] == D3DFOG_NONE && mode == D3DFOG_LINEAR) st = 2e9f, en = 1e9f;
     float dens;
     memcpy(&dens, &rs_[38], 4);
-    set(22, st, en, dens, en != st ? 1.0f / (en - st) : 0.0f);
+    set(22, st, en, dens, en != st ? 1.0f / (en - st) : 1e30f);  // (start = end: a step, lit.vsa)
     const bool fog = rs_[28] == TRUE && rs_[35] == D3DFOG_NONE && mode != D3DFOG_NONE && mode != 0xFFFFFFFF;
     BOOL* b = lp.b;
-    b[0] = TRUE, b[1] = rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE, b[2] = FALSE;
+    b[0] = rs_[D3DRENDERSTATE_LIGHTING] == TRUE, b[1] = rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE, b[2] = FALSE;
     b[3] = rs_[D3DRENDERSTATE_NORMALIZENORMALS] == TRUE, b[4] = rs_[D3DRENDERSTATE_LOCALVIEWER] == TRUE;
     b[5] = fog, b[6] = mode == D3DFOG_LINEAR, b[7] = mode == D3DFOG_EXP, b[8] = mode == D3DFOG_EXP2;
     b[9] = rs_[D3DRENDERSTATE_RANGEFOGENABLE] == TRUE, b[10] = in.diffuse >= 0, b[11] = in.specular >= 0;
-    b[12] = TRUE, b[13] = st == en;  // (specular alpha: the material's, Lighter)
+    b[12] = TRUE, b[13] = FALSE;  // (specular alpha: the material's, Lighter; b13 any spot light, below)
     static float L[kLitMaxLights * 8][4];  // (g_lock held)
     UINT nl = 0;
     for (const Light& s : lights_) {
@@ -541,6 +542,7 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
         const Vec3 pos = XformPoint({l.dvPosition.x, l.dvPosition.y, l.dvPosition.z}, view_);
         const Vec3 dir = Norm(XformDir({l.dvDirection.x, l.dvDirection.y, l.dvDirection.z}, view_));
         const bool directional = l.dltType == D3DLIGHT_DIRECTIONAL, spot = l.dltType == D3DLIGHT_SPOT;
+        if (spot) b[13] = TRUE;
         float ct = cosf(l.dvTheta * 0.5f), cp = cosf(l.dvPhi * 0.5f), k = 0.0f;
         if (spot && ct > cp) k = 1.0f / (ct - cp);
         else ct = -2.0f;  // (no falloff between the cones: Lighter's rho < ct && ct > cp)

@@ -627,11 +627,11 @@ bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, 
     const bool fog = d->rs[28] == TRUE && d->ls.fogMode != D3DFOG_NONE;
     const DWORD fm = d->ls.fogMode;
     const float fs = F(d->ls.fogStart), fe = F(d->ls.fogEnd);
-    set(22, fs, fe, F(d->ls.fogDensity), fe != fs ? 1.0f / (fe - fs) : 0.0f);
+    set(22, fs, fe, F(d->ls.fogDensity), fe != fs ? 1.0f / (fe - fs) : 1e30f);  // (start = end: a step, lit.vsa)
     BOOL* b = lp.b;
     b[0] = light, b[1] = spec, b[2] = TRUE, b[3] = FALSE, b[4] = TRUE;  // the normal's length kept, the eye local
     b[5] = fog, b[6] = fm == D3DFOG_LINEAR, b[7] = fm == D3DFOG_EXP, b[8] = fm == D3DFOG_EXP2, b[9] = d->rs[48] == TRUE;
-    b[10] = in.diffuse >= 0, b[11] = in.specular >= 0, b[12] = FALSE, b[13] = fe == fs;  // (specular alpha 0)
+    b[10] = in.diffuse >= 0, b[11] = in.specular >= 0, b[12] = FALSE, b[13] = FALSE;  // (specular alpha 0; b13 any spot light, below)
     UINT nl = 0;
     if (light) {
         const std::vector<LightC>& lights = CachedLights(d);
@@ -644,6 +644,7 @@ bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, 
             if (l.type == D3DLIGHT_DIRECTIONAL) Lc = {-l.dir.x, -l.dir.y, -l.dir.z};
             else if (l.type == D3DLIGHT_PARALLELPOINT) Lc = Norm(Sub(l.pos, origin));  // toward the model's origin
             const bool spot = l.type == D3DLIGHT_SPOT;
+            if (spot) b[13] = TRUE;
             const float sc = l.noSpec ? 0.0f : 1.0f, wd = directional ? 1.0f : 0.0f;
             const float w6 = !directional && l.v2 ? 1.0f : 0.0f, w5 = !directional && !l.v2 ? 1.0f : 0.0f;
             const float row[8][4] = {{l.color.r, l.color.g, l.color.b, wd},

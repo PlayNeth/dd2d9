@@ -75,6 +75,12 @@ struct Buffer {
     // counter for every buffer: a buffer made where a freed one was can't match its value.
     unsigned cpuSerial = NextCpuSerial();
     bool cpuStale = false;  // the GPU copy changed since the CPU copy was read back
+    // gpu2d: a flip chain's buffer given a GPU copy for DirectDraw's own drawing (Blts and
+    // fills there, presented from there), and how often the CPU read it back since: a game
+    // that keeps locking it is drawn on the CPU again (kGpu2dReads).
+    bool gpu2d = false;
+    uint8_t gpu2dReads = 0;
+    static constexpr uint8_t kGpu2dReads = 8;
     // A Z buffer's whole clear by Direct3D not yet in the CPU copy (its stencil bits; its
     // depth too where the GPU's can't be read back): every word w becomes
     // (w & clearKeep) | clearBits once something reads or writes the copy (FlushClear), not

@@ -123,6 +123,10 @@ void LogInit() {
         g_config.overlayBias, g_config.overlays ? "on" : "off", g_config.palTextures ? "on" : "off",
         g_config.heapZero ? "on" : "off", g_config.fairLocks ? "on" : "off", g_config.safeTimers ? "on" : "off", g_config.joyPoll ? "on" : "off", g_config.selfSuspend ? "on" : "off", g_config.noBuffering ? "on" : "off", g_config.safeTerminate ? "on" : "off",
         kAutoOnOff[g_config.flipCopy], kAutoOnOff[g_config.gdiFullscreen]);
+    const auto oo = [](bool b) { return b ? "on" : "off"; };
+    Log(1, "settings: gpumesh=%s gpuexec=%s gpulights=%s gputl=%s gpureadback=%s gpups=%s gpu2d=%s", oo(g_config.gpuMesh),
+        oo(g_config.gpuExec), oo(g_config.gpuLights), oo(g_config.gpuTl), oo(g_config.gpuReadback), oo(g_config.gpuPs),
+        oo(g_config.gpu2d));
     if (g_config.drawTrace) Log(1, "settings: drawtrace=on (a frame's Direct3D draws logged every 600 scenes: a large log)");
     if (LoadedBehindWrapper()) Log(1, "loaded behind a wrapper (as %s)", Utf8(BaseName(g_dllPath)).c_str());
     FindLoaderLock();

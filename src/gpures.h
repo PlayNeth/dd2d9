@@ -41,6 +41,15 @@ bool GpuDepthFillable(const Buffer* b);
 // StretchRect (`clips`: the destination's parts, of `d`; unclipped if stretched). false: not
 // such a case, the CPU blits (reading the source back). g_lock held.
 bool GpuBlt(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std::vector<RECT>& clips);
+// A Blt from a surface the CPU has the pixels of (plain, or `keyed` with the source's own key;
+// stretched and mirrored too, each pixel the CPU's choice) onto a render target whose newest
+// pixels are on the GPU, or a surface in video memory gpu2d keeps there: drawn there. false: not such
+// a case, the CPU blits (reading the render target back). g_lock held.
+bool GpuSprite(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std::vector<RECT>& clips, bool keyed,
+               bool mirrorX, bool mirrorY);
+// A colour fill (`value` the destination's pixel) of a render target whose newest pixels are
+// on the GPU: done there. false: the CPU fills (reading it back). g_lock held.
+bool GpuColorFill(Surface* dst, const std::vector<RECT>& clips, DWORD value);
 // The buffer's render target when its GPU copy is the newest (Direct3D drew there since
 // the CPU copy was last read back), for presenting it as it is; null otherwise. Gpu lock held.
 IDirect3DSurface9* GpuNewestSurface(Buffer* b);

@@ -169,6 +169,7 @@ static D3DPRESENT_PARAMETERS DeviceParams(HWND window, UINT w, UINT h) {
 Gpu::~Gpu() {
     Lock();
     Release();
+    DiscardSprites(*this);
     Unlock();
     DeleteCriticalSection(&lock_);
 }
@@ -487,12 +488,13 @@ void Gpu::AddOwner(Owner* o) {
 void Gpu::RemoveOwner(Owner* o) { owners_.erase(std::remove(owners_.begin(), owners_.end(), o), owners_.end()); }
 
 void Gpu::ReleaseResources() {
+    DiscardSprites(*this);  // (drawn already, unless the device is lost or going)
     DeviceStateChanged();
     CloseScene();
     // Nothing of the owners' left bound: a D3DPOOL_DEFAULT surface or texture the device
     // still holds keeps a native Reset from succeeding (then every loss means a new device).
     if (dev_) {
-        for (DWORD i = 0; i < 8; i++) SetTexture9(dev_, i, nullptr);
+        for (DWORD i = 0; i < 16; i++) SetTexture9(dev_, i, nullptr);  // (8-12: gpups' palettes)
         IDirect3DSurface9* own = nullptr;
         if (SUCCEEDED(dev_->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &own))) {
             dev_->SetRenderTarget(0, own);
