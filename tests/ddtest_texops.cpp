@@ -488,6 +488,64 @@ int RunTexOps() {
         CHECK(worst <= 2, "texops: Direct3D 7 table fog through %s projection: 0x%06lx (dd2d9's own: 0x%06lx, within 2)",
               persp ? "a perspective" : "an orthographic", got, want);
     }
+    // Table fog of transformed vertices with no projection set (identity), past what z's 0 to 1
+    // can give: from w. White fogged red at rhw 0.05 (w 20, z 0.5): linear from 10 to 30, half
+    // fog; EXP of density 0.05 (Need for Speed III and High Stakes at night: 0.005), e^-1 of
+    // white left. From z: none (the background shone at night).
+    for (int exp = 0; exp < 2; exp++) {
+        D3DMATRIX id = {};
+        id._11 = id._22 = id._33 = id._44 = 1.0f;
+        dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &id);
+        for (DWORD s = 0; s < 2; s++) dev->SetTexture(s, nullptr);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG2);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        dev->SetRenderState(D3DRENDERSTATE_SPECULARENABLE, FALSE);
+        dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, TRUE);
+        dev->SetRenderState(D3DRENDERSTATE_FOGCOLOR, 0xFF0000);
+        dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, exp ? D3DFOG_EXP : D3DFOG_LINEAR);
+        const float st = exp ? 0.0f : 10.0f, en = exp ? 1.0f : 30.0f, density = 0.05f;
+        DWORD sw, ew, dw;
+        memcpy(&sw, &st, 4);
+        memcpy(&ew, &en, 4);
+        memcpy(&dw, &density, 4);
+        dev->SetRenderState(D3DRENDERSTATE_FOGTABLESTART, sw);
+        dev->SetRenderState(D3DRENDERSTATE_FOGTABLEEND, ew);
+        dev->SetRenderState(D3DRENDERSTATE_FOGTABLEDENSITY, dw);
+        const float rhw = 0.05f;
+        const V q[4] = {{0, 0, 0.5f, rhw, 0xFFFFFFFF, 0, 0, 0}, {128, 0, 0.5f, rhw, 0xFFFFFFFF, 0, 1, 0},
+                        {0, 128, 0.5f, rhw, 0xFFFFFFFF, 0, 0, 1}, {128, 128, 0.5f, rhw, 0xFFFFFFFF, 0, 1, 1}};
+        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+        dev->BeginScene();
+        dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1,
+                           const_cast<V*>(q), 4, 0);
+        dev->EndScene();
+        dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, FALSE);
+        DWORD got = 0;
+        DDSURFACEDESC2 ld = {};
+        ld.dwSize = sizeof(ld);
+        if (SUCCEEDED(rt->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+            got = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(ld.lpSurface) + 64 * ld.lPitch)[64] & 0xFFFFFF;
+            rt->Unlock(nullptr);
+        }
+        const DWORD gb = exp ? DWORD(std::lround(255.0 * std::exp(-1.0))) : 0x80;
+        const DWORD want = 0xFF0000 | gb << 8 | gb;
+        int worst = 0;
+        for (int sh = 0; sh < 24; sh += 8) worst = std::max(worst, std::abs(int((got >> sh) & 0xFF) - int((want >> sh) & 0xFF)));
+        // (EXP with gpups=off: D3D9's fixed pipeline fogs it, and wined3d's, through dd2d9's
+        // vertex shader, takes the depth before the division by w: z * w, here 10.)
+        char ps[8] = "";
+        GetPrivateProfileStringA("dd2d9", "gpups", "on", ps, sizeof(ps), ".\\dd2d9.ini");
+        const bool wined3dExp = exp && !_stricmp(ps, "off") && GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version");
+        if (wined3dExp && worst > 3)
+            fprintf(g_out, "SKIP texops: EXP table fog of transformed vertices with gpups=off under Wine: its D3D9's own (0x%06lx)\n",
+                    got);
+        else
+            CHECK(worst <= 3, "texops: %s table fog of transformed vertices, no projection, past z's reach: from w, 0x%06lx "
+                  "(0x%06lx, within 3)", exp ? "EXP" : "linear", got, want);
+    }
     // The fixed pipeline's own vertex fog, EXP (density 1), at eye depth 0.5: white fogged red
     // by e^-0.5 (wined3d drew it linear with a pixel shader bound: Wine's
     // test_negative_fixedfunction_fog, case 4).

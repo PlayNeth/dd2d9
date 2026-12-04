@@ -543,6 +543,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         }
         p.dev->SetTransform(D3DTS_PROJECTION, &m);
         p.projDirty = false;
+        p.fogWSet = -1;  // (SetFogProjection's stand-in gone: table fog's depth by this one)
     }
     const void* const gameVerts = verts;  // (drawtrace: what the game gave)
     const UINT gameCount = vertexCount;
@@ -586,6 +587,13 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         // and table fog from w drawn by it even without them (TableFogDepth). With gpups, all
         // table fog: the vertex shader gives the pixel shader the depth (gpups.cpp), z too.
         const bool cutting = zEnabled && scan.zOut && !wz && primType != D3DPT_POINTLIST;
+        // Fog in w's units through a projection that says z (FogPastZ, the game's own, Direct3D
+        // 7): D3D9 given SetFogProjection's stand-in for w, as Direct3D 3-6's draws get it.
+        if (p.rsMirror[D3DRS_FOGENABLE] == TRUE && p.FogPastZ() && (p.fogWSet < 0 || !p.ProjSaysW(&p.proj._11))) {
+            static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            if (p.fogWSet < 0) SetFogProjection(kIdentity);  // (FogPastZ: w)
+            p.NoteFogPastZ();  // (once for each fog mode)
+        }
         const int fogDepth = p.TableFogDepth();
         const bool psFog = g_config.gpuPs && fogDepth >= 0;
         if ((clampZ || badRhw || shift || wz || fogDepth == 1 || psFog) && g_config.gpuTl && !cutting &&

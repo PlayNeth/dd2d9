@@ -261,6 +261,7 @@ private:
     bool cursorConfined_ = false;  // ConfineCursor
     bool foregroundLocked_ = false;  // ConfineCursor: LockSetForegroundWindow
     bool dialogInFront_ = false;     // OnWindowActivate: another of the game's windows in front (as last logged)
+    bool coverAfterDialog_ = false;  // FitCover: left moved or sized while a dialog of the game's was in front, covered after it
     SIZE coverSize_ = {};        // its size, frame included
     POINT coverPos_ = {};        // and where it is (its frame's top left)
     RECT coverFrame_ = {};       // the frame of the style it was covered with (FrameOf)

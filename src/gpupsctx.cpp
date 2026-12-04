@@ -112,6 +112,7 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7) {
             k.stages = uint8_t(s);
             k.specular = rsMirror[D3DRS_SPECULARENABLE] == TRUE;
             const int depth = TableFogDepth();
+            if (depth == 1 && fogWSet < 0 && !ProjSaysW(&proj._11)) NoteFogPastZ();  // (Direct3D 7's own projection)
             if (depthT7 && depth >= 0 && !coordUsed[7] && rsMirror[D3DRS_FOGTABLEMODE] <= D3DFOG_LINEAR) {
                 k.fogTable = 1;
                 k.fogMode = uint8_t(rsMirror[D3DRS_FOGTABLEMODE]);

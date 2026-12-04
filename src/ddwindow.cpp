@@ -350,6 +350,21 @@ int DDraw::GameWindowInFront(HWND fg) const {
 // Kept on the screen, the cursor didn't work in that menu under Wine with Openbox; Wine's
 // own ddraw doesn't confine it.
 void DDraw::OnWindowActivate(bool regained) {
+    // A dialog owned by the game's window in front, under Wine: made topmost, as Windows
+    // places a topmost window's owned windows (the game's is topmost while exclusive, as
+    // ddraw.dll makes it). Wine kept Claw's custom level menu (CrazyHook's DialogBox, owned
+    // by the game's window) below the game's window in its own stacking, while the window
+    // manager showed it on top (i3, Openbox): Wine gave every click on the menu to the game's
+    // window, which the dialog had disabled, and the menu took only the keyboard (the same
+    // with Wine's own ddraw). In every display setting: windowed, it took no clicks either.
+    if (UnderWine() && Exclusive() && alive) {
+        const HWND d = GetForegroundWindow();
+        if (d && d != hwnd_ && GetWindow(d, GW_OWNER) == hwnd_ && !(GetWindowLongW(d, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
+            SetWindowPos(d, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            DD2D9_LOG("a dialog of the game's window in front (%p): made topmost, over the game's window",
+                      static_cast<void*>(d));
+        }
+    }
     if (applying_ || !Exclusive() || !alive || suspended_ || DisplayKind() == kDisplayWindow || !WindowChanges())
         return;
     const HWND fg = GetForegroundWindow();
@@ -366,6 +381,15 @@ void DDraw::OnWindowActivate(bool regained) {
         dialogInFront_ = !front;
         DD2D9_LOG("%s", front ? "the game's window in front: the cursor kept on the screen"
                               : "another of the game's windows in front: the cursor let go");
+    }
+    // Left moved or sized while a dialog of the game's was in front (FitCover): the screen
+    // covered again.
+    if (front && coverAfterDialog_ && hwnd_ == coverHwnd_) {
+        coverAfterDialog_ = false;
+        DD2D9_LOG("the game's window back in front: covering the screen again");
+        quietMove_ = true;
+        CoverMonitor(nullptr, SWP_NOZORDER | SWP_NOACTIVATE);
+        quietMove_ = false;
     }
     ConfineCursor(front != 0, true);
 }
@@ -554,6 +578,8 @@ void DDraw::CheckCover(HWND h, bool moved) {
     if (!Exclusive() || !alive || h != coverHwnd_ || !coverSize_.cx || applying_ || suspended_ ||
         !WindowChanges() || IsIconic(h))
         return;
+    // Left to the window manager while a dialog of the game's is in front (FitCover).
+    if (coverAfterDialog_) return;
     // (Checked after a move too: a frame changed while minimized, where this returns above,
     // is seen once the window is restored.)
     const RECT frame = FrameOf(h);
@@ -632,6 +658,20 @@ bool DDraw::FitCover(HWND h, WINDOWPOS* wp) {
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(GameMonitor(h), &mi);
     const LONG mx = mi.rcMonitor.left, my = mi.rcMonitor.top;
+    // With a dialog of the game's in front (Claw's custom level menu), the window manager
+    // making room for it is left be, under Wine: i3 tiled Claw's menu beside the game, or
+    // moved the game's window 12 rows up over and over while the menu was up (seen as the
+    // game's own move: CrazyHook shows the menu from inside one of the game's window calls),
+    // and the game's window, covering the screen again each time, hid the menu and took the
+    // front back. Covered again once the game's window is back in front (OnWindowActivate).
+    if (UnderWine() && GameWindowInFront(GetForegroundWindow()) == 0) {
+        if (!coverAfterDialog_)
+            DD2D9_LOG("the window is sized to %ldx%ld at %ld,%ld with a dialog of the game's in front: left so until the "
+                      "game's window is back in front",
+                      cx, cy, x, y);
+        coverAfterDialog_ = true;
+        return false;
+    }
     if (x > mx || y > my || x + cx < mx + LONG(modeW_) || y + cy < my + LONG(modeH_)) {
         // Smaller: the game going windowed, when it's the game's own change. One it didn't make
         // is the window manager's: i3 shrank Pajama Sam 2's window to 75x50 in the middle of
@@ -683,6 +723,7 @@ bool DDraw::CoverSize(HWND h, SIZE* out) const {
 void DDraw::ApplyWindow() {
     const ImageChangedAtExit imageChanged;  // (the window may move from another thread)
     if (!Exclusive() || !hwnd_ || !IsWindow(hwnd_)) return;
+    coverAfterDialog_ = false;  // (covered anew here)
     int display = g_config.display;
     // Before SetDisplayMode: as in ddraw.dll, switch and borderless cover the screen at the
     // desktop mode; window mode has nothing to show yet and leaves the window alone.

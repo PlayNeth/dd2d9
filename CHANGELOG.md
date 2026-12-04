@@ -3,6 +3,41 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.0.1
+- **A dialog of the game's over its fullscreen window takes the mouse under Wine.** Claw's
+  custom level menu (CrazyHook's, a modal dialog owned by the game's window) took the
+  keyboard but no clicks, under i3 and Openbox, fullscreen and windowed, with Wine's own
+  ddraw too: the window manager showed the menu on top, but Wine kept it below the game's
+  topmost window in its own stacking and gave every click to the game's window, which the
+  dialog had disabled. A dialog owned by the game's window is made topmost while it's in
+  front, as Windows places a topmost window's owned windows. The log says when.
+- **No fight with the window manager while a dialog of the game's is in front** (under
+  Wine). i3 tiled Claw's menu beside the game, or moved the game's window 12 rows up again
+  and again while the menu was up, and dd2d9 covered the screen with the game's window each
+  time: the menu was hidden and the game's window took the front back, several times a
+  second. The window is now left as the window manager puts it while the dialog is in
+  front, and covers the screen again once the game's window is back in front. (Since
+  1.11.0, which covers the screen again after the window manager shrinks the window.)
+- **Table fog in w's units through a projection that says z is taken from w** (a 2.0.0
+  regression with `gpups`, and with Wine's own Direct3D 9 before). Need for Speed: High
+  Stakes and III draw transformed vertices only, with no projection set (identity, so z), and
+  fog the night's distance with EXP table fog of density 0.005: from z, at most 1, that is
+  no fog at all, and the far background shone at night. Fog that z can't give, linear fog
+  with its start or end past 1 or exponential fog of density under 0.1, is now taken from w,
+  whatever the projection: in gpups' shader, and for Direct3D 9's own fog through the stand-in
+  projection dd2d9 already gives Direct3D 3-6's draws (Direct3D 7's transformed draws too).
+  The log says so, once for each fog mode ("… through a projection that says z: from w"),
+  so a game that relies on it shows in its log. New `texops` checks: linear and EXP table fog
+  of transformed vertices with no projection.
+- **A second copy of a game running at the same time gets a log of its own**,
+  `dd2d9-<process id>.log`, beside `dd2d9.log`. A game that starts a new copy of itself
+  before the old one exits (Claw with CrazyHook, for a custom level) had both writing over
+  each other's lines in one file.
+- `ddtest audit borderless`: a dialog in front while the window manager sizes the game's
+  window, and while the game's own call moves it (left so, then covering the screen again
+  once the game's window is back); a modal dialog owned by the game's window, topmost, the
+  window at its middle.
+
 ## 2.0.0
 - **New option `gpu2d` (on): DirectDraw's own drawing on the GPU.** A Blt or colour fill
   whose target has its newest pixels on the GPU is drawn there, instead of the whole target

@@ -621,10 +621,35 @@ struct GpuContext::Impl final : Gpu::Owner {
     //   w (Wine's, NVIDIA's), which is the screen's z only where w is 1;
     // - w: Wine's takes z for transformed vertices drawn without a shader, where Windows'
     //   and DXVK take w (Wine's d3d9 test_fog, todo there), so those go through tlVs.
+    // - w also where the projection says z but the fog is past what z's 0 to 1 can give
+    //   (FogPastZ): the game's fog is in w's units.
     int TableFogDepth() const {
         if (rsMirror[D3DRS_FOGENABLE] != TRUE || rsMirror[D3DRS_FOGTABLEMODE] == D3DFOG_NONE) return -1;
         if (fogWSet >= 0) return fogWSet;
-        return proj._14 != 0.0f || proj._24 != 0.0f || proj._34 != 0.0f || proj._44 != 1.0f;
+        return ProjSaysW(&proj._11) || FogPastZ();
+    }
+    // A projection that's a perspective one (table fog from w by Direct3D's rule).
+    static bool ProjSaysW(const float* m16) {
+        return m16[3] != 0.0f || m16[7] != 0.0f || m16[11] != 0.0f || m16[15] != 1.0f;
+    }
+    // Logs, once for each fog mode, that fog's depth is w by FogPastZ where the projection
+    // said z (gpucontext.cpp): the log shows when a game relies on it.
+    void NoteFogPastZ();
+    // Table fog that z, at most 1, can't give: linear fog whose start or end lies past 1, or
+    // exponential fog so thin that z's farthest gives less than a tenth of it (density under
+    // 0.1): fog in w's units, whatever the projection. Need for Speed: High Stakes draws
+    // transformed vertices only, with an identity projection (z), and fogs the night's
+    // distance with EXP table fog of density 0.005 (from w): from z (gpups, wined3d), the far
+    // background was never fogged and shone at night (Need for Speed III the same), where
+    // DXVK's fixed pipeline, which takes w for every draw, fogged it.
+    bool FogPastZ() const {
+        const DWORD mode = rsMirror[D3DRS_FOGTABLEMODE];
+        float start, end, density;
+        memcpy(&start, &rsMirror[D3DRS_FOGSTART], 4);
+        memcpy(&end, &rsMirror[D3DRS_FOGEND], 4);
+        memcpy(&density, &rsMirror[D3DRS_FOGDENSITY], 4);
+        if (mode == D3DFOG_LINEAR) return start > 1.0f || end > 1.0f;
+        return (mode == D3DFOG_EXP || mode == D3DFOG_EXP2) && density > 0.0f && density < 0.1f;
     }
 };
 

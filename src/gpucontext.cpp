@@ -141,8 +141,29 @@ void GpuContext::SetTransform(DWORD type, const float* m16) {
     if (p_->dev) p_->dev->SetTransform(D3DTRANSFORMSTATETYPE(type), reinterpret_cast<const D3DMATRIX*>(m16));
 }
 
+void GpuContext::Impl::NoteFogPastZ() {
+    static bool logged[4];
+    const DWORD mode = rsMirror[D3DRS_FOGTABLEMODE];
+    if (mode > 3 || logged[mode]) return;
+    logged[mode] = true;
+    float start, end, density;
+    memcpy(&start, &rsMirror[D3DRS_FOGSTART], 4);
+    memcpy(&end, &rsMirror[D3DRS_FOGEND], 4);
+    memcpy(&density, &rsMirror[D3DRS_FOGDENSITY], 4);
+    if (mode == D3DFOG_LINEAR)
+        DD2D9_LOG("Direct3D: linear table fog from %g to %g through a projection that says z: from w (z, at most 1, "
+                  "doesn't reach it)",
+                  start, end);
+    else
+        DD2D9_LOG("Direct3D: %s table fog of density %g through a projection that says z: from w (from z, at most 1, "
+                  "under a tenth of it)",
+                  mode == D3DFOG_EXP ? "EXP" : "EXP2", density);
+}
+
 void GpuContext::SetFogProjection(const float* m16) {
-    const int w = m16[3] != 0.0f || m16[7] != 0.0f || m16[11] != 0.0f || m16[15] != 1.0f;
+    const bool projW = Impl::ProjSaysW(m16);
+    const int w = projW || p_->FogPastZ();
+    if (!projW && w && p_->rsMirror[D3DRS_FOGENABLE] == TRUE) p_->NoteFogPastZ();
     if (!p_->dev || (w == p_->fogWSet && p_->fogWEpoch == g_deviceStateEpoch)) return;
     D3DMATRIX m = {};
     m._11 = m._22 = m._33 = 1.0f;

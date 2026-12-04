@@ -1176,6 +1176,34 @@ void Done(IDirectDraw7* dd, IDirectDrawSurface7* prim, HWND hwnd, HWND coopWnd =
     if (hwnd) DestroyWindow(hwnd);
     Settle(3);
 }
+// (Audit L's dialog: after a few timer ticks, whether it's in front and topmost, and which
+// window Wine finds at its middle; then it ends.)
+struct DialogResult {
+    bool front = false, topmost = false;
+    HWND at = nullptr, dialog = nullptr;
+    int ticks = 0;
+};
+INT_PTR CALLBACK DialogProc(HWND d, UINT msg, WPARAM, LPARAM lp) {
+    auto* r = reinterpret_cast<DialogResult*>(GetWindowLongPtrA(d, DWLP_USER));
+    if (msg == WM_INITDIALOG) {
+        SetWindowLongPtrA(d, DWLP_USER, lp);
+        SetTimer(d, 1, 30, nullptr);
+        return TRUE;
+    }
+    if (msg == WM_TIMER && r && ++r->ticks >= 10) {
+        KillTimer(d, 1);
+        RECT dr = {};
+        GetWindowRect(d, &dr);
+        const POINT mid = {(dr.left + dr.right) / 2, (dr.top + dr.bottom) / 2};
+        r->dialog = d;
+        r->front = GetForegroundWindow() == d;
+        r->topmost = (GetWindowLongA(d, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        r->at = GetAncestor(WindowFromPoint(mid), GA_ROOT);
+        EndDialog(d, 1);
+        return TRUE;
+    }
+    return FALSE;
+}
 }  // namespace audit
 
 int RunAudit(bool borderless) {
@@ -1308,6 +1336,88 @@ int RunAudit(bool borderless) {
               "audit J: ChangeDisplaySettings to the mode shown: succeeds, the real display stays (%ld, %d wide)", cr,
               realMetrics(SM_CXSCREEN));
         Done(dd, nullptr, h);
+    }
+    // K. A dialog of the game's in front, and the window manager sizing the game's window to
+    //    make room for it (i3 tiled Claw's custom level menu beside the game): left so while
+    //    the dialog is in front, the screen covered again once the game's window is.
+    //    (Borderless under Wine: the window manager's doing, user32's own SetWindowPos.)
+    const bool wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
+    if (!borderless || !wine) {
+        fprintf(g_out, "SKIP audit K: a window manager's doing, borderless under Wine only\n");
+    } else {
+        using PosFn = BOOL(WINAPI*)(HWND, HWND, int, int, int, int, UINT);
+        const auto realPos = reinterpret_cast<PosFn>(RealExport(GetModuleHandleA("user32.dll"), "SetWindowPos"));
+        HWND h = MakeWindow(WS_POPUP, sw, sh);
+        IDirectDraw7* dd = Make();
+        dd->SetCooperativeLevel(h, fs);
+        dd->SetDisplayMode(640, 480, 16, 0, 0);
+        FillGreen(dd, &prim);
+        Settle(3);
+        // (Owned by the game's window, as Claw's menu, a DialogBox of CrazyHook's.)
+        HWND dialog = CreateWindowExA(0, "#32770", "level menu", WS_POPUP | WS_CAPTION | WS_VISIBLE, 0, 0, sw / 2, sh / 2,
+                                      h, nullptr, GetModuleHandleA(nullptr), nullptr);
+        SetForegroundWindow(dialog);
+        Settle(3);
+        const bool dialogFront = GetForegroundWindow() == dialog;
+        realPos(h, nullptr, sw / 2, 0, sw / 2, sh, SWP_NOZORDER | SWP_NOACTIVATE);
+        Settle();
+        RECT w = {};
+        realWindowRect(h, &w);
+        if (!dialogFront) {
+            fprintf(g_out, "SKIP audit K: the dialog didn't come in front\n");
+        } else {
+            CHECK(w.left == sw / 2 && w.right - w.left == sw / 2,
+                  "audit K: sized by the window manager with a dialog of the game's in front: left so (%ld,%ld-%ld,%ld)",
+                  w.left, w.top, w.right, w.bottom);
+            // Moved through the game's own call (CrazyHook shows Claw's menu from inside one,
+            // and i3 kept moving the window 12 rows up while it was up): left so too.
+            SetWindowPos(h, nullptr, 0, -12, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            Settle(3);
+            realWindowRect(h, &w);
+            CHECK(w.top == -12, "audit K: moved by the game's own call with a dialog of the game's in front: left so (%ld,%ld)",
+                  w.left, w.top);
+            SetForegroundWindow(h);
+            Settle(3);
+            DestroyWindow(dialog);
+            dialog = nullptr;
+            Expect(h, 640, 480, "K the game's window back in front");
+        }
+        if (dialog) DestroyWindow(dialog);
+        Done(dd, prim, h);
+    }
+    // L. A modal dialog owned by the game's window (DialogBox, as CrazyHook's custom level menu
+    //    for Claw): over the game's window in Wine's own stacking, where its clicks go. Under
+    //    i3 and Openbox, Wine left it below the game's topmost window, and gave its clicks to
+    //    the disabled game. (Without a window manager Wine makes it topmost itself: here the
+    //    check only keeps it so.)
+    if (!wine) {
+        fprintf(g_out, "SKIP audit L: Wine's stacking, under Wine only\n");
+    } else {
+        HWND h = MakeWindow(WS_POPUP, sw, sh);
+        IDirectDraw7* dd = Make();
+        dd->SetCooperativeLevel(h, fs);
+        dd->SetDisplayMode(640, 480, 16, 0, 0);
+        FillGreen(dd, &prim);
+        Settle(3);
+        struct Tmpl {
+            DLGTEMPLATE t;
+            WORD menu, cls, title;
+        } tmpl = {};
+        tmpl.t.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | WS_VISIBLE;
+        tmpl.t.cx = 160;
+        tmpl.t.cy = 120;
+        DialogResult res;
+        DialogBoxIndirectParamA(GetModuleHandleA(nullptr), &tmpl.t, h, DialogProc, reinterpret_cast<LPARAM>(&res));
+        if (!res.front)
+            fprintf(g_out, "SKIP audit L: the dialog didn't come in front\n");
+        else
+            CHECK(res.topmost && res.at == res.dialog,
+                  "audit L: a modal dialog owned by the game's window: topmost (%d), the window at its middle the dialog "
+                  "(%p, the dialog %p, the game's %p)",
+                  res.topmost, static_cast<void*>(res.at), static_cast<void*>(res.dialog), static_cast<void*>(h));
+        SetForegroundWindow(h);
+        Settle(3);
+        Done(dd, prim, h);
     }
     return 0;
 }

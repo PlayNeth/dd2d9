@@ -3,6 +3,8 @@
 
 #include <winternl.h>
 
+#include <share.h>
+
 #include <cstdarg>
 #include <cstdio>
 #include <string>
@@ -75,11 +77,23 @@ void LogInit() {
     n = GetTempPathW(DWORD(tmp.size()), &tmp[0]);
     if (n && n < tmp.size()) candidates.push_back(tmp.substr(0, n) + L"dd2d9.log");
 
+    // Others kept from writing it while it's open: a game that starts another copy of itself
+    // (Claw's custom levels, through CrazyHook: the new one starts before the old one exits)
+    // had both writing over each other's lines from the start of one file. The second gets
+    // dd2d9-<process id>.log beside it.
     for (const auto& c : candidates) {
-        g_logFile = _wfopen(c.c_str(), L"w");
+        g_logFile = _wfsopen(c.c_str(), L"w", _SH_DENYWR);
         if (g_logFile) {
             g_logPath = c;
             break;
+        }
+        if (c.size() > 4 && GetFileAttributesW(c.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            const std::wstring own = c.substr(0, c.size() - 4) + L"-" + std::to_wstring(GetCurrentProcessId()) + L".log";
+            g_logFile = _wfsopen(own.c_str(), L"w", _SH_DENYWR);
+            if (g_logFile) {
+                g_logPath = own;
+                break;
+            }
         }
         DebugMsg(L"cannot write log file " + c);
     }
