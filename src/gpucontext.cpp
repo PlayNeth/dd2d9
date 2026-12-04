@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 
 namespace dd2d9 {
 
@@ -158,6 +159,20 @@ void GpuContext::Impl::NoteFogPastZ() {
         DD2D9_LOG("Direct3D: %s table fog of density %g through a projection that says z: from w (from z, at most 1, "
                   "under a tenth of it)",
                   mode == D3DFOG_EXP ? "EXP" : "EXP2", density);
+}
+
+GpuContext::Impl::FogText GpuContext::Impl::FogTrace() const {
+    FogText t;
+    t.s[0] = 0;
+    if (rsMirror[D3DRS_FOGENABLE] != TRUE) return t;
+    float start, end, density;
+    memcpy(&start, &rsMirror[D3DRS_FOGSTART], 4);
+    memcpy(&end, &rsMirror[D3DRS_FOGEND], 4);
+    memcpy(&density, &rsMirror[D3DRS_FOGDENSITY], 4);
+    const int depth = TableFogDepth();
+    snprintf(t.s, sizeof t.s, " start %g end %g density %g colour %06lx%s", start, end, density,
+             rsMirror[D3DRS_FOGCOLOR] & 0xffffff, depth < 0 ? "" : depth ? " table from w" : " table from z");
+    return t;
 }
 
 void GpuContext::SetFogProjection(const float* m16) {

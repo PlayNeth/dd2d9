@@ -51,6 +51,53 @@ static DWORD FileCrc(const std::wstring& path, DWORD* size) {
     return ~crc;
 }
 
+// The logs of other copies (<stem>-<process id>.log) beside `stem`'s: the newest kKeep kept, the
+// rest deleted, `own` aside. One that's open (a copy still running) isn't deleted: Windows
+// refuses it. Without this, a game that starts copies of itself (Claw with CrazyHook) left one
+// more beside it every time. In one pass: the newest seen so far kept, the one each newer file
+// puts out of them deleted.
+static void TrimCopyLogs(const std::wstring& stem, const std::wstring& own) {
+    constexpr int kKeep = 4;
+    struct Kept {
+        FILETIME written;
+        std::wstring path;
+    } kept[kKeep];
+    int count = 0;
+    const size_t slash = stem.find_last_of(L"\\/");
+    const std::wstring dir = slash == std::wstring::npos ? std::wstring() : stem.substr(0, slash + 1);
+    const std::wstring name = stem.substr(dir.size()) + L"-";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((stem + L"-*.log").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        // Only <stem>-<digits>.log: not a file of the game's that happens to match.
+        const wchar_t* f = fd.cFileName;
+        const size_t len = wcslen(f);
+        if (len <= name.size() + 4 || _wcsnicmp(f, name.c_str(), name.size()) != 0 ||
+            _wcsicmp(f + len - 4, L".log") != 0 || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        size_t i = name.size();
+        while (i < len - 4 && f[i] >= L'0' && f[i] <= L'9') i++;
+        if (i != len - 4) continue;
+        std::wstring path = dir + f;
+        if (_wcsicmp(path.c_str(), own.c_str()) == 0) continue;
+        if (count < kKeep) {
+            kept[count++] = {fd.ftLastWriteTime, std::move(path)};
+            continue;
+        }
+        int oldest = 0;
+        for (int k = 1; k < kKeep; k++)
+            if (CompareFileTime(&kept[k].written, &kept[oldest].written) < 0) oldest = k;
+        if (CompareFileTime(&fd.ftLastWriteTime, &kept[oldest].written) <= 0) {
+            DeleteFileW(path.c_str());  // older than all kept
+        } else {
+            DeleteFileW(kept[oldest].path.c_str());  // put out by a newer one
+            kept[oldest] = {fd.ftLastWriteTime, std::move(path)};
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
 void LogInit() {
     InitializeCriticalSection(&g_logLock);
     std::wstring found = g_iniLoaded.empty() ? L"no dd2d9.ini found" : L"config: " + g_iniLoaded.back();
@@ -92,6 +139,7 @@ void LogInit() {
             g_logFile = _wfsopen(own.c_str(), L"w", _SH_DENYWR);
             if (g_logFile) {
                 g_logPath = own;
+                TrimCopyLogs(c.substr(0, c.size() - 4), own);
                 break;
             }
         }
@@ -196,8 +244,8 @@ namespace {
 
 struct StackModule {
     ULONG_PTR base, headersEnd, end;
-    ULONG_PTR code[4][2];  // its executable sections (start, end)
-    int codeRanges;        // -1: more than 4, its headers read as needed
+    ULONG_PTR code[8][2];  // its executable sections (start, end)
+    int codeRanges;        // -1: more than 8, its headers read as needed (if they still can be)
     char name[48];
 };
 
@@ -219,11 +267,37 @@ void FindLoaderLock() {
     if (!g_ldrLock || !g_ldrUnlock) g_ldrLock = nullptr, g_ldrUnlock = nullptr;
 }
 
-void AddModule(const BYTE* base, const UNICODE_STRING& path) {
+// Whether `n` bytes at `p` can be read, asked of the memory manager: without the loader lock
+// the list can change as it's read (another thread loading or unloading a DLL), and a fault
+// here would be dd2d9's own crash in place of the game's.
+bool Readable(const void* p, size_t n) {
+    constexpr DWORD kRead = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    auto a = reinterpret_cast<ULONG_PTR>(p);
+    while (n) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(reinterpret_cast<const void*>(a), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & kRead))
+            return false;
+        const ULONG_PTR end = reinterpret_cast<ULONG_PTR>(mi.BaseAddress) + mi.RegionSize;
+        if (end <= a) return false;
+        if (end - a >= n) return true;
+        n -= end - a;
+        a = end;
+    }
+    return true;
+}
+
+// `check`: the loader lock isn't held, each part read only if Readable.
+void AddModule(const BYTE* base, const UNICODE_STRING& path, bool check) {
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    if (check && !Readable(dos, sizeof *dos)) return;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) return;
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (check && !Readable(nt, sizeof *nt)) return;
     if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    if (check && !Readable(IMAGE_FIRST_SECTION(nt), nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER)))
+        return;
     StackModule& m = g_modules[g_moduleCount];
     m.base = reinterpret_cast<ULONG_PTR>(base);
     m.headersEnd = m.base + nt->OptionalHeader.SizeOfHeaders;
@@ -232,7 +306,7 @@ void AddModule(const BYTE* base, const UNICODE_STRING& path) {
     const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
         if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
-        if (m.codeRanges == 4) {
+        if (m.codeRanges == 8) {
             m.codeRanges = -1;
             break;
         }
@@ -241,7 +315,7 @@ void AddModule(const BYTE* base, const UNICODE_STRING& path) {
         m.codeRanges++;
     }
     // Its file name, without the folder.
-    const int chars = path.Buffer ? path.Length / 2 : 0;
+    const int chars = path.Buffer && (!check || Readable(path.Buffer, path.Length)) ? path.Length / 2 : 0;
     int start = chars;
     while (start > 0 && path.Buffer[start - 1] != L'\\' && path.Buffer[start - 1] != L'/') start--;
     const int n = chars > start ? WideCharToMultiByte(CP_ACP, 0, path.Buffer + start, chars - start, m.name,
@@ -266,13 +340,17 @@ void TakeModules(bool tryLock) {
     g_moduleCount = 0;
     const PEB* peb = CurrentTeb()->ProcessEnvironmentBlock;
     const LIST_ENTRY* head = peb && peb->Ldr ? &peb->Ldr->InMemoryOrderModuleList : nullptr;
-    // (Bounded: unlocked, a list changing meanwhile could loop.)
+    // (Bounded: unlocked, a list changing meanwhile could loop. And unlocked, each entry is
+    // read only if it can be: Readable.)
+    const bool check = !locked;
+    if (head && check && !Readable(head, sizeof *head)) head = nullptr;
     int steps = 0;
     for (const LIST_ENTRY* e = head ? head->Flink : nullptr; e && e != head && g_moduleCount < kMaxModules &&
                                                             steps < 4 * kMaxModules;
          e = e->Flink, steps++) {
         const auto* d = CONTAINING_RECORD(e, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-        if (d->DllBase) AddModule(static_cast<const BYTE*>(d->DllBase), d->FullDllName);
+        if (check && !Readable(d, sizeof *d)) break;
+        if (d->DllBase) AddModule(static_cast<const BYTE*>(d->DllBase), d->FullDllName, check);
     }
     if (locked) g_ldrUnlock(0, cookie);
     for (int i = 1; i < g_moduleCount; i++)
@@ -315,9 +393,14 @@ bool LooksReturned(const StackModule& m, ULONG_PTR a) {
     if (m.codeRanges >= 0) {
         for (int i = 0; i < m.codeRanges && !code; i++) code = a >= m.code[i][0] + 8 && a < m.code[i][1];
     } else {
+        // (Read again, after the snapshot: the module may have been unloaded since.)
         const auto* base = reinterpret_cast<const BYTE*>(m.base);
-        const auto* nt =
-            reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (!Readable(dos, sizeof *dos) || dos->e_lfanew <= 0 || dos->e_lfanew > 0x10000) return false;
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        if (!Readable(nt, sizeof *nt) || nt->Signature != IMAGE_NT_SIGNATURE ||
+            !Readable(IMAGE_FIRST_SECTION(nt), nt->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER)))
+            return false;
         const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
         for (WORD i = 0; i < nt->FileHeader.NumberOfSections && !code; i++, sec++)
             code = (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) && a >= m.base + sec->VirtualAddress + 8 &&

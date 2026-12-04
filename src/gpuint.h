@@ -635,6 +635,11 @@ struct GpuContext::Impl final : Gpu::Owner {
     // Logs, once for each fog mode, that fog's depth is w by FogPastZ where the projection
     // said z (gpucontext.cpp): the log shows when a game relies on it.
     void NoteFogPastZ();
+    // drawtrace: the fog's values and table fog's depth, empty with fog off.
+    struct FogText {
+        char s[112];
+    };
+    FogText FogTrace() const;
     // Table fog that z, at most 1, can't give: linear fog whose start or end lies past 1, or
     // exponential fog so thin that z's farthest gives less than a tenth of it (density under
     // 0.1): fog in w's units, whatever the projection. Need for Speed: High Stakes draws

@@ -84,6 +84,7 @@ enum : unsigned {
     kWorkActivate = 4,    // a focus change, taken as it is when it runs (the foreground window)
     kWorkDisplay = 8,     // a display change (WM_DISPLAYCHANGE)
     kWorkWindowActivate = 16,  // WM_ACTIVATE: which of the game's windows is in front (OnWindowActivate)
+    kWorkDialogTopmost = 32,   // another of the game's windows in front, under Wine (DialogTopmost)
 };
 std::atomic<unsigned> g_windowWork{0};
 std::atomic<DWORD> g_workThread{0};   // kWorkActivate: WM_ACTIVATEAPP's lParam (for the log)
@@ -170,6 +171,7 @@ void RunWindowWork(HWND h) {
             }
         }
         if (work & kWorkWindowActivate) owner->OnWindowActivate();
+        else if (work & kWorkDialogTopmost) owner->DialogTopmost(false);  // (OnWindowActivate does it too)
         if (work & (kWorkCoverMoved | kWorkCoverFrame)) owner->CheckCover(h, !(work & kWorkCoverFrame));
     }
     LeaveDisplayLock();
@@ -551,6 +553,16 @@ void LeaveDisplayLock() {
     ApplyImeUi();  // (see ExclusiveSettings)
 }
 
+// Under Wine: a window of the game's coming in front (EVENT_SYSTEM_FOREGROUND, for this process)
+// other than the hooked one: a dialog opened from one of the game's dialogs doesn't activate or
+// deactivate the game's window, so WM_ACTIVATE doesn't tell of it (DialogTopmost). Delivered to
+// the thread that set it (the window's, in its message loop or a dialog's), the work posted.
+static void CALLBACK ForegroundEvent(HWINEVENTHOOK, DWORD, HWND h, LONG idObject, LONG, DWORD, DWORD) {
+    const HWND hooked = g_hook.hwnd;
+    if (idObject != OBJID_WINDOW || !h || !hooked || h == hooked) return;
+    RequestWindowWork(hooked, kWorkDialogTopmost);
+}
+
 // As ddraw.dll's timer: about every 1.5 s while a game holds exclusive mode in front, its
 // window is made topmost again if something took that away (the game changing its
 // extended style, or hiding and showing its window around a mode change); a hidden window
@@ -604,6 +616,14 @@ void DDraw::HookWindow() {
     g_workPosted.store(false);
     // A new window has been told nothing yet: what an earlier one was told doesn't count.
     InterlockedExchange(&g_toldSize, -1);
+    static bool foregroundEvents;
+    if (!foregroundEvents && UnderWine()) {
+        foregroundEvents = true;
+        if (!SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEvent,
+                             GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT))
+            DD2D9_LOG("no foreground events (%lu): a dialog opened from a dialog is made topmost by the 1.5 s timer",
+                      GetLastError());
+    }
     static HANDLE topmostTimer;
     if (!topmostTimer && !CreateTimerQueueTimer(&topmostTimer, nullptr, TopmostTick, nullptr, 1500, 1500, WT_EXECUTEDEFAULT))
         topmostTimer = nullptr;

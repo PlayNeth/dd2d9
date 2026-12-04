@@ -702,11 +702,12 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         memcpy(&bias, &p.biasSet, 4);
         slope = p.slopeSet;
         DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx z(en %lu wr %lu fn %lu) blend(%lu %lu>%lu) atest(%lu %lu ref %lu) "
-                  "tex0 %p %dbpp%s%s bias %g slope %g fog(en %lu v %lu t %lu) clip %lu | z %.6f..%.6f rhw %g..%g%s | game's z "
-                  "%g..%g x %g..%g y %g..%g%s",
+                  "tex0 %p %dbpp%s%s bias %g slope %g fog(en %lu v %lu t %lu%s) clip %lu | z %.6f..%.6f rhw %g..%g%s | "
+                  "game's z %g..%g x %g..%g y %g..%g%s",
                   primType, primCount, vertexCount, fvf, rs[7], rs[14], rs[23], rs[27], rs[19], rs[20], rs[15], rs[25], rs[24],
                   static_cast<void*>(t0), t0 ? int(t0->buf->fmt.bpp) : 0, t0 && TextureHasAlpha(t0) ? " alpha" : "",
-                  t0 && t0->gpuTex && t0->gpuTex->shownKeyed ? " keyed" : "", bias, slope, rs[28], rs[140], rs[35], rs[136],
+                  t0 && t0->gpuTex && t0->gpuTex->shownKeyed ? " keyed" : "", bias, slope, rs[28], rs[140], rs[35],
+                  p.FogTrace().s, rs[136],
                   tl ? zlo : 0.0f, tl ? zhi : 0.0f, tl ? wlo : 0.0f, tl ? whi : 0.0f, flat2d ? " FLAT2D" : "", tl ? gzlo : 0.0f,
                   tl ? gzhi : 0.0f, tl ? scan.x0 : 0.0f, tl ? scan.x1 : 0.0f, tl ? scan.y0 : 0.0f, tl ? scan.y1 : 0.0f,
                   cutAt01 ? " CUT" : "");

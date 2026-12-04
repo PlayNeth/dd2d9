@@ -99,6 +99,7 @@ public:
     void OnWindowActivate(bool regained = false);  // WM_ACTIVATE: which of the game's windows is in front (g_displayLock held)
     int GameWindowInFront(HWND fg) const;  // OnWindowActivate: 1 its window, 0 another of its windows, -1 neither
     void MinimizeGameWindow();  // on focus loss (OnActivate)
+    void DialogTopmost(bool async);  // under Wine: a dialog of the game's window in front made topmost (OnWindowActivate)
     void KeepTopmost();  // the 1.5 s timer while exclusive: topmost again if that was taken away
     bool WindowChanges() const;  // dd2d9 may move, size and restack the window (see ddwindow.cpp)
     void OnDisplayChange();        // WM_DISPLAYCHANGE while exclusive

@@ -141,6 +141,7 @@ bool DDraw::FocusLossMinimizes() const {
 
 // Called with g_displayLock held.
 void DDraw::KeepTopmost() {
+    DialogTopmost(true);
     if (!Exclusive() || !alive || applying_ || suspended_ || deviceState_ == kDevLost || !hwnd_ ||
         !WindowChanges() || IsIconic(hwnd_))
         return;
@@ -341,6 +342,34 @@ int DDraw::GameWindowInFront(HWND fg) const {
     return pid == GetCurrentProcessId() ? 0 : -1;
 }
 
+// A dialog owned by the game's window in front, under Wine: made topmost, as Windows places a
+// topmost window's owned windows (the game's is topmost while exclusive, as ddraw.dll makes
+// it). Wine kept Claw's custom level menu (CrazyHook's DialogBox, owned by the game's window)
+// below the game's window in its own stacking, while the window manager showed it on top (i3,
+// Openbox): Wine gave every click on the menu to the game's window, which the dialog had
+// disabled, and the menu took only the keyboard (the same with Wine's own ddraw). In every
+// display setting: windowed, it took no clicks either. A dialog opened from such a dialog
+// (owned by it, a few levels at most) the same. Run when the game's window is activated or
+// deactivated (OnWindowActivate) and by the 1.5 s timer (KeepTopmost, `async`): a dialog
+// opened from another one doesn't activate or deactivate the game's window, and a window
+// manager may take the topmost state away again. With g_displayLock held.
+void DDraw::DialogTopmost(bool async) {
+    if (!UnderWine() || !Exclusive() || !alive || !hwnd_) return;
+    const HWND d = GetForegroundWindow();
+    if (!d || d == hwnd_) return;
+    HWND owner = GetWindow(d, GW_OWNER);
+    int depth = 1;
+    while (owner && owner != hwnd_ && depth < 8) owner = GetWindow(owner, GW_OWNER), depth++;
+    if (owner != hwnd_ || (GetWindowLongW(d, GWL_EXSTYLE) & WS_EX_TOPMOST)) return;
+    SetWindowPos(d, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (async ? SWP_ASYNCWINDOWPOS : 0));
+    static HWND logged[2];  // (once for each dialog, and once more if it's taken away again; g_displayLock held)
+    const int again = d == logged[0];
+    if (again && d == logged[1]) return;
+    logged[again] = d;
+    DD2D9_LOG("a dialog of the game's window in front (%p%s): made topmost%s, over the game's window",
+              static_cast<void*>(d), depth > 1 ? ", opened from another of its dialogs" : "", again ? " again" : "");
+}
+
 // The game in front, its own window or another of its windows (WM_ACTIVATE without
 // WM_ACTIVATEAPP, or the focus back: `regained`, OnActivate; with g_displayLock held).
 // ddraw.dll makes the exclusive window topmost once it is in front, and dd2d9 keeps the
@@ -350,21 +379,7 @@ int DDraw::GameWindowInFront(HWND fg) const {
 // Kept on the screen, the cursor didn't work in that menu under Wine with Openbox; Wine's
 // own ddraw doesn't confine it.
 void DDraw::OnWindowActivate(bool regained) {
-    // A dialog owned by the game's window in front, under Wine: made topmost, as Windows
-    // places a topmost window's owned windows (the game's is topmost while exclusive, as
-    // ddraw.dll makes it). Wine kept Claw's custom level menu (CrazyHook's DialogBox, owned
-    // by the game's window) below the game's window in its own stacking, while the window
-    // manager showed it on top (i3, Openbox): Wine gave every click on the menu to the game's
-    // window, which the dialog had disabled, and the menu took only the keyboard (the same
-    // with Wine's own ddraw). In every display setting: windowed, it took no clicks either.
-    if (UnderWine() && Exclusive() && alive) {
-        const HWND d = GetForegroundWindow();
-        if (d && d != hwnd_ && GetWindow(d, GW_OWNER) == hwnd_ && !(GetWindowLongW(d, GWL_EXSTYLE) & WS_EX_TOPMOST)) {
-            SetWindowPos(d, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            DD2D9_LOG("a dialog of the game's window in front (%p): made topmost, over the game's window",
-                      static_cast<void*>(d));
-        }
-    }
+    DialogTopmost(false);
     if (applying_ || !Exclusive() || !alive || suspended_ || DisplayKind() == kDisplayWindow || !WindowChanges())
         return;
     const HWND fg = GetForegroundWindow();

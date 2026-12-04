@@ -174,8 +174,8 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     p.VsConstI0(count);
     p.VsConstB(b);
     if (TracingFrame())
-        DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx LIT (vertex shader) lights %u lit %d spec %d fog %d", primType,
-                  primCount, vertexCount, fvf, lp.nLights, lp.b[0], lp.b[1], lp.b[5]);
+        DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx LIT (vertex shader) lights %u lit %d spec %d fog %d%s", primType,
+                  primCount, vertexCount, fvf, lp.nLights, lp.b[0], lp.b[1], lp.b[5], p.FogTrace().s);
     static bool logged[2];  // (g_lock held)
     if (!logged[lp.rectFromVp]) {
         logged[lp.rectFromVp] = true;

@@ -3,6 +3,37 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.0.3
+- **A dialog opened from one of the game's dialogs takes the mouse under Wine too.** 2.0.1
+  made a dialog owned by the game's window topmost when it came in front (Claw's custom level
+  menu); a dialog owned by such a dialog, a few levels down, is now made topmost the same way.
+  It doesn't activate or deactivate the game's window, so dd2d9 now also follows the game's
+  foreground changes (a WinEvent hook, under Wine only). The 1.5 s timer that keeps the
+  game's window topmost does the same check, and makes a dialog topmost again if a window
+  manager took that away while it was open (logged once more, "made topmost again").
+- **The logs of a game's other copies no longer pile up.** Since 2.0.1 a copy started while
+  another runs writes `dd2d9-<process id>.log`; each one written now deletes the older ones
+  beside it past the newest four. One still open (its copy running) is left alone, and only
+  files named exactly so are touched.
+- **The crash log can't fault reading the module list.** When the loader lock can't be taken
+  (another thread holds it, or the crashed one does), the list is read as it is; each entry,
+  each module's headers and its name are now read only if the memory manager says they can be
+  (`VirtualQuery`), so a DLL loading or unloading on another thread at that moment can't make
+  dd2d9's handler crash in place of the game. A module's executable sections are kept for up
+  to 8 (4 before); one with more has its headers checked the same way before they're read
+  again.
+- **`drawtrace` gives the fog's values:** start, end, density, colour, and whether table fog's
+  depth is taken from z or w (as `FogPastZ` decides), on each traced draw with fog on, for
+  untransformed draws through the vertex shader too. High Stakes' night fog needed a debug
+  build to show them.
+- **Built with llvm-mingw's latest release** (20261202, Clang 23), its `msvcrt` variant, which
+  runs on Windows Vista and later as before (the `ucrt` one would need the Universal C Runtime
+  there). Its C++ library no longer brings in `std::abs` for `fourcc.cpp` without
+  `<cstdlib>`, now included; and Clang's new warning about `virtual` on the methods of a
+  `final` class is turned off: it came from the wrapper classes' methods that an older
+  interface version doesn't have, which nothing calls through that version.
+  The build gives no warnings. The README's build section names the toolchain.
+
 ## 2.0.2
 - **`mousemerge` works in builds made with Clang (llvm-mingw), as 2.0.1's release is.** The
   hooks on the DirectInput mouse took the property a game sets as a GUID reference and

@@ -215,7 +215,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 | `palettizedtextures` | `on`: 8-bit palettized textures offered to Direct3D 3–7, as most cards of the time; `off`: not offered, as Matrox's G200/G400 (N.I.C.E. 2 then loads its 16-bit textures instead of its 256-colour ones) |
 | `videooverlay` | `on`: overlay surfaces offered and laid over the primary when shown; `off`: no overlay hardware, so games blit instead |
 | `log` | `0`; `1` (info); `2` (every blit, lock, flip, palette change, Direct3D 3 execute buffer, window message and failed call) |
-| `drawtrace` | `off`; `on`: one frame's Direct3D draws logged every 600 scenes (about 10 s) |
+| `drawtrace` | `off`; `on`: one frame's Direct3D draws logged every 600 scenes (about 10 s): their render states, depths and fog |
 | `logfile` | a path; by default `dd2d9.log` next to the game's exe |
 
 **Environment variables:** `DD2D9_INI` names an extra config file. `DD2D9_LOG=0`, `1` or `2` overrides `log`; any other value is taken as a log file path (for example `DD2D9_LOG='Z:\tmp\dd2d9.log'` under Wine).
@@ -227,7 +227,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 | `ddraw.dll` | dd2d9 itself. |
 | `winmm.dll` | dd2d9's loader, only for games that draw with GDI and load no `ddraw.dll` (see [Games that draw with GDI](#games-that-draw-with-gdi-no-directdraw)). Every call goes on to Windows' `winmm.dll` (or `winmm_next.dll` beside it). |
 | `dd2d9.ini` | Settings (see [Settings](#settings)). |
-| `dd2d9.log` | Next to the game's exe, with `log=1` or more. If that folder can't be written to, the current folder or `%TEMP%`. Send it with any bug report. |
+| `dd2d9.log` | Next to the game's exe, with `log=1` or more. If that folder can't be written to, the current folder or `%TEMP%`. A copy of the game started while another runs writes `dd2d9-<process id>.log` beside it (the newest few are kept). Send it with any bug report. |
 
 ## Troubleshooting
 
@@ -249,7 +249,7 @@ Keys outside any section, in `[dd2d9]` or in `[default]` apply to every game. A 
 
 ## Building from source
 
-Requires mingw-w64 (i686) and Meson. On Arch: `pacman -S mingw-w64-gcc meson`.
+Requires Meson and an i686 mingw-w64 toolchain. Releases are built with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)'s latest release, its `msvcrt` variant (the `ucrt` one needs the Universal C Runtime, which Windows Vista to 8.1 lack unless it's installed): put its `bin` folder on `PATH`. GCC's mingw-w64 builds it too (on Arch: `pacman -S mingw-w64-gcc meson`).
 
 ```sh
 meson setup build --cross-file build-win32.txt

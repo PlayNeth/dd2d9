@@ -1177,11 +1177,14 @@ void Done(IDirectDraw7* dd, IDirectDrawSurface7* prim, HWND hwnd, HWND coopWnd =
     Settle(3);
 }
 // (Audit L's dialog: after a few timer ticks, whether it's in front and topmost, and which
-// window Wine finds at its middle; then it ends.)
+// window Wine finds at its middle; then, with `nested`, it opens a dialog of its own from
+// `tmpl` that does the same, and ends.)
 struct DialogResult {
     bool front = false, topmost = false;
     HWND at = nullptr, dialog = nullptr;
     int ticks = 0;
+    const DLGTEMPLATE* tmpl = nullptr;
+    struct DialogResult* nested = nullptr;
 };
 INT_PTR CALLBACK DialogProc(HWND d, UINT msg, WPARAM, LPARAM lp) {
     auto* r = reinterpret_cast<DialogResult*>(GetWindowLongPtrA(d, DWLP_USER));
@@ -1199,6 +1202,7 @@ INT_PTR CALLBACK DialogProc(HWND d, UINT msg, WPARAM, LPARAM lp) {
         r->front = GetForegroundWindow() == d;
         r->topmost = (GetWindowLongA(d, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
         r->at = GetAncestor(WindowFromPoint(mid), GA_ROOT);
+        if (r->nested) DialogBoxIndirectParamA(GetModuleHandleA(nullptr), r->tmpl, d, DialogProc, LPARAM(r->nested));
         EndDialog(d, 1);
         return TRUE;
     }
@@ -1389,7 +1393,7 @@ int RunAudit(bool borderless) {
     //    for Claw): over the game's window in Wine's own stacking, where its clicks go. Under
     //    i3 and Openbox, Wine left it below the game's topmost window, and gave its clicks to
     //    the disabled game. (Without a window manager Wine makes it topmost itself: here the
-    //    check only keeps it so.)
+    //    check only keeps it so.) Then a dialog opened from that one, owned by it: the same.
     if (!wine) {
         fprintf(g_out, "SKIP audit L: Wine's stacking, under Wine only\n");
     } else {
@@ -1406,7 +1410,9 @@ int RunAudit(bool borderless) {
         tmpl.t.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | WS_VISIBLE;
         tmpl.t.cx = 160;
         tmpl.t.cy = 120;
-        DialogResult res;
+        DialogResult res, nested;
+        res.tmpl = &tmpl.t;
+        res.nested = &nested;
         DialogBoxIndirectParamA(GetModuleHandleA(nullptr), &tmpl.t, h, DialogProc, reinterpret_cast<LPARAM>(&res));
         if (!res.front)
             fprintf(g_out, "SKIP audit L: the dialog didn't come in front\n");
@@ -1415,6 +1421,14 @@ int RunAudit(bool borderless) {
                   "audit L: a modal dialog owned by the game's window: topmost (%d), the window at its middle the dialog "
                   "(%p, the dialog %p, the game's %p)",
                   res.topmost, static_cast<void*>(res.at), static_cast<void*>(res.dialog), static_cast<void*>(h));
+        // (And one opened from that dialog, owned by it.)
+        if (!nested.front)
+            fprintf(g_out, "SKIP audit L: the nested dialog didn't come in front\n");
+        else
+            CHECK(nested.topmost && nested.at == nested.dialog,
+                  "audit L: a dialog opened from the game's dialog: topmost (%d), the window at its middle the dialog "
+                  "(%p, the dialog %p)",
+                  nested.topmost, static_cast<void*>(nested.at), static_cast<void*>(nested.dialog));
         SetForegroundWindow(h);
         Settle(3);
         Done(dd, prim, h);

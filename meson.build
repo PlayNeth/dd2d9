@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.0.2',
+  version : '2.0.3',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -13,9 +13,12 @@ add_project_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers'
                       '-ffp-contract=off', language : 'cpp')
 # Clang (llvm-mingw) only: mingw-w64's headers declare the COM methods nothrow, which the
 # implementations don't repeat, and aggregate initializers here leave out inner braces. Both
-# are as GCC takes them; neither changes the code.
+# are as GCC takes them; neither changes the code. Clang 21 on (-Wextra): the wrappers'
+# template gives every interface version every method, and the ones an older interface lacks
+# are virtual (STDMETHOD) in a final class without overriding anything, never called through it.
 if cpp.get_id() == 'clang'
   add_project_arguments('-Wno-missing-exception-spec', '-Wno-missing-braces', language : 'cpp')
+  add_project_arguments(cpp.get_supported_arguments('-Wno-unnecessary-virtual-specifier'), language : 'cpp')
 endif
 # The version the log's first line gives: the project's, above.
 add_project_arguments('-DDD2D9_VERSION="' + meson.project_version() + '"', language : 'cpp')
