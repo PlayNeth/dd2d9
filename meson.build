@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.0.1',
+  version : '2.0.2',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -11,6 +11,12 @@ endif
 # pipeline's four-lane code gives exactly the scalar code's answers, operation by operation).
 add_project_arguments('-Wno-unused-parameter', '-Wno-missing-field-initializers', '-msse2', '-mfpmath=sse',
                       '-ffp-contract=off', language : 'cpp')
+# Clang (llvm-mingw) only: mingw-w64's headers declare the COM methods nothrow, which the
+# implementations don't repeat, and aggregate initializers here leave out inner braces. Both
+# are as GCC takes them; neither changes the code.
+if cpp.get_id() == 'clang'
+  add_project_arguments('-Wno-missing-exception-spec', '-Wno-missing-braces', language : 'cpp')
+endif
 # The version the log's first line gives: the project's, above.
 add_project_arguments('-DDD2D9_VERSION="' + meson.project_version() + '"', language : 'cpp')
 

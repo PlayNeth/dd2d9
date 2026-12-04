@@ -108,12 +108,16 @@ void PatchTable(void** table, const int* slots, void* const* hooks, int n, bool 
 // ---- the mouse device's functions
 
 using ReleaseFn = ULONG(WINAPI*)(void*);
-using PropertyFn = HRESULT(WINAPI*)(void*, REFGUID, DIPROPHEADER*);
-using SetPropertyFn = HRESULT(WINAPI*)(void*, REFGUID, const DIPROPHEADER*);
+using PropertyFn = HRESULT(WINAPI*)(void*, const GUID*, DIPROPHEADER*);
+using SetPropertyFn = HRESULT(WINAPI*)(void*, const GUID*, const DIPROPHEADER*);
 using GetDataFn = HRESULT(WINAPI*)(void*, DWORD, DIDEVICEOBJECTDATA*, DWORD*, DWORD);
 using FormatFn = HRESULT(WINAPI*)(void*, const DIDATAFORMAT*);
 
-bool IsBufferSize(REFGUID g) { return reinterpret_cast<uintptr_t>(&g) == 1; }  // DIPROP_BUFFERSIZE
+// A property's REFGUID is a pointer, and DirectInput's own properties are small numbers in its
+// place (DIPROP_BUFFERSIZE is 1): taken as the pointer it is, never as a reference. (Through a
+// reference, Clang may take it as never 1, a GUID's address being aligned: the hooks below then
+// never saw the buffer size, and the buffer stayed the game's small one, with llvm-mingw.)
+bool IsBufferSize(const GUID* g) { return reinterpret_cast<uintptr_t>(g) == 1; }  // DIPROP_BUFFERSIZE
 
 ULONG WINAPI HookRelease(void* self) {
     Lock l;
@@ -128,7 +132,7 @@ ULONG WINAPI HookRelease(void* self) {
     return n;
 }
 
-HRESULT WINAPI HookGetProperty(void* self, REFGUID g, DIPROPHEADER* h) {
+HRESULT WINAPI HookGetProperty(void* self, const GUID* g, DIPROPHEADER* h) {
     Lock l;
     const HRESULT hr = reinterpret_cast<PropertyFn>(Original(self, kGetProperty))(self, g, h);
     Mouse* m = FindMouse(self);
@@ -137,7 +141,7 @@ HRESULT WINAPI HookGetProperty(void* self, REFGUID g, DIPROPHEADER* h) {
     return hr;
 }
 
-HRESULT WINAPI HookSetProperty(void* self, REFGUID g, const DIPROPHEADER* h) {
+HRESULT WINAPI HookSetProperty(void* self, const GUID* g, const DIPROPHEADER* h) {
     Lock l;
     const auto orig = reinterpret_cast<SetPropertyFn>(Original(self, kSetProperty));
     Mouse* m = FindMouse(self);

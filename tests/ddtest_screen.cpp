@@ -509,8 +509,8 @@ int RunWindowed() {
                     seen = c;
                 }
             }
-            CHECK(drawn && ok == 40, "the program's %s into its window stays over the primary (%d of 40, other 0x%06lx)",
-                  how[k], ok, seen);
+            CHECK(drawn && ok == 40, "the program's %s into its window stays over the primary (%d of 40; %d other, the last "
+                  "0x%06lx)", how[k], ok, other, seen);
         }
         SelectObject(mem, old);
         DeleteDC(mem);

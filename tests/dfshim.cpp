@@ -358,6 +358,11 @@ extern "C" __declspec(dllexport) void WINAPI DfshimCounts(void* out) {
     LeaveCriticalSection(&g_cs);
 }
 
+// (d3d9.h declares it without dllexport, which Clang warns of here: the same function, exported.)
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
+#endif
 extern "C" __declspec(dllexport) IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
     using Create = IDirect3D9*(WINAPI*)(UINT);
     static Create create = [] {
@@ -379,3 +384,6 @@ extern "C" __declspec(dllexport) IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
     }
     return d;
 }
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif

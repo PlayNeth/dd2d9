@@ -3,6 +3,19 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.0.2
+- **`mousemerge` works in builds made with Clang (llvm-mingw), as 2.0.1's release is.** The
+  hooks on the DirectInput mouse took the property a game sets as a GUID reference and
+  looked for DIPROP_BUFFERSIZE (1) at its address; Clang may take a reference's address as
+  never 1 (a GUID's address being aligned), so the game's buffer size never reached dd2d9
+  and the buffer wasn't made bigger: a 1000 Hz mouse's moves overflowed a small buffer and
+  were lost (64 one-pixel moves through a buffer of 16 came to 15). The property is taken
+  as the pointer it is. (`ddtest`'s mousemerge checks and the
+  `di8mouse` runs failed only in the Clang build.)
+- The build gives no warnings with Clang either: two Clang-only warnings, about the COM
+  methods' `nothrow` in mingw-w64's headers and about initializers' inner braces, are turned
+  off for Clang in `meson.build`; the test tools' two are fixed.
+
 ## 2.0.1
 - **A dialog of the game's over its fullscreen window takes the mouse under Wine.** Claw's
   custom level menu (CrazyHook's, a modal dialog owned by the game's window) took the
