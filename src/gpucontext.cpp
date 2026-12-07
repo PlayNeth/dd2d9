@@ -272,6 +272,7 @@ bool GpuContext::Impl::BindTargets(bool overwriteColor, bool overwriteZ) {
     GpuSurf* r = EnsureSurf(gpu, dev, rt->buf, false);
     if (!r) return false;
     rt->buf->softDrawn = software;
+    rt->buf->gpu2d = false;  // (Direct3D's from here: its unused bits as a device leaves them)
     r->SetPalette(rt);
     if (rt->buf->gpuStale) {
         if (overwriteColor) rt->buf->gpuStale = false;

@@ -264,6 +264,40 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
             else if (x < n.lo || x > n.hi) ok = false;
             else *n.field = int(x);
         }
+    } else if (key == "inputdevices") {
+        int on;
+        if (v == "all") g_config.inputDevices = 0;
+        else if (v == "controllers") g_config.inputDevices = 1;
+        else if (v == "keyboardmouse" || v == "nocontrollers") g_config.inputDevices = 2;
+        else if (ParseBool(v, &on) && !on) g_config.inputDevices = -1;
+        else ok = false;
+    } else if (key == "modes") {
+        // all, classic, or sizes as 640x480,800x600 (commas or spaces between; at most 24).
+        if (v == "all" || v == "auto") g_config.modes = 0;
+        else if (v == "classic") g_config.modes = 1;
+        else {
+            int n = 0, sizes[24][2];  // (the list replaced only by a whole good one)
+            const char* c = v.c_str();
+            while (ok) {
+                while (*c == ',' || *c == ' ' || *c == ';') c++;
+                if (!*c) break;
+                char* end = nullptr;
+                const long w = strtol(c, &end, 10);
+                if (end == c || (*end != 'x' && *end != '*')) ok = false;
+                const char* hs = end + 1;
+                const long h = ok ? strtol(hs, &end, 10) : 0;
+                if (ok && (end == hs || w < 1 || h < 1 || w > 16384 || h > 16384 || n == 24)) ok = false;
+                if (!ok) break;
+                sizes[n][0] = int(w), sizes[n][1] = int(h);
+                n++;
+                c = end;
+            }
+            if (ok && !n) ok = false;
+            if (ok) {
+                g_config.modes = 2, g_config.modeCount = n;
+                memcpy(g_config.modeList, sizes, sizeof(sizes[0]) * size_t(n));
+            }
+        }
     } else if (key == "desktopbpp" || key == "desktopdepth") {
         // Games that check the desktop is 16-bit before switching to their own mode (Moto
         // Racer: GetDisplayMode before SetCooperativeLevel, "16 bit screen mode required"), or

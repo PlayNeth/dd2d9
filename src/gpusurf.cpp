@@ -270,7 +270,7 @@ static bool RowAsReadBack(const Buffer* b, const uint8_t* sys, const uint8_t* cp
     uint32_t andMask = ~0u, orMask = 0;  // what RowFromGpu does to each 32 bits (two pixels of 16)
     if (bytes == 2 && used && used != 0xFFFF) andMask = used | (used << 16);
     else if (bytes == 4 && used && used != 0xFFFFFFFF) {
-        if (b->softDrawn) andMask = used;
+        if (b->softDrawn || b->gpu2d) andMask = used;
         else orMask = ~used;
     }
     size_t at = size_t(x0) * bytes;
@@ -465,15 +465,23 @@ struct SpriteBatch {
     unsigned srcSerial = 0;        // its Buffer's cpuSerial when queued
     bool keyed = false;
     bool fill = false;     // colour fills: XYZRHW + DIFFUSE (no texture), else XYZRHW + TEX1
-    std::vector<float> v;  // six vertices a quad
+    // Six vertices a quad, as the 32 bits of each float (a fill's colour among them: copied
+    // as a float, a colour that reads as a signalling NaN could come out changed).
+    std::vector<uint32_t> v;
     // Stretched blits (GpuStretch, drawn at once): the column and row maps (R32F, dynamic,
     // `mapW` wide), the shader; kept until the device's resources go (DiscardSprites).
     IDirect3DTexture9* map[2] = {};
     UINT mapW[2] = {};
     IDirect3DPixelShader9* ps = nullptr;
-    bool psFailed = false;
+    bool psFailed = false;  // (or a map couldn't be made: not tried again on this device)
     std::vector<int> xs, ys;
 };
+
+uint32_t Bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
 
 // GpuSprite on this thread: its own Gpu::Lock leaves the queue as it is.
 thread_local bool t_spriteHold = false;
@@ -520,7 +528,7 @@ void FlushSprites(Gpu& g) {
                 pass.State(D3DRS_ALPHAREF, 0);
                 pass.State(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
             }
-            pass.DrawUP(D3DPT_TRIANGLELIST, UINT(b.v.size() / (3 * floats)), b.v.data(), floats * sizeof(float));
+            pass.DrawUP(D3DPT_TRIANGLELIST, UINT(b.v.size() / (3 * floats)), b.v.data(), floats * sizeof(uint32_t));
         }
         dev->SetRenderState(D3DRS_ALPHAREF, ref);
         dev->SetRenderState(D3DRS_ALPHAFUNC, func);
@@ -617,6 +625,10 @@ static bool DrawStretched(Gpu& gpu, IDirect3DDevice9* dev, GpuSurf* dg, IDirect3
         while (w < need[i]) w *= 2;
         if (FAILED(dev->CreateTexture(w, 1, 1, D3DUSAGE_DYNAMIC, D3DFMT_R32F, D3DPOOL_DEFAULT, &b.map[i], nullptr))) {
             b.map[i] = nullptr;
+            b.mapW[i] = 0;
+            b.ps->Release();  // (no R32F textures here: every such blit the CPU's from now)
+            b.ps = nullptr;
+            b.psFailed = true;
             return false;
         }
         b.mapW[i] = w;
@@ -761,8 +773,10 @@ bool GpuSprite(Surface* dst, const RECT& d, Surface* src, const RECT& s, const s
                     y1 = float(c.bottom) - 0.5f;
         const float u0 = float(s.left + (c.left - d.left)) * iw, v0 = float(s.top + (c.top - d.top)) * ih;
         const float u1 = float(s.left + (c.right - d.left)) * iw, v1 = float(s.top + (c.bottom - d.top)) * ih;
-        const float q[6][6] = {{x0, y0, 0, 1, u0, v0}, {x1, y0, 0, 1, u1, v0}, {x0, y1, 0, 1, u0, v1},
-                               {x0, y1, 0, 1, u0, v1}, {x1, y0, 0, 1, u1, v0}, {x1, y1, 0, 1, u1, v1}};
+        const uint32_t X0 = Bits(x0), Y0 = Bits(y0), X1 = Bits(x1), Y1 = Bits(y1), Z = Bits(0.0f), W = Bits(1.0f);
+        const uint32_t U0 = Bits(u0), V0 = Bits(v0), U1 = Bits(u1), V1 = Bits(v1);
+        const uint32_t q[6][6] = {{X0, Y0, Z, W, U0, V0}, {X1, Y0, Z, W, U1, V0}, {X0, Y1, Z, W, U0, V1},
+                                  {X0, Y1, Z, W, U0, V1}, {X1, Y0, Z, W, U1, V0}, {X1, Y1, Z, W, U1, V1}};
         bt.v.insert(bt.v.end(), &q[0][0], &q[0][0] + 36);
         if (dg->ms) dg->MsStale(c);
     }
@@ -817,8 +831,6 @@ bool GpuColorFill(Surface* dst, const std::vector<RECT>& clips, DWORD value) {
     // Quads of the colour, queued as the sprites are (one draw for a run of them; ColorFill
     // would be a call each).
     const D3DCOLOR c = PixelToARGB(f, value & f.ValueMask(), nullptr);
-    float cf;
-    memcpy(&cf, &c, 4);
     if (!gpu.spritesPending) {
         bt.rt = dg->surf;
         bt.rt->AddRef();
@@ -828,8 +840,9 @@ bool GpuColorFill(Surface* dst, const std::vector<RECT>& clips, DWORD value) {
     for (const RECT& r : clips) {
         const float x0 = float(r.left) - 0.5f, y0 = float(r.top) - 0.5f, x1 = float(r.right) - 0.5f,
                     y1 = float(r.bottom) - 0.5f;
-        const float q[6][5] = {{x0, y0, 0, 1, cf}, {x1, y0, 0, 1, cf}, {x0, y1, 0, 1, cf},
-                               {x0, y1, 0, 1, cf}, {x1, y0, 0, 1, cf}, {x1, y1, 0, 1, cf}};
+        const uint32_t X0 = Bits(x0), Y0 = Bits(y0), X1 = Bits(x1), Y1 = Bits(y1), Z = Bits(0.0f), W = Bits(1.0f);
+        const uint32_t q[6][5] = {{X0, Y0, Z, W, c}, {X1, Y0, Z, W, c}, {X0, Y1, Z, W, c},
+                                  {X0, Y1, Z, W, c}, {X1, Y0, Z, W, c}, {X1, Y1, Z, W, c}};
         bt.v.insert(bt.v.end(), &q[0][0], &q[0][0] + 30);
         if (dg->ms) dg->MsStale(r);
     }

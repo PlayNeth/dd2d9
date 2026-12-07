@@ -114,6 +114,7 @@ int RunLargeTarget();
 int RunMesh();
 int RunTexOps();
 int RunGpu2d();
+int RunModes(const char* cmd);
 int RunPalTarget();
 int RunDrawnPrimary(DWORD bpp);
 int RunFormats();

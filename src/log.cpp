@@ -6,6 +6,7 @@
 #include <share.h>
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 
@@ -189,6 +190,13 @@ void LogInit() {
     Log(1, "settings: gpumesh=%s gpuexec=%s gpulights=%s gputl=%s gpureadback=%s gpups=%s gpu2d=%s", oo(g_config.gpuMesh),
         oo(g_config.gpuExec), oo(g_config.gpuLights), oo(g_config.gpuTl), oo(g_config.gpuReadback), oo(g_config.gpuPs),
         oo(g_config.gpu2d));
+    {
+        std::string modes = g_config.modes == 0 ? "all" : g_config.modes == 1 ? "classic" : "";
+        for (int i = 0; g_config.modes == 2 && i < g_config.modeCount; i++)
+            modes += (i ? "," : "") + std::to_string(g_config.modeList[i][0]) + "x" + std::to_string(g_config.modeList[i][1]);
+        static const char* const kInput[] = {"off", "all", "controllers", "keyboardmouse"};
+        Log(1, "settings: modes=%s inputdevices=%s", modes.c_str(), kInput[g_config.inputDevices + 1]);
+    }
     if (g_config.drawTrace) Log(1, "settings: drawtrace=on (a frame's Direct3D draws logged every 600 scenes: a large log)");
     if (LoadedBehindWrapper()) Log(1, "loaded behind a wrapper (as %s)", Utf8(BaseName(g_dllPath)).c_str());
     FindLoaderLock();
@@ -348,7 +356,9 @@ void TakeModules(bool tryLock) {
     for (const LIST_ENTRY* e = head ? head->Flink : nullptr; e && e != head && g_moduleCount < kMaxModules &&
                                                             steps < 4 * kMaxModules;
          e = e->Flink, steps++) {
-        const auto* d = CONTAINING_RECORD(e, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
+        // (CONTAINING_RECORD without its member access through a null pointer.)
+        const auto* d = reinterpret_cast<const LDR_DATA_TABLE_ENTRY*>(reinterpret_cast<const BYTE*>(e) -
+                                                                      offsetof(LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks));
         if (check && !Readable(d, sizeof *d)) break;
         if (d->DllBase) AddModule(static_cast<const BYTE*>(d->DllBase), d->FullDllName, check);
     }

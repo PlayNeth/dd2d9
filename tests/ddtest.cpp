@@ -489,6 +489,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     else if (strstr(cmd, "mesh")) r = RunMesh();
     else if (strstr(cmd, "texops")) r = RunTexOps();
     else if (strstr(cmd, "gpu2d")) r = RunGpu2d();
+    else if (strstr(cmd, "modes")) r = RunModes(cmd);
     else if (strstr(cmd, "mouse")) r = RunMouse() | RunNoWindowChanges();
     else if (strstr(cmd, "audit")) r = RunAudit(strstr(cmd, "borderless") != nullptr);
     else if (strstr(cmd, "overlay"))

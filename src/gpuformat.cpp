@@ -63,7 +63,9 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
         // hardware driver (VMware's) leave it; the GPU's copy has it set. X8R8G8B8's byte:
         // clear after a software device (XP's RGB device), set after a hardware one
         // (VMware's driver). Set here, not left as the GPU's copy has it: most drivers hand
-        // it back set, DXVK hands back the alpha that was drawn or cleared into it.
+        // it back set, DXVK hands back the alpha that was drawn or cleared into it. Clear
+        // too in a flip chain gpu2d keeps on the GPU (DirectDraw's own drawing, no Direct3D):
+        // the CPU's blits and fills would have left it as their sources have it, clear.
         const DWORD used = b->fmt.r | b->fmt.g | b->fmt.b | b->fmt.a;
         if (bytes == 2 && used && used != 0xFFFF) {
             const auto* s16 = reinterpret_cast<const uint16_t*>(src);
@@ -72,7 +74,7 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
         } else if (bytes == 4 && used && used != 0xFFFFFFFF) {
             const auto* s32 = reinterpret_cast<const uint32_t*>(src);
             auto* d32 = reinterpret_cast<uint32_t*>(dst);
-            if (b->softDrawn) {
+            if (b->softDrawn || b->gpu2d) {
                 for (int x = 0; x < w; x++) d32[x] = s32[x] & used;
             } else {
                 for (int x = 0; x < w; x++) d32[x] = s32[x] | ~used;

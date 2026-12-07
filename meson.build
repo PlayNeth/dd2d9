@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.0.3',
+  version : '2.1.0',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -59,7 +59,7 @@ shared_library('winmm', 'loader/winmm.cpp', 'loader/stubs.cpp',
 
 # Test program; links against the system ddraw.dll import library, so it runs
 # with whichever ddraw.dll sits next to it.
-executable('ddtest', 'tests/ddtest.cpp', 'tests/ddtest_unit.cpp', 'tests/ddtest_screen.cpp', 'tests/ddtest_d3d.cpp', 'tests/ddtest_mesh.cpp', 'tests/ddtest_texops.cpp', 'tests/ddtest_gpu2d.cpp',
+executable('ddtest', 'tests/ddtest.cpp', 'tests/ddtest_unit.cpp', 'tests/ddtest_screen.cpp', 'tests/ddtest_d3d.cpp', 'tests/ddtest_mesh.cpp', 'tests/ddtest_texops.cpp', 'tests/ddtest_gpu2d.cpp', 'tests/ddtest_modes.cpp',
   'tests/ddtest_surfaces.cpp', 'tests/ddtest_fuzz.cpp', 'tests/ddtest_mouse.cpp', 'tests/ddtest_overlay.cpp',
   'tests/ddtest_window.cpp', 'tests/ddtest_measured.cpp', 'tests/ddtest_input8.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),

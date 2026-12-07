@@ -118,6 +118,15 @@ run di8mouse         'log=1'              b   di8mouse.txt di8mouse.exe auto
 run di8mouse-7       'log=1'              b   di8mouse.txt di8mouse.exe auto 7
 run di8mouse-com     'log=1'              b   di8mouse.txt di8mouse.exe auto com
 run di8mouse-7-com   'log=1'              b   di8mouse.txt di8mouse.exe auto 7 com
+run modes            'log=1'              b   ddtest.txt   ddtest.exe modes
+run modes-classic    'modes=classic'      b   ddtest.txt   ddtest.exe modes classic
+run modes-list       'modes=640x480,1024x768,800x600' b ddtest.txt ddtest.exe modes list
+run dilist           'log=1'              b   di8mouse.txt di8mouse.exe list
+run dilist-7         'log=1'              b   di8mouse.txt di8mouse.exe list 7
+run dilist-7-com     'log=1'              b   di8mouse.txt di8mouse.exe list 7 com
+run dilist-off       'inputdevices=off'   b   di8mouse.txt di8mouse.exe list
+run dilist-km        'inputdevices=keyboardmouse' b di8mouse.txt di8mouse.exe list km
+run dilist-km-7      'inputdevices=keyboardmouse' b di8mouse.txt di8mouse.exe list 7 km
 for SHIM in df nodepth nops clip; do
     run $SHIM-default 'log=1' b ddtest.txt   ddtest.exe
     run $SHIM-d3d7-16 'log=1' b d3d7test.txt d3d7test.exe 640 480 16

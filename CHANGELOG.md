@@ -3,6 +3,40 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.1.0
+- **New option `modes`: the display sizes a game is offered.** `all` (the default, as
+  before): the classic sizes that fit the screen and every size the monitor offers;
+  `classic`: the classic ones alone; or a list, `modes=640x480,800x600,1024x768`, given in
+  that order whatever the screen's size. For games that can't take a long list or pick a
+  size they can't draw at. `SetDisplayMode` takes any size either way.
+- **New option `inputdevices`: DirectInput's list of devices as the game is given it**
+  (`EnumDevices`, DirectInput 1-8).
+  - `all` (the default): the list is kept for 2 seconds and given again when the game asks
+    again with the same arguments. Need for Speed: Porsche Unleashed asks over and over
+    while it runs, and DirectInput looks at every device each time (under Wine, every HID
+    device on the machine): a hitch each time. Here, under Wine, a second call takes 0.009 ms
+    in place of 2 to 6; the game's hitching is gone with it on the user's machine. A
+    controller plugged in shows up 2 seconds later at most.
+  - `controllers`: the same, with only keyboards, mice and game controllers listed: the
+    kinds DirectInput calls device, device control, screen pointer, remote and supplemental,
+    which a game can take for a joystick, are hidden.
+  - `keyboardmouse`: no game controllers either.
+  - `off`: DirectInput's own list, asked every time, as before.
+- **A 32-bit flip chain `gpu2d` keeps on the GPU reads back with its unused byte clear**, as
+  the CPU's blits and fills leave it from sources that have it clear; it came back set. A
+  game that compares whole pixels it locks (black as 0) saw none equal.
+- **dd2d9's own passes are drawn with dithering off.** A Direct3D game's `DITHERENABLE`
+  stayed set for the sprites and fills `gpu2d` draws, the presenter's passes and the copies
+  between surfaces, which carry pixels over as they are.
+- A colour fill `gpu2d` queues is held as its colour's 32 bits, not as a float (a colour of
+  alpha 255 and red below 128 reads as a signalling NaN, which a copy through the x87
+  registers changes).
+- `gpu2d`'s stretched blits: a Direct3D 9 without R32F textures is asked for them once, not
+  at every such blit.
+- `ddtest modes` (run with each setting) and `di8mouse list` (DirectInput 7 and 8, made
+  directly and through COM, with each setting): the lists a game is given.
+- The log's settings lines give `modes` and `inputdevices`.
+
 ## 2.0.3
 - **A dialog opened from one of the game's dialogs takes the mouse under Wine too.** 2.0.1
   made a dialog owned by the game's window topmost when it came in front (Claw's custom level

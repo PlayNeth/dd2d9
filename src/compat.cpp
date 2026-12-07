@@ -881,8 +881,10 @@ void InstallCompatHooks(bool inLoaderLock) {
     g_tables[12] = {kPaintHooks, kPaintHookCount, true};
     g_tables[13] = {videoHooks, video, true};
     g_tables[15] = {kExitHooks, sizeof(kExitHooks) / sizeof(kExitHooks[0]), LogLevel() >= 1};
-    if (g_config.mouseMerge) MouseMergeInit();
-    g_tables[16] = {kMouseMergeHooks, kMouseMergeHookCount, g_config.mouseMerge};
+    // (DirectInput's objects: the mouse's merged moves, the list of devices kept or filtered.)
+    const bool dinput = g_config.mouseMerge || g_config.inputDevices >= 0;
+    if (dinput) MouseMergeInit();
+    g_tables[16] = {kMouseMergeHooks, kMouseMergeHookCount, dinput};
     // The tables switched on, and GetProcAddress with them, patched together (the modules
     // listed once): made once, the setting fixed for the process.
     static std::vector<ImportHook> all;

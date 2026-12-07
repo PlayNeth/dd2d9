@@ -335,7 +335,8 @@ int Compare(IDirectDrawSurface7* s, Frame& m, int* fx, int* fy) {
     ld.dwSize = sizeof(ld);
     if (FAILED(s->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) return -1;
     int wrong = 0;
-    const DWORD mask = m.bpp == 16 ? 0xFFFF : 0xFFFFFF;
+    // (All 32 bits: the byte no channel has comes clear, as the sources and fills here have it.)
+    const DWORD mask = m.bpp == 16 ? 0xFFFF : 0xFFFFFFFF;
     for (int y = 0; y < kFh; y++)
         for (int x = 0; x < kFw; x++) {
             const BYTE* row = static_cast<const BYTE*>(ld.lpSurface) + y * ld.lPitch;

@@ -15,6 +15,19 @@
 // same kind share: they pass straight through. DirectInput 1-7 (dinput.dll) and 8
 // (dinput8.dll: the same places in its tables, entries of 20 bytes for 16), and either made
 // through COM: the game's CoCreateInstance of CLSID_DirectInput or CLSID_DirectInput8.
+//
+// The same hooks carry inputdevices=, in IDirectInput's EnumDevices (DirectInput 1-8):
+// - all (the default): the list of devices a game was given is kept 2 s and given again when
+//   it asks again with the same arguments. Need for Speed: Porsche Unleashed asks again and
+//   again while it runs, and each time DirectInput looks at every device anew (under Wine,
+//   every HID device on the machine): a hitch each time. As dxwrapper's
+//   DeviceLookupCacheTime. A controller plugged in shows up when the kept list is that old.
+// - controllers: kept likewise, and only keyboards, mice and game controllers are listed (the
+//   kinds DirectInput calls "device", "device control", "screen pointer", "remote" and
+//   "supplemental" hidden: headsets, RGB controllers, sensors a game can take for a
+//   joystick); keyboardmouse: no game controllers either. A device a game isn't shown it
+//   doesn't open (one that opens GUID_Joystick unasked still can).
+// - off: DirectInput's own list, asked every time.
 #define DIRECTINPUT_VERSION 0x0700
 #include <dinput.h>
 
@@ -22,6 +35,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace dd2d9 {
@@ -32,14 +46,15 @@ namespace {
 enum { kRelease = 2, kGetProperty = 5, kSetProperty = 6, kGetDeviceData = 10, kSetDataFormat = 11, kSlots = 12 };
 // IDirectInput(2, 7, 8)A/W; CreateDeviceEx is IDirectInput7's alone (IDirectInput8 has
 // another function there).
-enum { kCreateDevice = 3, kCreateDeviceEx = 9 };
+enum { kCreateDevice = 3, kEnumDevices = 4, kCreateDeviceEx = 9 };
 
+const DWORD kListKeptMs = 2000;  // inputdevices=: how long a list of devices is given again
 const DWORD kMinBuffer = 128;  // DirectInput's own buffer at least this many entries
 
 struct PatchedTable {  // a function table patched, and its functions before
     void** table;
     void* orig[kSlots];
-    bool eight;  // an IDirectInput8's (for the log)
+    bool eight;  // an IDirectInput8's (for the log, and its device types)
 };
 
 struct Mouse {
@@ -321,7 +336,7 @@ HRESULT WINAPI HookCreateDevice(void* self, REFGUID g, IUnknown** out, IUnknown*
             if (t.table == *static_cast<void***>(self)) eight = t.eight;
     }
     const HRESULT hr = orig(self, g, out, outer);
-    if (SUCCEEDED(hr) && out && *out && IsMouse(g)) AddMouse(*out, eight);
+    if (SUCCEEDED(hr) && out && *out && g_config.mouseMerge && IsMouse(g)) AddMouse(*out, eight);
     return hr;
 }
 
@@ -332,8 +347,124 @@ HRESULT WINAPI HookCreateDeviceEx(void* self, REFGUID g, REFIID riid, void** out
         orig = reinterpret_cast<CreateDeviceExFn>(Original(self, kCreateDeviceEx));
     }
     const HRESULT hr = orig(self, g, riid, out, outer);
-    if (SUCCEEDED(hr) && out && *out && IsMouse(g)) AddMouse(static_cast<IUnknown*>(*out), false);
+    if (SUCCEEDED(hr) && out && *out && g_config.mouseMerge && IsMouse(g)) AddMouse(static_cast<IUnknown*>(*out), false);
     return hr;
+}
+
+// ---- EnumDevices: the list kept and filtered (inputdevices=)
+
+using EnumCallback = BOOL(WINAPI*)(const void*, void*);
+using EnumDevicesFn = HRESULT(WINAPI*)(void*, DWORD, EnumCallback, void*, DWORD);
+
+struct DeviceList {  // what one EnumDevices call listed
+    void** table;    // the interface's table (A or W, DirectInput 1-7 or 8)
+    DWORD devType, flags;
+    DWORD at;        // GetTickCount when it was asked
+    HRESULT hr;
+    std::vector<std::vector<BYTE>> items;  // each DIDEVICEINSTANCE as it was given
+};
+std::vector<DeviceList>* g_lists;  // (g_cs)
+
+// A DIDEVICEINSTANCE's type (A and W alike up to there): shown under inputdevices=?
+bool DeviceShown(const BYTE* inst, bool eight) {
+    if (g_config.inputDevices <= 0) return true;
+    DWORD type;
+    memcpy(&type, inst + 36, 4);
+    type &= 0xFF;
+    // DirectInput 8: 0x12 mouse, 0x13 keyboard, 0x14-0x18 joystick, gamepad, driving, flight,
+    // first person. DirectInput 1-7: 2 mouse, 3 keyboard, 4 joystick.
+    const bool keyMouse = eight ? type == 0x12 || type == 0x13 : type == 2 || type == 3;
+    const bool controller = eight ? type >= 0x14 && type <= 0x18 : type == 4;
+    return keyMouse || (controller && g_config.inputDevices == 1);
+}
+
+struct Collecting {
+    DeviceList* list;
+    bool eight;
+    int hidden;
+    bool failed;  // out of memory: the list not kept
+};
+
+BOOL WINAPI CollectDevice(const void* inst, void* ref) {
+    auto* c = static_cast<Collecting*>(ref);
+    DWORD size;
+    memcpy(&size, inst, 4);
+    if (size < 40 || size > 4096) return DIENUM_CONTINUE;  // (not a DIDEVICEINSTANCE of any version)
+    const BYTE* b = static_cast<const BYTE*>(inst);
+    if (!DeviceShown(b, c->eight)) {
+        c->hidden++;
+        return DIENUM_CONTINUE;
+    }
+    try {
+        c->list->items.emplace_back(b, b + size);
+    } catch (const std::bad_alloc&) {
+        c->failed = true;
+        return DIENUM_STOP;
+    }
+    return DIENUM_CONTINUE;
+}
+
+HRESULT WINAPI HookEnumDevices(void* self, DWORD devType, EnumCallback cb, void* ref, DWORD flags) {
+    EnumDevicesFn orig;
+    void** const table = *static_cast<void***>(self);
+    bool eight = false;
+    DeviceList list{table, devType, flags, 0, DI_OK, {}};
+    bool kept = false;
+    const DWORD now = GetTickCount();
+    {
+        Lock l;
+        orig = reinterpret_cast<EnumDevicesFn>(Original(self, kEnumDevices));
+        for (const PatchedTable& t : *g_tables)
+            if (t.table == table) eight = t.eight;
+        if (cb && g_lists) {
+            for (const DeviceList& d : *g_lists)
+                if (d.table == table && d.devType == devType && d.flags == flags &&
+                    now - d.at < kListKeptMs) {
+                    try {
+                        list = d;
+                        kept = true;
+                    } catch (const std::bad_alloc&) {
+                    }
+                    break;
+                }
+        }
+    }
+    if (!cb || !orig) return orig ? orig(self, devType, cb, ref, flags) : E_FAIL;  // (DirectInput's own answer)
+    if (kept) {
+        static bool logged;  // (a benign race: logged once or twice)
+        if (!logged) {
+            logged = true;
+            DD2D9_LOG("inputdevices: the game asks for DirectInput's devices again within 2 s: given the list of "
+                      "before (%u devices)", unsigned(list.items.size()));
+        }
+    } else {
+        Collecting c{&list, eight, 0, false};
+        list.hr = orig(self, devType, CollectDevice, &c, flags);
+        if (c.failed) return orig(self, devType, cb, ref, flags);  // (unfiltered, as without dd2d9)
+        list.at = GetTickCount();
+        if (c.hidden) {
+            static int loggedHidden = -1;
+            if (loggedHidden != c.hidden) {
+                loggedHidden = c.hidden;
+                DD2D9_LOG("inputdevices: %d of DirectInput's devices not listed to the game (%s)", c.hidden,
+                          g_config.inputDevices == 2 ? "all but keyboards and mice" : "not keyboards, mice or game controllers");
+            }
+        }
+        if (SUCCEEDED(list.hr)) {
+            Lock l;
+            try {
+                if (!g_lists) g_lists = new std::vector<DeviceList>;
+                bool found = false;
+                for (DeviceList& d : *g_lists)
+                    if (d.table == table && d.devType == devType && d.flags == flags) d = list, found = true;
+                if (!found && g_lists->size() < 32) g_lists->push_back(list);
+            } catch (const std::bad_alloc&) {
+            }
+        }
+    }
+    for (const auto& item : list.items)
+        if (cb(item.data(), ref) == DIENUM_STOP) break;
+    return list.hr;
 }
 
 void PatchDirectInput(IUnknown* di) {
@@ -346,8 +477,15 @@ void PatchDirectInput(IUnknown* di) {
                                   {&IID_IDirectInputA, false, false},  {&IID_IDirectInputW, false, false},
                                   {&IID_IDirectInput2A, false, false}, {&IID_IDirectInput2W, false, false},
                                   {&IID_IDirectInput7A, true, false},  {&IID_IDirectInput7W, true, false}};
-    static const int kSlotsAll[] = {kCreateDevice, kCreateDeviceEx};
-    static void* const kHooksAll[] = {reinterpret_cast<void*>(HookCreateDevice), reinterpret_cast<void*>(HookCreateDeviceEx)};
+    // (CreateDevice first: PatchTable knows a table as patched by it. EnumDevices not with
+    // inputdevices=off.)
+    const bool lists = g_config.inputDevices >= 0;
+    int slots[3], n = 0;
+    void* hooks[3];
+    slots[n] = kCreateDevice, hooks[n++] = reinterpret_cast<void*>(HookCreateDevice);
+    if (lists) slots[n] = kEnumDevices, hooks[n++] = reinterpret_cast<void*>(HookEnumDevices);
+    const int common = n;
+    slots[n] = kCreateDeviceEx, hooks[n++] = reinterpret_cast<void*>(HookCreateDeviceEx);
     Lock l;
     bool isEight = false;
     for (const Kind& k : kKinds) {
@@ -357,7 +495,7 @@ void PatchDirectInput(IUnknown* di) {
         IUnknown* i = nullptr;
         if (FAILED(di->QueryInterface(*k.iid, reinterpret_cast<void**>(&i))) || !i) continue;
         if (k.eight) isEight = true;
-        PatchTable(*reinterpret_cast<void***>(i), kSlotsAll, kHooksAll, k.seven ? 2 : 1, k.eight);
+        PatchTable(*reinterpret_cast<void***>(i), slots, hooks, k.seven ? n : common, k.eight);
         i->Release();
     }
 }
@@ -431,8 +569,8 @@ void MouseMergeInit() {
 void MouseMergeRestore() {
     if (!g_init) return;
     Lock l;
-    static const int kAll[] = {kRelease, kCreateDevice, kGetProperty, kSetProperty, kCreateDeviceEx, kGetDeviceData,
-                               kSetDataFormat};
+    static const int kAll[] = {kRelease, kCreateDevice, kEnumDevices, kGetProperty, kSetProperty, kCreateDeviceEx,
+                               kGetDeviceData, kSetDataFormat};
     for (const PatchedTable& t : *g_tables)
         for (int s : kAll) {
             if (!t.orig[s]) continue;

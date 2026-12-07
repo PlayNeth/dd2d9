@@ -146,6 +146,15 @@ flipcopy=auto
 ; Also what GDI (GetDeviceCaps) and EnumDisplaySettings report, for games that check there:
 ; the game's own display mode's depth while it has one, else this.
 desktopbpp=32
+
+; The display sizes the game is offered (EnumDisplayModes):
+;   all       (default) the classic ones, 320x200 to 1920x1080, that fit the screen, and
+;             every size the monitor offers
+;   classic   the classic ones alone
+;   a list    exactly these, in this order: modes=640x480,800x600,1024x768 (at most 24)
+; For games that can't take a long list (their table overflows, or their menu shows only the
+; first few), or that pick a size they can't draw at. The game can still set any size.
+modes=all
 ; A Lock of part of a surface counts as a change to all of it: off (default) or on. For a
 ; game that locks a small rectangle and writes outside it (XP let it): with antialiasing or
 ; Direct3D drawing into that surface, or on the screen, those writes would be left out.
@@ -196,6 +205,18 @@ gdifullscreen=auto
 ; holding all of their distance, in order with the buttons, and DirectInput's buffer is made
 ; 128 entries or more. off: as DirectInput gives them.
 mousemerge=on
+
+; DirectInput's list of devices, as the game is given it:
+;   all            (default) every device; the list is kept for 2 seconds and given again
+;                  when the game asks again. Some games ask over and over while they run
+;                  (Need for Speed: Porsche Unleashed), and each time DirectInput looks at
+;                  every device on the machine: a hitch each time.
+;   controllers    the same, with only keyboards, mice and game controllers listed: other
+;                  devices (headsets, RGB controllers, sensors) that a game can take for a
+;                  joystick are hidden
+;   keyboardmouse  no game controllers either
+;   off            DirectInput's own list, asked every time
+inputdevices=all
 
 ; Work done on the GPU instead of the CPU, each on (default) or off (as before: 1.11 did it so,
 ; 1.12 for gpups and 1.13 for gpu2d):

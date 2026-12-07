@@ -48,15 +48,23 @@ HRESULT DDraw::GetDisplayMode(void* desc, int version) {
 
 // The display sizes offered: the classic modes plus whatever the monitor offers. A
 // classic mode the monitor lacks still works: it falls back to a scaled borderless window.
+// modes=classic: the classic ones alone (no larger than the screen); modes=<sizes>: those,
+// in the order given, whatever the screen's size. For games that can't take a long list (a
+// table of theirs overflows, or their menu shows the first few), or pick a size they can't
+// draw at. SetDisplayMode takes any size either way.
 static std::vector<SIZE> ModeSizes() {
     static const SIZE kSizes[] = {{320, 200}, {320, 240}, {400, 300}, {512, 384}, {640, 400}, {640, 480},
                                   {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 960},
                                   {1280, 1024}, {1600, 1200}, {1920, 1080}};
     std::vector<SIZE> sizes;
+    if (g_config.modes == 2) {
+        for (int i = 0; i < g_config.modeCount; i++) sizes.push_back({g_config.modeList[i][0], g_config.modeList[i][1]});
+        return sizes;
+    }
     LONG maxW = GetSystemMetrics(SM_CXSCREEN), maxH = GetSystemMetrics(SM_CYSCREEN);
     DEVMODEW dm = {};
     dm.dmSize = sizeof(dm);
-    for (DWORD i = 0; EnumDisplaySettingsW(nullptr, i, &dm); i++) {
+    for (DWORD i = 0; g_config.modes == 0 && EnumDisplaySettingsW(nullptr, i, &dm); i++) {
         SIZE s = {LONG(dm.dmPelsWidth), LONG(dm.dmPelsHeight)};
         if (s.cx < 320 || s.cy < 200) continue;
         maxW = std::max(maxW, s.cx);
@@ -65,7 +73,7 @@ static std::vector<SIZE> ModeSizes() {
     }
     for (const SIZE& s : kSizes)
         if (s.cx <= maxW && s.cy <= maxH) sizes.push_back(s);
-    sizes.push_back({GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)});
+    if (g_config.modes == 0) sizes.push_back({GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)});
     std::sort(sizes.begin(), sizes.end(),
               [](const SIZE& a, const SIZE& b) { return a.cx != b.cx ? a.cx < b.cx : a.cy < b.cy; });
     sizes.erase(std::unique(sizes.begin(), sizes.end(),

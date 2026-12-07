@@ -26,7 +26,9 @@ QuadPass::QuadPass(Gpu& gpu, IDirect3DDevice9* d, IDirect3DPixelShader9* ps, DWO
                            {D3DRS_FOGENABLE, FALSE},      {D3DRS_STENCILENABLE, FALSE},     {D3DRS_SCISSORTESTENABLE, FALSE},
                            {D3DRS_COLORWRITEENABLE, 0xF}, {D3DRS_FILLMODE, D3DFILL_SOLID},  {D3DRS_SRGBWRITEENABLE, FALSE},
                            {D3DRS_CLIPPLANEENABLE, 0},    {D3DRS_WRAP0, 0},                 {D3DRS_SPECULARENABLE, FALSE},
-                           {D3DRS_TEXTUREFACTOR, 0xFFFFFFFF}, {D3DRS_DEPTHBIAS, 0},         {D3DRS_SLOPESCALEDEPTHBIAS, 0}};
+                           {D3DRS_TEXTUREFACTOR, 0xFFFFFFFF}, {D3DRS_DEPTHBIAS, 0},         {D3DRS_SLOPESCALEDEPTHBIAS, 0},
+                           // (the game's DITHERENABLE is for its own drawing: a pass copies pixels as they are)
+                           {D3DRS_DITHERENABLE, FALSE}};
     for (const auto& r : rs) d->SetRenderState(D3DRENDERSTATETYPE(r[0]), r[1]);
 }
 

@@ -71,6 +71,70 @@ void Pump() {
 
 }  // namespace
 
+// di8mouse list [7] [com] [km]: DirectInput's EnumDevices as a game calls it, with dd2d9's
+// inputdevices= at work or off (the same checks hold either way): every device
+// listed twice running, the same ones in the same order; a callback that stops after the first
+// is called once, both times; each device asked for by kind is of that kind; `km` (run with
+// inputdevices=keyboardmouse): nothing but keyboards and mice listed.
+struct Listed {
+    GUID guid[64];
+    DWORD type[64];
+    int n;
+    bool stopAtFirst;
+};
+
+BOOL CALLBACK ListDevice(const DIDEVICEINSTANCEA* d, void* ref) {
+    auto* l = static_cast<Listed*>(ref);
+    if (l->n < 64) l->guid[l->n] = d->guidInstance, l->type[l->n] = d->dwDevType;
+    l->n++;
+    return l->stopAtFirst ? DIENUM_STOP : DIENUM_CONTINUE;
+}
+
+int RunList(FILE* out, IUnknown* di, bool seven, bool km) {
+    // (IDirectInput7A and 8A: EnumDevices in the same place, called through 8's type.)
+    auto* d8 = static_cast<IDirectInput8A*>(static_cast<void*>(di));
+    const char* v = seven ? "7" : "8";
+    const DWORD all = 0;  // DIDEVTYPE 0 / DI8DEVCLASS_ALL
+    Listed a = {}, b = {};
+    LARGE_INTEGER f, t0, t1, t2;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    const HRESULT h1 = d8->EnumDevices(all, ListDevice, &a, DIEDFL_ALLDEVICES);
+    QueryPerformanceCounter(&t1);
+    const HRESULT h2 = d8->EnumDevices(all, ListDevice, &b, DIEDFL_ALLDEVICES);
+    QueryPerformanceCounter(&t2);
+    bool same = a.n == b.n && a.n > 0;
+    for (int i = 0; same && i < a.n && i < 64; i++) same = IsEqualGUID(a.guid[i], b.guid[i]) && a.type[i] == b.type[i];
+    fprintf(out, "%s DirectInput %s EnumDevices twice: %d and %d devices, the same in the same order (0x%08lx 0x%08lx)\n",
+            SUCCEEDED(h1) && SUCCEEDED(h2) && same ? "PASS" : "FAIL", v, a.n, b.n, h1, h2);
+    fprintf(out, "     the first call took %.3f ms, the second %.3f ms\n",
+            double(t1.QuadPart - t0.QuadPart) * 1e3 / double(f.QuadPart), double(t2.QuadPart - t1.QuadPart) * 1e3 / double(f.QuadPart));
+    Listed s1 = {}, s2 = {};
+    s1.stopAtFirst = s2.stopAtFirst = true;
+    d8->EnumDevices(all, ListDevice, &s1, DIEDFL_ALLDEVICES);
+    d8->EnumDevices(all, ListDevice, &s2, DIEDFL_ALLDEVICES);
+    fprintf(out, "%s DirectInput %s EnumDevices, the callback stopping at the first: called %d and %d times\n",
+            s1.n == 1 && s2.n == 1 ? "PASS" : "FAIL", v, s1.n, s2.n);
+    // By kind: mice, then keyboards (DirectInput 8's classes 2 and 3 are pointers and keyboards).
+    const DWORD askMouse = seven ? DIDEVTYPE_MOUSE : 2, askKeys = seven ? DIDEVTYPE_KEYBOARD : 3;
+    const DWORD isMouse = seven ? DIDEVTYPE_MOUSE : 0x12, isKeys = seven ? DIDEVTYPE_KEYBOARD : 0x13;
+    Listed m = {}, k = {};
+    d8->EnumDevices(askMouse, ListDevice, &m, DIEDFL_ALLDEVICES);
+    d8->EnumDevices(askKeys, ListDevice, &k, DIEDFL_ALLDEVICES);
+    bool kinds = m.n > 0 && k.n > 0;
+    for (int i = 0; i < m.n && i < 64; i++) kinds &= (m.type[i] & 0xFF) == isMouse || (!seven && (m.type[i] & 0xFF) == 0x1A);
+    for (int i = 0; i < k.n && i < 64; i++) kinds &= (k.type[i] & 0xFF) == isKeys;
+    fprintf(out, "%s DirectInput %s EnumDevices by kind: %d mice and %d keyboards, each of its kind\n", kinds ? "PASS" : "FAIL", v,
+            m.n, k.n);
+    if (km) {
+        bool only = a.n > 0;
+        for (int i = 0; i < a.n && i < 64; i++) only &= (a.type[i] & 0xFF) == isMouse || (a.type[i] & 0xFF) == isKeys;
+        fprintf(out, "%s DirectInput %s EnumDevices with inputdevices=keyboardmouse: %d devices, keyboards and mice alone\n",
+                only ? "PASS" : "FAIL", v, a.n);
+    }
+    return 0;
+}
+
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     const bool autoRun = strstr(cmd, "auto") != nullptr, seven = strstr(cmd, "7") != nullptr, com = strstr(cmd, "com") != nullptr;
     const DWORD room = strstr(cmd, "big") ? 4096 : 16;  // the buffer's entries, and a read's
@@ -119,6 +183,15 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         }
         if (SUCCEEDED(hr)) hr = di8->CreateDevice(GUID_SysMouse, &dev, nullptr);
         di = di8;
+    }
+    if (strstr(cmd, "list") && di) {
+        RunList(out, di, seven, strstr(cmd, "km") != nullptr);
+        fclose(out);
+        if (dev) dev->Release();
+        di->Release();
+        if (dd) dd->Release();
+        DestroyWindow(hwnd);
+        return 0;
     }
     const DWORD entry = seven ? 16 : sizeof(DIDEVICEOBJECTDATA);  // (DirectInput 8's are 20 bytes)
     if (FAILED(hr) || !dev) {

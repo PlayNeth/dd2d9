@@ -38,12 +38,22 @@ struct Config {
     bool systemD3D9 = true;        // present through Windows' own d3d9.dll, not one in the game folder (DXVK)
     bool dpiAware = true;          // dpiaware=on: the process handles the display's scaling, window mode scaled (dpi.cpp)
     int gdiFullscreen = kMinimizeAuto;  // gdifullscreen=: a GDI game's display switch shown by dd2d9 (gdiscreen.cpp): auto (when the loader loaded dd2d9), on, off
+    // inputdevices=: DirectInput's list of devices as a game is given it (dinputmouse.cpp).
+    // 0 all: every device, the list kept 2 s and given again when the game asks again;
+    // 1 controllers: keyboards, mice and game controllers alone (kept likewise);
+    // 2 keyboardmouse: no game controllers either; -1 off: DirectInput's own, asked every time.
+    int inputDevices = 0;
     bool mouseMerge = true;        // mousemerge=on: a DirectInput mouse's buffered moves merged (dinputmouse.cpp)
     // Compatibility (compatsys.cpp): what the game is told about the machine.
     int ramMB = 1024;              // GlobalMemoryStatus(Ex) physical memory; 0: the real values
     int vramMB = 512;              // DirectDraw's video memory (GetCaps, GetAvailableVidMem)
     int cpuMHz = 2000;             // the processor clock in the registry (~MHz); 0: the real one
     int cpus = 1;                  // processors the game's threads run on and it is told about; 0: all
+    // modes=: the display sizes EnumDisplayModes lists (ddcaps.cpp): 0 all (the classic ones and
+    // the monitor's), 1 classic (the classic ones alone), 2 the list given (modeList, modeCount).
+    int modes = 0;
+    int modeList[24][2] = {};
+    int modeCount = 0;
     int desktopBpp = 32;           // the desktop's colour depth DirectDraw reports (8, 16, 24 or 32)
     bool lockWhole = false;        // a Lock of a rectangle counts as a write to the whole surface
     bool zAccess = true;           // zaccess=off: Z buffers on the GPU only, DirectDraw can't read or write them
