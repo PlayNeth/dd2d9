@@ -3,6 +3,21 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.1.1
+- **Faster 16-bit and 32-bit colour fills.** `Surface::FillCore` now fills 16-bit and 32-bit
+  rows with SSE2 stores, and all CPU pixel conversion, blitting, and fill paths use
+  alignment-safe loads and stores so odd-pitched client surfaces can't trigger misaligned
+  word accesses.
+- **Alignment-safe PE export reading in `winmm.dll` and `hooks.cpp`.** The loader's `ddraw.dll`
+  export check (`IsDd2d9`) and the IAT/export lookup helpers (`ExportTable`, `NamedExport`,
+  `OwnExport`, `ImageOf`) now read PE headers and export directory tables via `memcpy`, and
+  `IsDd2d9` validates `e_lfanew` before reading `IMAGE_NT_HEADERS32`.
+- **Overlapping downward planar YUV copies.** `CopyPlanar` now copies rows bottom-to-top when
+  blitting a YV12/I420 surface onto a lower overlapping region of itself, matching `CopyBlocks`.
+- **Sanitizer test support.** Added `-Dubsan=true` in Meson for Win32 UBSan builds of
+  `ddraw.dll` and `winmm.dll`, and a native Linux ASan + UBSan test harness
+  (`tools/san_pixels.sh`) covering format conversion, software blitting, and FourCC codecs.
+
 ## 2.1.0
 - **New option `modes`: the display sizes a game is offered.** `all` (the default, as
   before): the classic sizes that fit the screen and every size the monitor offers;

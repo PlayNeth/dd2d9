@@ -66,23 +66,28 @@ bool IsDd2d9(const wchar_t* path) {
     CloseHandle(map);
     if (!base) return false;
     bool found = false;
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
-    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && dos->e_lfanew < 0x1000 &&
-        nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
-        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT) {
-        const DWORD size = nt->OptionalHeader.SizeOfImage;
-        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        // (Every offset checked against the image's size: the file is whatever is there.)
-        if (dir.VirtualAddress && dir.VirtualAddress < size && sizeof(IMAGE_EXPORT_DIRECTORY) <= size - dir.VirtualAddress) {
-            const auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
-            const DWORD names = ed->AddressOfNames, count = ed->NumberOfNames;
-            static const char kName[] = "DD2D9_GdiFullscreen";
-            if (names < size && count <= (size - names) / sizeof(DWORD)) {
-                const auto* rva = reinterpret_cast<const DWORD*>(base + names);
-                for (DWORD i = 0; i < count && !found; i++)
-                    found = rva[i] < size && sizeof(kName) <= size - rva[i] &&
-                            !memcmp(base + rva[i], kName, sizeof(kName));
+    IMAGE_DOS_HEADER dos;
+    memcpy(&dos, base, sizeof(dos));
+    if (dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 && dos.e_lfanew < 0x1000) {
+        IMAGE_NT_HEADERS32 nt;
+        memcpy(&nt, base + dos.e_lfanew, sizeof(nt));
+        if (nt.Signature == IMAGE_NT_SIGNATURE && nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
+            nt.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT) {
+            const DWORD size = nt.OptionalHeader.SizeOfImage;
+            const IMAGE_DATA_DIRECTORY& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            // (Every offset checked against the image's size: the file is whatever is there.)
+            if (dir.VirtualAddress && dir.VirtualAddress < size && sizeof(IMAGE_EXPORT_DIRECTORY) <= size - dir.VirtualAddress) {
+                IMAGE_EXPORT_DIRECTORY ed;
+                memcpy(&ed, base + dir.VirtualAddress, sizeof(ed));
+                const DWORD names = ed.AddressOfNames, count = ed.NumberOfNames;
+                static const char kName[] = "DD2D9_GdiFullscreen";
+                if (names < size && count <= (size - names) / sizeof(DWORD)) {
+                    for (DWORD i = 0; i < count && !found; i++) {
+                        DWORD rva;
+                        memcpy(&rva, base + names + i * sizeof(DWORD), sizeof(rva));
+                        found = rva < size && sizeof(kName) <= size - rva && !memcmp(base + rva, kName, sizeof(kName));
+                    }
+                }
             }
         }
     }

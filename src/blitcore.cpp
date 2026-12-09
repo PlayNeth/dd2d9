@@ -11,40 +11,46 @@
 
 namespace dd2d9 {
 
-static inline uint32_t ReadPx(const uint8_t* p, int bytes) {
-    switch (bytes) {
-    case 1: return *p;
-    case 2: return *reinterpret_cast<const uint16_t*>(p);
-    case 3: return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16);
-    default: return *reinterpret_cast<const uint32_t*>(p);
-    }
+template <typename T>
+static inline T LoadPx(const uint8_t* p) {
+    T v;
+    memcpy(&v, p, sizeof(T));
+    return v;
 }
 
-static inline void WritePx(uint8_t* p, int bytes, uint32_t v) {
-    switch (bytes) {
-    case 1: *p = uint8_t(v); break;
-    case 2: *reinterpret_cast<uint16_t*>(p) = uint16_t(v); break;
-    case 3: p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); break;
-    default: *reinterpret_cast<uint32_t*>(p) = v; break;
-    }
+template <typename T>
+static inline void StorePx(uint8_t* p, T v) {
+    memcpy(p, &v, sizeof(T));
 }
 
 void Surface::FillCore(RECT* r, DWORD value) {
     const int bytes = int(buf->fmt.Bytes());
     value &= buf->fmt.ValueMask();
     const int n = r->right - r->left;
+    const __m128i v16 = _mm_set1_epi16(short(value));
+    const __m128i v32 = _mm_set1_epi32(int(value));
     for (int y = r->top; y < r->bottom; y++) {
         uint8_t* row = buf->Row(y) + r->left * bytes;
         switch (bytes) {
         case 1: memset(row, int(value), size_t(n)); break;
-        case 2: for (int x = 0; x < n; x++) reinterpret_cast<uint16_t*>(row)[x] = uint16_t(value); break;
-        case 4: for (int x = 0; x < n; x++) reinterpret_cast<uint32_t*>(row)[x] = value; break;
+        case 2: {
+            int x = 0;
+            for (; x + 8 <= n; x += 8) _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x * 2), v16);
+            for (; x < n; x++) StorePx<uint16_t>(row + x * 2, uint16_t(value));
+            break;
+        }
+        case 4: {
+            int x = 0;
+            for (; x + 4 <= n; x += 4) _mm_storeu_si128(reinterpret_cast<__m128i*>(row + x * 4), v32);
+            for (; x < n; x++) StorePx<uint32_t>(row + x * 4, value);
+            break;
+        }
         default: {  // 24-bit: four pixels (three words) at a time
             uint32_t w[3];
             for (int k = 0; k < 12; k++) reinterpret_cast<uint8_t*>(w)[k] = uint8_t(value >> (8 * (k % 3)));
             int x = 0;
             for (; x + 4 <= n; x += 4) memcpy(row + x * 3, w, 12);
-            for (; x < n; x++) WritePx(row + x * 3, 3, value);
+            for (; x < n; x++) WritePixel(row + x * 3, 3, value);
             break;
         }
         }
@@ -223,16 +229,17 @@ template <> struct Simd<uint32_t> {
 // pixels whose masked value equals `key` are left alone.
 template <typename T>
 // (Kept out of line: inlined, the loop came out up to a fifth slower, measured with ddbench.)
-__attribute__((noinline)) static void KeyRow(T* d, const T* s, int n, uint32_t mask, uint32_t key) {
-    constexpr int kPerVector = 16 / sizeof(T);
+__attribute__((noinline)) static void KeyRow(uint8_t* d, const uint8_t* s, int n, uint32_t mask, uint32_t key) {
+    constexpr int kSize = int(sizeof(T));
+    constexpr int kPerVector = 16 / kSize;
     const __m128i vmask = Simd<T>::Set(mask), vkey = Simd<T>::Set(key);
     int i = 0;
     for (; i + kPerVector <= n; i += kPerVector) {
-        const __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
+        const __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i * kSize));
         const __m128i keyed = Simd<T>::Eq(_mm_and_si128(sv, vmask), vkey);
         const int bits = _mm_movemask_epi8(keyed);
         if (bits == 0xFFFF) continue;  // all transparent
-        __m128i* dp = reinterpret_cast<__m128i*>(d + i);
+        __m128i* dp = reinterpret_cast<__m128i*>(d + i * kSize);
         if (bits == 0) {  // all opaque
             _mm_storeu_si128(dp, sv);
             continue;
@@ -241,8 +248,8 @@ __attribute__((noinline)) static void KeyRow(T* d, const T* s, int n, uint32_t m
         _mm_storeu_si128(dp, _mm_or_si128(_mm_and_si128(keyed, dv), _mm_andnot_si128(keyed, sv)));
     }
     for (; i < n; i++) {
-        const uint32_t v = s[i];
-        if ((v & mask) != key) d[i] = T(v);
+        const uint32_t v = LoadPx<T>(s + i * kSize);
+        if ((v & mask) != key) StorePx<T>(d + i * kSize, T(v));
     }
 }
 
@@ -298,14 +305,15 @@ template <typename T> struct KeyTest {
 // One row, 1:1, any combination of keys (ranges too) and the OR mask: a source pixel is
 // written where its key doesn't match and the destination's key does.
 template <typename T, bool SrcKey, bool DstKey>
-__attribute__((noinline)) static void KeyRowAny(T* d, const T* s, int n, const BlitJob& j) {
-    constexpr int kPerVector = 16 / sizeof(T);
+__attribute__((noinline)) static void KeyRowAny(uint8_t* d, const uint8_t* s, int n, const BlitJob& j) {
+    constexpr int kSize = int(sizeof(T));
+    constexpr int kPerVector = 16 / kSize;
     const KeyTest<T> sk(j.sk), dk(j.dk);
     const __m128i orMask = Simd<T>::Set(j.orMask);
     int i = 0;
     for (; i + kPerVector <= n; i += kPerVector) {
-        const __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
-        __m128i* dp = reinterpret_cast<__m128i*>(d + i);
+        const __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i * kSize));
+        __m128i* dp = reinterpret_cast<__m128i*>(d + i * kSize);
         const __m128i dv = _mm_loadu_si128(dp);
         __m128i write = _mm_set1_epi32(-1);
         if (SrcKey) write = _mm_andnot_si128(sk.Test(sv), write);
@@ -316,10 +324,10 @@ __attribute__((noinline)) static void KeyRowAny(T* d, const T* s, int n, const B
         _mm_storeu_si128(dp, bits == 0xFFFF ? out : _mm_or_si128(_mm_and_si128(write, out), _mm_andnot_si128(write, dv)));
     }
     for (; i < n; i++) {
-        const uint32_t v = s[i];
+        const uint32_t v = LoadPx<T>(s + i * kSize);
         if (SrcKey && KeyHits(j.sk, v)) continue;
-        if (DstKey && !KeyHits(j.dk, d[i])) continue;
-        d[i] = T(v | j.orMask);
+        if (DstKey && !KeyHits(j.dk, LoadPx<T>(d + i * kSize))) continue;
+        StorePx<T>(d + i * kSize, T(v | j.orMask));
     }
 }
 
@@ -327,31 +335,32 @@ __attribute__((noinline)) static void KeyRowAny(T* d, const T* s, int n, const B
 // the row's source pixels (gathered by column first when not Direct) through KeyRowAny.
 template <typename T, bool Direct, bool SrcKey, bool DstKey>
 __attribute__((noinline)) static void KeyRows(const BlitJob& j, const int* xmap) {
+    constexpr int kSize = int(sizeof(T));
     const int n = j.dc.right - j.dc.left;
     const int sx = j.s0.left + (j.dc.left - j.d0.left);  // first source column when Direct
     const uint32_t orMask = j.orMask;
-    T* gathered = nullptr;
+    uint8_t* gathered = nullptr;
     if (!Direct) {
-        g_keyRow.resize(size_t(n) * sizeof(T));
-        gathered = reinterpret_cast<T*>(g_keyRow.data());
+        g_keyRow.resize(size_t(n) * kSize);
+        gathered = g_keyRow.data();
     }
     int lastSy = -1;
     const int* const ymap = BuildYMap(j);
     for (int y = j.dc.top; y < j.dc.bottom; y++) {
-        T* drow = reinterpret_cast<T*>(j.dst + y * j.dpitch) + j.dc.left;
+        uint8_t* drow = j.dst + y * j.dpitch + j.dc.left * kSize;
         const int sy = ymap[y - j.dc.top];
         if (!SrcKey && !DstKey && sy == lastSy) {  // stretched taller: the row above again
-            memcpy(drow, reinterpret_cast<const uint8_t*>(drow) - j.dpitch, size_t(n) * sizeof(T));
+            memcpy(drow, drow - j.dpitch, size_t(n) * kSize);
             continue;
         }
         lastSy = sy;
-        const T* srow = reinterpret_cast<const T*>(j.src + sy * j.spitch);
-        const T* from = srow + sx;
+        const uint8_t* srow = j.src + sy * j.spitch;
+        const uint8_t* from = srow + sx * kSize;
         if (!Direct) {
-            for (int i = 0; i < n; i++) gathered[i] = srow[xmap[i]];
+            for (int i = 0; i < n; i++) StorePx<T>(gathered + i * kSize, LoadPx<T>(srow + xmap[i] * kSize));
             from = gathered;
         }
-        if (!SrcKey && !DstKey && !orMask) memcpy(drow, from, size_t(n) * sizeof(T));
+        if (!SrcKey && !DstKey && !orMask) memcpy(drow, from, size_t(n) * kSize);
         else KeyRowAny<T, SrcKey, DstKey>(drow, from, n, j);
     }
 }
@@ -395,33 +404,35 @@ __attribute__((noinline)) static void StretchRows(const BlitJob& j, const int* _
     const int* const ymap = BuildYMap(j);
     int lastSy = -1;
     for (int y = j.dc.top; y < j.dc.bottom; y++) {
-        T* __restrict drow = reinterpret_cast<T*>(j.dst + y * j.dpitch) + j.dc.left;
+        constexpr int kSize = int(sizeof(T));
+        uint8_t* __restrict drow = j.dst + y * j.dpitch + j.dc.left * kSize;
         const int sy = ymap[y - j.dc.top];
         if (sy == lastSy) {
-            memcpy(drow, reinterpret_cast<const uint8_t*>(drow) - j.dpitch, size_t(n) * sizeof(T));
+            memcpy(drow, drow - j.dpitch, size_t(n) * kSize);
             continue;
         }
         lastSy = sy;
         // (drow never overlaps the source: an overlapping blit's source is copied aside first.)
-        const T* __restrict srow = reinterpret_cast<const T*>(j.src + sy * j.spitch);
+        const uint8_t* __restrict srow = j.src + sy * j.spitch;
         if (!safe) {
-            for (int i = 0; i < n; i++) drow[i] = srow[xmap[i]];
+            for (int i = 0; i < n; i++) StorePx<T>(drow + i * kSize, LoadPx<T>(srow + xmap[i] * kSize));
             continue;
         }
         if (stores == 1) {
             for (size_t i = 0; i < safe; i++)
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + runs[i].at), Simd<T>::Set(srow[runs[i].sx]));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + runs[i].at * kSize),
+                                 Simd<T>::Set(LoadPx<T>(srow + runs[i].sx * kSize)));
         } else {
             for (size_t i = 0; i < safe; i++) {
-                const __m128i v = Simd<T>::Set(srow[runs[i].sx]);
-                T* o = drow + runs[i].at;
-                for (int k = 0; k < stores; k++) _mm_storeu_si128(reinterpret_cast<__m128i*>(o + k * kPer), v);
+                const __m128i v = Simd<T>::Set(LoadPx<T>(srow + runs[i].sx * kSize));
+                uint8_t* o = drow + runs[i].at * kSize;
+                for (int k = 0; k < stores; k++) _mm_storeu_si128(reinterpret_cast<__m128i*>(o + k * 16), v);
             }
         }
         for (size_t i = safe; i < runCount; i++) {
-            const T p = srow[runs[i].sx];
+            const T p = LoadPx<T>(srow + runs[i].sx * kSize);
             const int end = i + 1 < runCount ? runs[i + 1].at : n;
-            for (int x = runs[i].at; x < end; x++) drow[x] = p;
+            for (int x = runs[i].at; x < end; x++) StorePx<T>(drow + x * kSize, p);
         }
     }
 }
@@ -440,13 +451,14 @@ static void BlitSameFormat(const BlitJob& j) {
     const bool direct = !j.mirrorX && dw == sw;
     const int n = j.dc.right - j.dc.left;
     if (direct && !j.dk.on && (!j.sk.on || j.sk.lo == j.sk.hi) && !j.orMask) {
+        constexpr int kSize = int(sizeof(T));
         const int sx = j.s0.left + (j.dc.left - j.d0.left);
         const int* const ymap = BuildYMap(j);
         for (int y = j.dc.top; y < j.dc.bottom; y++) {
-            T* drow = reinterpret_cast<T*>(j.dst + y * j.dpitch) + j.dc.left;
-            const T* srow = reinterpret_cast<const T*>(j.src + ymap[y - j.dc.top] * j.spitch) + sx;
-            if (j.sk.on) KeyRow(drow, srow, n, j.sk.mask, j.sk.lo);
-            else memcpy(drow, srow, size_t(n) * sizeof(T));
+            uint8_t* drow = j.dst + y * j.dpitch + j.dc.left * kSize;
+            const uint8_t* srow = j.src + ymap[y - j.dc.top] * j.spitch + sx * kSize;
+            if (j.sk.on) KeyRow<T>(drow, srow, n, j.sk.mask, j.sk.lo);
+            else memcpy(drow, srow, size_t(n) * kSize);
         }
     } else if (direct) {
         KeyRowsDispatch<T, true>(j, nullptr);
@@ -528,16 +540,16 @@ static void BlitGeneric(const BlitJob& j) {
         for (int i = 0; i < n; i++) {
             uint32_t v = 0;
             if (j.sk.on || !j.convert) {
-                v = ReadPx(srow + xmap[i] * j.sbytes, j.sbytes);
+                v = ReadPixel(srow + xmap[i] * j.sbytes, j.sbytes);
                 if (j.sk.on && KeyHits(j.sk, v)) continue;
             }
             uint8_t* dp = drow + i * j.dbytes;
-            if (j.dk.on && !KeyHits(j.dk, ReadPx(dp, j.dbytes))) continue;
+            if (j.dk.on && !KeyHits(j.dk, ReadPixel(dp, j.dbytes))) continue;
             if (j.convert) {
                 const uint32_t argb = g_row[size_t(xmap[i] - lo)];
                 v = j.df->pal8 ? g_nearest(j.dpal, argb) : g_packer.One(argb);
             }
-            WritePx(dp, j.dbytes, v | j.orMask);
+            WritePixel(dp, j.dbytes, v | j.orMask);
         }
     }
 }

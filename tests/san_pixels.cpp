@@ -1,0 +1,260 @@
+// Native Linux AddressSanitizer + UndefinedBehaviorSanitizer harness for dd2d9's pixel conversion,
+// software blitter (blitcore.cpp), and FourCC codecs (fourcc.cpp). Exercises tight/odd widths,
+// unaligned pitches, overlapping self-blits, colour keys/ranges, stretching, mirroring, 1/2/4/8/16/24/32-bit
+// formats, and all DXT1-5 / YUY2 / UYVY / YV12 / I420 paths so ASan catches any byte-offset overrun.
+#include "blitint.h"
+#include "convert.h"
+#include "fourcc.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace dd2d9 {
+
+static Format MakeRgb(DWORD bpp, DWORD r, DWORD g, DWORD b, DWORD a = 0) {
+    Format f;
+    f.bpp = bpp; f.r = r; f.g = g; f.b = b; f.a = a;
+    return f;
+}
+
+static Format MakePal(DWORD bpp) {
+    Format f;
+    f.bpp = bpp;
+    if (bpp == 8) f.pal8 = true;
+    else f.palLow = true;
+    return f;
+}
+
+static Format MakeFourCC(DWORD cc, DWORD bpp) {
+    Format f;
+    f.fourcc = true;
+    f.fourCC = cc;
+    f.bpp = bpp;
+    return f;
+}
+
+static uint32_t Rng(uint32_t& s) {
+    s = s * 1664525u + 1013904223u;
+    return s;
+}
+
+struct OwnedBuf {
+    std::vector<uint8_t> mem;
+    Buffer b;
+    OwnedBuf(int w, int h, const Format& f, int extraPitch = 0, bool negPitch = false) {
+        b.w = w; b.h = h; b.fmt = f;
+        LONG row = 0;
+        if (f.BlockCompressed()) {
+            LONG bw = LONG((w + 3) & ~3);
+            row = f.fourCC == MAKEFOURCC('D', 'X', 'T', '1') ? bw / 2 : bw;
+            int bh = (h + 3) / 4;
+            b.pitch = row;
+            mem.resize(size_t(bh) * size_t(row * 4));
+            b.bits = mem.data();
+        } else if (f.Planar()) {
+            row = LONG(((w + 1) & ~1) + extraPitch);
+            b.pitch = row;
+            int hh = (h + 1) / 2;
+            mem.resize(size_t(row) * size_t(h) + 2 * size_t(row / 2) * size_t(hh));
+            b.bits = mem.data();
+        } else {
+            row = LONG(f.RowBytes(DWORD(w))) + extraPitch;
+            b.pitch = negPitch ? -row : row;
+            mem.resize(size_t(row) * size_t(h));
+            b.bits = negPitch ? (mem.data() + size_t(row) * size_t(h - 1)) : mem.data();
+        }
+    }
+    void FillRand(uint32_t& seed) {
+        for (auto& v : mem) v = uint8_t(Rng(seed) >> 24);
+    }
+};
+
+static int g_checks = 0;
+
+static void TestRowConverters(uint32_t& seed) {
+    PALETTEENTRY pal[256];
+    for (int i = 0; i < 256; i++) {
+        pal[i].peRed = uint8_t(i);
+        pal[i].peGreen = uint8_t(255 - i);
+        pal[i].peBlue = uint8_t((i * 7) & 255);
+        pal[i].peFlags = uint8_t((i * 13) & 255);
+    }
+    const Format fmts[] = {
+        MakePal(1), MakePal(2), MakePal(4), MakePal(8),
+        MakeRgb(16, 0xF800, 0x07E0, 0x001F),
+        MakeRgb(16, 0x7C00, 0x03E0, 0x001F),
+        MakeRgb(16, 0x7C00, 0x03E0, 0x001F, 0x8000),
+        MakeRgb(16, 0x0F00, 0x00F0, 0x000F, 0xF000),
+        MakeRgb(16, 0x001F, 0x07E0, 0xF800),
+        MakeRgb(24, 0xFF0000, 0x00FF00, 0x0000FF),
+        MakeRgb(24, 0x0000FF, 0x00FF00, 0xFF0000),
+        MakeRgb(32, 0xFF0000, 0x00FF00, 0x0000FF),
+        MakeRgb(32, 0xFF0000, 0x00FF00, 0x0000FF, 0xFF000000u),
+        MakeRgb(32, 0x0000FF, 0x00FF00, 0xFF0000, 0xFF000000u),
+        MakeRgb(8, 0xE0, 0x1C, 0x03),
+    };
+    const int widths[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65};
+    for (const Format& f : fmts) {
+        for (int w : widths) {
+            std::vector<uint8_t> src(f.RowBytes(DWORD(w)));
+            for (auto& b : src) b = uint8_t(Rng(seed) >> 24);
+            std::vector<uint32_t> dst(static_cast<size_t>(w));
+            for (int keyed = 0; keyed < 2; keyed++) {
+                RowConverter rc(f, pal, keyed != 0, Rng(seed) & f.KeyMask(), f.Palettized() && keyed);
+                rc.Run(src.data(), dst.data(), w);
+                g_checks++;
+            }
+            if (!f.Palettized()) {
+                RowPacker rp;
+                rp.Prepare(f);
+                std::vector<uint8_t> packed(f.RowBytes(DWORD(w)));
+                rp.Run(dst.data(), packed.data(), w, f.a ? 0 : 0);
+                // Verify RowPacker matches scalar One() pixel-for-pixel
+                for (int x = 0; x < w; x++) {
+                    uint32_t got = ReadPixel(packed.data() + x * f.Bytes(), f.Bytes());
+                    uint32_t want = rp.One(dst[size_t(x)]);
+                    if (got != want) {
+                        fprintf(stderr, "FAIL RowPacker mismatch bpp=%u w=%d x=%d got=%08x want=%08x\n",
+                                f.bpp, w, x, got, want);
+                        std::abort();
+                    }
+                }
+                g_checks++;
+            }
+        }
+    }
+}
+
+static void TestBlitCore(uint32_t& seed) {
+    PALETTEENTRY pal[256];
+    for (int i = 0; i < 256; i++) {
+        pal[i].peRed = uint8_t(i);
+        pal[i].peGreen = uint8_t((i * 3) & 255);
+        pal[i].peBlue = uint8_t((i * 5) & 255);
+        pal[i].peFlags = 0;
+    }
+    const Format fmts[] = {
+        MakePal(8),
+        MakeRgb(16, 0xF800, 0x07E0, 0x001F),
+        MakeRgb(16, 0x7C00, 0x03E0, 0x001F),
+        MakeRgb(24, 0xFF0000, 0x00FF00, 0x0000FF),
+        MakeRgb(32, 0xFF0000, 0x00FF00, 0x0000FF),
+        MakeRgb(32, 0xFF0000, 0x00FF00, 0x0000FF, 0xFF000000u),
+    };
+    const int sizes[][2] = {{1, 1}, {3, 5}, {17, 13}, {33, 19}, {65, 31}};
+    for (const Format& sf : fmts) {
+        for (const Format& df : fmts) {
+            for (const auto& sz : sizes) {
+                int w = sz[0], h = sz[1];
+                OwnedBuf sb(w, h, sf, int(Rng(seed) % 5));
+                OwnedBuf db(w + 4, h + 4, df, int(Rng(seed) % 5));
+                sb.FillRand(seed);
+                db.FillRand(seed);
+
+                // FillCore across odd rects
+                Surface surf;
+                surf.buf = &db.b;
+                RECT fr = {1, 1, w + 3, h + 3};
+                surf.FillCore(&fr, Rng(seed));
+
+                // Same-size, stretched, mirrored, keyed, and clipped blits
+                BlitParams bp;
+                bp.spal = pal;
+                bp.dpal = pal;
+                bp.mirrorX = (Rng(seed) & 1) != 0;
+                bp.mirrorY = (Rng(seed) & 1) != 0;
+                if (Rng(seed) & 1) {
+                    KeyRange kr{true, Rng(seed) & sf.KeyMask(), Rng(seed) & sf.KeyMask()};
+                    bp.srcKey = Masked(kr, sf);
+                }
+                if (Rng(seed) & 1) {
+                    KeyRange kr{true, Rng(seed) & df.KeyMask(), Rng(seed) & df.KeyMask()};
+                    bp.dstKey = Masked(kr, df);
+                }
+                RECT sr = {0, 0, w, h};
+                RECT dr = {0, 0, w + 4, h + 4};
+                std::vector<RECT> clips = {{0, 0, (w + 4) / 2 + 1, h + 4}, {(w + 4) / 2, 1, w + 4, h + 3}};
+                DrawBlit(&db.b, dr, &sb.b, sr, bp, clips);
+                g_checks++;
+            }
+        }
+        // Overlapping self-blit (same memory, all directions + mirror)
+        OwnedBuf self(37, 29, sf, 3);
+        self.FillRand(seed);
+        BlitParams bp;
+        bp.spal = pal; bp.dpal = pal;
+        for (int dy = -3; dy <= 3; dy += 3) {
+            for (int dx = -3; dx <= 3; dx += 3) {
+                RECT sr = {4, 4, 30, 22};
+                RECT dr = {4 + dx, 4 + dy, 30 + dx, 22 + dy};
+                std::vector<RECT> clips = {dr};
+                bp.mirrorX = dx < 0;
+                bp.mirrorY = dy < 0;
+                DrawBlit(&self.b, dr, &self.b, sr, bp, clips);
+                g_checks++;
+            }
+        }
+    }
+}
+
+static void TestFourCC(uint32_t& seed) {
+    const Format fmts[] = {
+        MakeFourCC(MAKEFOURCC('D', 'X', 'T', '1'), 8),
+        MakeFourCC(MAKEFOURCC('D', 'X', 'T', '2'), 8),
+        MakeFourCC(MAKEFOURCC('D', 'X', 'T', '3'), 8),
+        MakeFourCC(MAKEFOURCC('D', 'X', 'T', '4'), 8),
+        MakeFourCC(MAKEFOURCC('D', 'X', 'T', '5'), 8),
+        MakeFourCC(MAKEFOURCC('Y', 'U', 'Y', '2'), 16),
+        MakeFourCC(MAKEFOURCC('U', 'Y', 'V', 'Y'), 16),
+        MakeFourCC(MAKEFOURCC('Y', 'V', '1', '2'), 12),
+        MakeFourCC(MAKEFOURCC('I', '4', '2', '0'), 12),
+    };
+    const int sizes[][2] = {{4, 4}, {6, 6}, {12, 8}, {17, 13}, {36, 28}};
+    for (const Format& f : fmts) {
+        for (const auto& sz : sizes) {
+            int w = sz[0], h = sz[1];
+            if (f.Planar() && ((w & 1) || (h & 1))) continue;
+            if (f.Yuv() && (w & 1)) continue;
+            OwnedBuf b(w, h, f);
+            b.FillRand(seed);
+            std::vector<uint8_t> argb(size_t(w) * size_t(h) * 4);
+            DecodeFourCC(&b.b, argb.data(), LONG(w * 4));
+            ArgbWindow win{argb.data(), LONG(w * 4), 0, 0};
+            if (f.Yuv() || f.Planar()) {
+                MarkYuvKey(&b.b, win, Rng(seed), Rng(seed), 0, h, 0, w);
+                FourCCKeyToArgb(f.fourCC, Rng(seed));
+            } else {
+                FourCCKeyToArgb(f.fourCC, Rng(seed) & 0xFFFFu);
+            }
+            RECT all = {0, 0, w, h};
+            EncodeFourCC(win, &b.b, all);
+            // Sub-rect decode/encode and self-copy
+            if (w >= 8 && h >= 8) {
+                OwnedBuf b2(w, h, f);
+                b2.FillRand(seed);
+                RECT r1 = {0, 0, 8, 8}, r2 = {4, 4, 12 <= w ? 12 : 8, 12 <= h ? 12 : 8};
+                if (f.BlockCompressed() && r2.right - r2.left == 8 && r2.bottom - r2.top == 8) {
+                    CopyBlocks(&b2.b, r2, &b.b, r1);
+                    CopyBlocks(&b2.b, r2, &b2.b, r1);
+                } else if (f.Planar() && r2.right - r2.left == 8 && r2.bottom - r2.top == 8) {
+                    CopyPlanar(&b2.b, r2, &b.b, r1);
+                    CopyPlanar(&b2.b, r2, &b2.b, r1);
+                }
+            }
+            g_checks++;
+        }
+    }
+}
+
+}  // namespace dd2d9
+
+int main() {
+    uint32_t seed = 0x12345678u;
+    dd2d9::TestRowConverters(seed);
+    dd2d9::TestBlitCore(seed);
+    dd2d9::TestFourCC(seed);
+    printf("dd2d9 native ASan + UBSan pixel/blit/FourCC suite: %d checks passed\n", dd2d9::g_checks);
+    return 0;
+}

@@ -100,37 +100,46 @@ bool Readable(const void* p, size_t n) {
     return true;
 }
 
-// A DLL's export table, with its place and the image's size (ed null: none, or not all of
+template <typename T>
+T ReadUnaligned(const void* p) {
+    T v;
+    memcpy(&v, p, sizeof(T));
+    return v;
+}
+
+// A DLL's export table, with its place and the image's size (valid false: none, or not all of
 // it, its names and ordinals within the image and readable). Every module's is read, a
 // game's own too (LeaveAlone), so nothing in it is trusted.
 struct Exports {
-    const IMAGE_EXPORT_DIRECTORY* ed = nullptr;
+    IMAGE_EXPORT_DIRECTORY ed = {};
+    bool valid = false;
     DWORD rva = 0, size = 0, image = 0;
 };
 
 Exports ExportTable(HMODULE m) {
     Exports x;
     auto* base = reinterpret_cast<const uint8_t*>(m);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (!Readable(dos, sizeof(*dos)) || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < LONG(sizeof(*dos)) ||
-        dos->e_lfanew > 0x10000)
-        return x;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (!Readable(nt, sizeof(*nt)) || nt->Signature != IMAGE_NT_SIGNATURE) return x;
-    const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    const DWORD image = nt->OptionalHeader.SizeOfImage;
+    if (!Readable(base, sizeof(IMAGE_DOS_HEADER))) return x;
+    const IMAGE_DOS_HEADER dos = ReadUnaligned<IMAGE_DOS_HEADER>(base);
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < LONG(sizeof(dos)) || dos.e_lfanew > 0x10000) return x;
+    if (!Readable(base + dos.e_lfanew, sizeof(IMAGE_NT_HEADERS))) return x;
+    const IMAGE_NT_HEADERS nt = ReadUnaligned<IMAGE_NT_HEADERS>(base + dos.e_lfanew);
+    if (nt.Signature != IMAGE_NT_SIGNATURE) return x;
+    const IMAGE_DATA_DIRECTORY& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    const DWORD image = nt.OptionalHeader.SizeOfImage;
     if (!dir.VirtualAddress || dir.VirtualAddress >= image || dir.Size > image - dir.VirtualAddress ||
         dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY) || !Readable(base + dir.VirtualAddress, dir.Size))
         return x;
-    const auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+    const IMAGE_EXPORT_DIRECTORY ed = ReadUnaligned<IMAGE_EXPORT_DIRECTORY>(base + dir.VirtualAddress);
     // (Each array within the image: n entries of `size` bytes from `rva`.)
     auto within = [&](DWORD rva, DWORD n, DWORD size) {
         return n <= image / size && rva <= image - n * size && Readable(base + rva, size_t(n) * size);
     };
-    if (!within(ed->AddressOfNames, ed->NumberOfNames, 4) || !within(ed->AddressOfNameOrdinals, ed->NumberOfNames, 2) ||
-        !within(ed->AddressOfFunctions, ed->NumberOfFunctions, 4))
+    if (!within(ed.AddressOfNames, ed.NumberOfNames, 4) || !within(ed.AddressOfNameOrdinals, ed.NumberOfNames, 2) ||
+        !within(ed.AddressOfFunctions, ed.NumberOfFunctions, 4))
         return x;
     x.ed = ed;
+    x.valid = true;
     x.rva = dir.VirtualAddress;
     x.size = dir.Size;
     x.image = image;
@@ -141,19 +150,19 @@ Exports ExportTable(HMODULE m) {
 // loader searches them so too).
 DWORD NamedExport(HMODULE m, const Exports& x, const char* name) {
     auto* base = reinterpret_cast<const uint8_t*>(m);
-    const auto* names = reinterpret_cast<const DWORD*>(base + x.ed->AddressOfNames);
-    const auto* ords = reinterpret_cast<const WORD*>(base + x.ed->AddressOfNameOrdinals);
+    const uint8_t* names = base + x.ed.AddressOfNames;
+    const uint8_t* ords = base + x.ed.AddressOfNameOrdinals;
     const size_t len = strlen(name) + 1;  // (strncmp reads no further than this of the export's)
-    DWORD lo = 0, hi = x.ed->NumberOfNames;
+    DWORD lo = 0, hi = x.ed.NumberOfNames;
     while (lo < hi) {
         const DWORD mid = lo + (hi - lo) / 2;
-        const DWORD rva = names[mid];
+        const DWORD rva = ReadUnaligned<DWORD>(names + mid * sizeof(DWORD));
         // A name outside the export directory (checked whole) is checked as far as it is read.
         if (rva >= x.image) return DWORD(-1);
         const size_t n = std::min<size_t>(len, x.image - rva);
         if ((rva < x.rva || n > x.size || rva - x.rva > x.size - n) && !Readable(base + rva, n)) return DWORD(-1);
         const int c = strncmp(reinterpret_cast<const char*>(base + rva), name, n);
-        if (c == 0) return n == len ? ords[mid] : DWORD(-1);  // (else running past the image)
+        if (c == 0) return n == len ? ReadUnaligned<WORD>(ords + mid * sizeof(WORD)) : DWORD(-1);  // (else running past the image)
         if (c < 0) lo = mid + 1;
         else hi = mid;
     }
@@ -165,20 +174,21 @@ DWORD NamedExport(HMODULE m, const Exports& x, const char* name) {
 void* OwnExport(HMODULE m, const char* name, int depth = 0) {
     if (!m || depth > 8) return nullptr;
     const Exports x = ExportTable(m);
-    const IMAGE_EXPORT_DIRECTORY* ed = x.ed;
-    if (!ed) return nullptr;
+    if (!x.valid) return nullptr;
+    const IMAGE_EXPORT_DIRECTORY& ed = x.ed;
     const DWORD dirRva = x.rva, dirSize = x.size;
     auto* base = reinterpret_cast<const uint8_t*>(m);
-    const auto* funcs = reinterpret_cast<const DWORD*>(base + ed->AddressOfFunctions);
+    const uint8_t* funcs = base + ed.AddressOfFunctions;
     DWORD index = DWORD(-1);
     if (IS_INTRESOURCE(name)) {
         const DWORD ord = DWORD(reinterpret_cast<uintptr_t>(name));
-        if (ord >= ed->Base) index = ord - ed->Base;
+        if (ord >= ed.Base) index = ord - ed.Base;
     } else {
         index = NamedExport(m, x, name);
     }
-    if (index >= ed->NumberOfFunctions || !funcs[index]) return nullptr;
-    const DWORD rva = funcs[index];
+    if (index >= ed.NumberOfFunctions) return nullptr;
+    const DWORD rva = ReadUnaligned<DWORD>(funcs + index * sizeof(DWORD));
+    if (!rva) return nullptr;
     if (rva < dirRva || rva >= dirRva + dirSize) return const_cast<uint8_t*>(base + rva);
     // A forwarder, "dll.function" or "dll.#ordinal" (the dll an API set name on Windows 10
     // and later, which GetModuleHandle resolves to its host). Only a DLL already loaded:
@@ -218,9 +228,9 @@ void ImageOf(const void* p, uintptr_t* base, uintptr_t* size) {
         !m)
         return;
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(m) + dos->e_lfanew);
+    const IMAGE_NT_HEADERS nt = ReadUnaligned<IMAGE_NT_HEADERS>(reinterpret_cast<const uint8_t*>(m) + dos->e_lfanew);
     *base = reinterpret_cast<uintptr_t>(m);
-    *size = nt->OptionalHeader.SizeOfImage;
+    *size = nt.OptionalHeader.SizeOfImage;
 }
 
 void RememberNext(void* const* original, void* real, const char* name) {
@@ -381,7 +391,7 @@ bool LeaveAlone(HMODULE m, const wchar_t* path) {
                                      "_grGlideInit@0"};
     if (!m) return false;
     const Exports x = ExportTable(m);
-    if (x.ed)
+    if (x.valid)
         for (const char* e : kExports)
             if (NamedExport(m, x, e) != DWORD(-1)) return true;
     return false;

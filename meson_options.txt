@@ -1,0 +1,2 @@
+option('ubsan', type : 'boolean', value : false,
+  description : 'Instrument ddraw.dll and winmm.dll with UndefinedBehaviorSanitizer (llvm-mingw)')

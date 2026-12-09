@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.1.0',
+  version : '2.1.1',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -29,6 +29,9 @@ foreach lib : ['d3d9', 'dxguid', 'uuid', 'gdi32', 'user32', 'ole32', 'winmm']
 endforeach
 
 static_link = ['-static', '-static-libgcc', '-static-libstdc++']
+ubsan_on = get_option('ubsan')
+ubsan_args = ubsan_on ? ['-g', '-fno-omit-frame-pointer', '-fsanitize=undefined', '-fno-sanitize-recover=all'] : []
+strip_arg = ubsan_on ? [] : ['-s']
 
 ddraw = shared_library('ddraw',
   'src/main.cpp', 'src/attach.cpp', 'src/blit.cpp', 'src/blitcore.cpp', 'src/blitfourcc.cpp',
@@ -46,7 +49,8 @@ ddraw = shared_library('ddraw',
   name_prefix : '',
   vs_module_defs : 'src/ddraw.def',
   dependencies : win_deps,
-  link_args : static_link + ['-Wl,--enable-stdcall-fixup', '-s'],
+  cpp_args : ubsan_args,
+  link_args : static_link + ubsan_args + ['-Wl,--enable-stdcall-fixup'] + strip_arg,
   install : true)
 
 # dd2d9's loader: a winmm.dll for the folder of a game that loads no ddraw.dll (a GDI game going
@@ -54,7 +58,8 @@ ddraw = shared_library('ddraw',
 shared_library('winmm', 'loader/winmm.cpp', 'loader/stubs.cpp',
   name_prefix : '',
   vs_module_defs : 'loader/winmm.def',
-  link_args : static_link + ['-s'],
+  cpp_args : ubsan_args,
+  link_args : static_link + ubsan_args + strip_arg,
   install : true)
 
 # Test program; links against the system ddraw.dll import library, so it runs

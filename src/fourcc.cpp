@@ -407,10 +407,14 @@ static void EncodePlanar(const ArgbWindow& in, Buffer* b, const RECT& r) {
 void CopyPlanar(Buffer* dst, const RECT& d, const Buffer* src, const RECT& s) {
     const Planes dp = PlanesOf(dst), sp = PlanesOf(src);
     const LONG w = d.right - d.left, h = d.bottom - d.top;
-    for (LONG y = 0; y < h; y++)
+    const bool up = src == dst && s.top < d.top;
+    for (LONG i = 0; i < h; i++) {
+        const LONG y = up ? h - 1 - i : i;
         memmove(dp.y + size_t(d.top + y) * dst->pitch + d.left, sp.y + size_t(s.top + y) * src->pitch + s.left, size_t(w));
+    }
     const LONG cw = (w + 1) / 2, ch = (h + 1) / 2;
-    for (LONG y = 0; y < ch; y++) {
+    for (LONG i = 0; i < ch; i++) {
+        const LONG y = up ? ch - 1 - i : i;
         memmove(dp.u + size_t(d.top / 2 + y) * dp.cp + d.left / 2, sp.u + size_t(s.top / 2 + y) * sp.cp + s.left / 2, size_t(cw));
         memmove(dp.v + size_t(d.top / 2 + y) * dp.cp + d.left / 2, sp.v + size_t(s.top / 2 + y) * sp.cp + s.left / 2, size_t(cw));
     }

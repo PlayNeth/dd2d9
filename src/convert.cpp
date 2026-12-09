@@ -79,31 +79,22 @@ void RowConverter::Run(const uint8_t* src, uint32_t* dst, int n) const {
         for (int i = 0, bit = 0; i < n; i++, bit += bits) dst[i] = lut_[(src[bit >> 3] >> (top - (bit & 7))) & mask];
         return;
     }
-    case k16: Run16(reinterpret_cast<const uint16_t*>(src), dst, n); return;
+    case k16: Run16(src, dst, n); return;
     case k24: Run24(src, dst, n); return;
-    case k32: Run32(reinterpret_cast<const uint32_t*>(src), dst, n); return;
+    case k32: Run32(src, dst, n); return;
     default: {
         const DWORD bytes = f_.Bytes();
-        for (int i = 0; i < n; i++, src += bytes) {
-            uint32_t v;
-            switch (bytes) {
-            case 1: v = src[0]; break;
-            case 2: v = *reinterpret_cast<const uint16_t*>(src); break;
-            case 3: v = uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16); break;
-            default: v = *reinterpret_cast<const uint32_t*>(src); break;
-            }
-            dst[i] = One(v);
-        }
+        for (int i = 0; i < n; i++, src += bytes) dst[i] = One(ReadPixel(src, bytes));
         return;
     }
     }
 }
 
-void RowConverter::Run16(const uint16_t* src, uint32_t* dst, int n) const {
+void RowConverter::Run16(const uint8_t* src, uint32_t* dst, int n) const {
     int i = 0;
     const __m128i keyMask = _mm_set1_epi16(short(keyMask_)), key = _mm_set1_epi16(short(key_ & keyMask_));
     for (; i + 8 <= n; i += 8) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
         const __m128i r = Scale(Field(v, ch_[0].shift, ch_[0].bits), ch_[0].bits);
         const __m128i g = Scale(Field(v, ch_[1].shift, ch_[1].bits), ch_[1].bits);
         const __m128i b = Scale(Field(v, ch_[2].shift, ch_[2].bits), ch_[2].bits);
@@ -120,7 +111,7 @@ void RowConverter::Run16(const uint16_t* src, uint32_t* dst, int n) const {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), lo);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i + 4), hi);
     }
-    for (; i < n; i++) dst[i] = One(src[i]);
+    for (; i < n; i++) dst[i] = One(ReadPixel(src + i * 2, 2));
 }
 
 void RowConverter::Run24(const uint8_t* src, uint32_t* dst, int n) const {
@@ -136,18 +127,18 @@ void RowConverter::Run24(const uint8_t* src, uint32_t* dst, int n) const {
     for (; i < n; i++, src += 3) dst[i] = 0xFF000000u | uint32_t(src[0]) | (uint32_t(src[1]) << 8) | (uint32_t(src[2]) << 16);
 }
 
-void RowConverter::Run32(const uint32_t* src, uint32_t* dst, int n) const {
+void RowConverter::Run32(const uint8_t* src, uint32_t* dst, int n) const {
     int i = 0;
     const __m128i alpha = _mm_set1_epi32(f_.a ? 0 : int(0xFF000000u));
     const __m128i keyMask = _mm_set1_epi32(int(keyMask_)), key = _mm_set1_epi32(int(key_ & keyMask_));
     for (; i + 4 <= n; i += 4) {
-        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
         const __m128i k = _mm_cmpeq_epi32(_mm_and_si128(v, keyMask), key);
         v = _mm_or_si128(v, alpha);
         if (keyed_) v = _mm_andnot_si128(k, v);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), v);
     }
-    for (; i < n; i++) dst[i] = One(src[i]);
+    for (; i < n; i++) dst[i] = One(ReadPixel(src + i * 4, 4));
 }
 
 // ---------------------------------------------------------------- RowPacker
@@ -190,19 +181,17 @@ void RowPacker::Prepare(const Format& f) {
 void RowPacker::Run(const uint32_t* src, uint8_t* dst, int n, uint32_t orMask) const {
     int i = 0;
     if (kind_ == k32) {
-        uint32_t* d = reinterpret_cast<uint32_t*>(dst);
         const __m128i keep = _mm_set1_epi32(int(mask32_)), set = _mm_set1_epi32(int(orMask));
         for (; i + 4 <= n; i += 4) {
             const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + i), _mm_or_si128(_mm_and_si128(v, keep), set));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 4), _mm_or_si128(_mm_and_si128(v, keep), set));
         }
-        for (; i < n; i++) d[i] = (src[i] & mask32_) | orMask;
+        for (; i < n; i++) WritePixel(dst + i * 4, 4, (src[i] & mask32_) | orMask);
         return;
     }
     if (kind_ == k16) {
         // Each channel c (0-255) as Insert8 makes it: (c * max + 127) / 255, here
         // (x + (x >> 8)) >> 8 with x = c * max + 128 (exact for every c and width up to 8).
-        uint16_t* d = reinterpret_cast<uint16_t*>(dst);
         const __m128i byte = _mm_set1_epi32(255), r128 = _mm_set1_epi16(128), set = _mm_set1_epi16(short(orMask));
         for (; i + 8 <= n; i += 8) {
             const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
@@ -221,9 +210,9 @@ void RowPacker::Run(const uint32_t* src, uint8_t* dst, int n, uint32_t orMask) c
                 }
                 out = _mm_or_si128(out, _mm_sll_epi16(q, _mm_cvtsi32_si128(shift_[c])));
             }
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + i), out);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 2), out);
         }
-        for (; i < n; i++) d[i] = uint16_t(One(src[i]) | orMask);
+        for (; i < n; i++) WritePixel(dst + i * 2, 2, One(src[i]) | orMask);
         return;
     }
     for (; i < n; i++, dst += bytes_) {
