@@ -424,10 +424,11 @@ bool LooksReturned(const StackModule& m, ULONG_PTR a) {
     return false;
 }
 
-// The return address at `p`, if it is one: its module, else null.
-const StackModule* ReturnAt(const ULONG_PTR* p) {
-    const StackModule* m = FindModule(*p);
-    return m && LooksReturned(*m, *p) ? m : nullptr;
+// The module `value` returns into, if it looks like a return address, else null. (A value read
+// off the stack once: under a second read it may have changed.)
+const StackModule* ReturnTo(ULONG_PTR value) {
+    const StackModule* m = FindModule(value);
+    return m && LooksReturned(*m, value) ? m : nullptr;
 }
 
 // Appends "module+0x1234" (`at` in `m`, or the bare address), with ", " before all but the
@@ -486,10 +487,11 @@ bool LogReturns(const ULONG_PTR* sp, const char* label, const StackModule* skip,
     bool own = false;
     ULONG_PTR last = 0;
     for (const ULONG_PTR* p = sp; p < top && count < 24; p++) {
-        const StackModule* m = ReturnAt(p);
-        if (!m || m == skip || *p == last) continue;
-        last = *p;
-        if (!Append(line, sizeof(line), used, count, m, *p)) break;
+        const ULONG_PTR value = *p;
+        const StackModule* m = ReturnTo(value);
+        if (!m || m == skip || value == last) continue;
+        last = value;
+        if (!Append(line, sizeof(line), used, count, m, value)) break;
         if (m == exe || m == self) own = true;
         if (amd && !_stricmp(m->name, "amdihk32.dll")) *amd = true;
     }
@@ -508,8 +510,9 @@ void LogStack(const void* from) {
     ReleaseSRWLockExclusive(&g_modulesLock);
 }
 
-// The crash's stack (see CrashLogger), with the modules taken (g_modulesLock held).
-static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c) {
+// The crash's stack (see CrashLogger), with the modules taken (g_modulesLock held). `frames`:
+// the crash handler's own frames begin below it.
+static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c, const ULONG_PTR* frames) {
     Log(1, "  registers: eip %08lx esp %08lx ebp %08lx eax %08lx ebx %08lx ecx %08lx edx %08lx esi %08lx edi %08lx",
         c->Eip, c->Esp, c->Ebp, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi);
     const auto* sp = reinterpret_cast<const ULONG_PTR*>(c->Esp);
@@ -525,7 +528,7 @@ static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c) {
     const ULONG_PTR* top;
     const bool inStack = StackAround(sp, low, top);
     const StackModule* crashed = faulted;
-    for (const ULONG_PTR* p = sp; !crashed && inStack && p < top && p < sp + 512; p++) crashed = ReturnAt(p);
+    for (const ULONG_PTR* p = sp; !crashed && inStack && p < top && p < sp + 512; p++) crashed = ReturnTo(*p);
     if (!own && crashed && crashed != exe && crashed != self) {
         char label[96];
         snprintf(label, sizeof(label), "stack outside %s (return addresses, innermost first)", crashed->name);
@@ -534,7 +537,8 @@ static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c) {
     // The thread's whole stack by its own limits, not ESP's (after a return through a broken
     // stack, as in Mega Man X5 with AMD's hook DLL, ESP is anywhere): the calls into the game
     // and dd2d9 found on it, outermost first, each with its place from ESP. The live chain,
-    // then older leftovers.
+    // then older leftovers, down to this handler's own frames (below `frames`: they change as
+    // they are read).
     const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(CurrentTeb());
     const auto* base = static_cast<const ULONG_PTR*>(tib->StackBase);
     const auto* limit = static_cast<const ULONG_PTR*>(tib->StackLimit);
@@ -543,10 +547,11 @@ static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c) {
     char where[24];
     size_t used = 0;
     int count = 0, lines = 0;
-    for (const ULONG_PTR* p = base - 1; p >= limit && lines < 8; p--) {
-        const StackModule* m = ReturnAt(p);
+    for (const ULONG_PTR* p = base - 1; p >= limit && p > frames && lines < 8; p--) {
+        const ULONG_PTR value = *p;
+        const StackModule* m = ReturnTo(value);
         if (!m || (m != exe && m != self)) continue;
-        if (!Append(line, sizeof(line), used, count, m, *p, FromEsp(where, sizeof(where), p, c->Esp))) break;
+        if (!Append(line, sizeof(line), used, count, m, value, FromEsp(where, sizeof(where), p, c->Esp))) break;
         if (count == 16) {
             Log(1, "  whole stack, the game's and dd2d9's, outermost first (%d): %s", ++lines, line);
             used = 0;
@@ -554,11 +559,16 @@ static void LogCrashStack(const EXCEPTION_RECORD* er, const CONTEXT* c) {
         }
     }
     if (count) Log(1, "  whole stack, the game's and dd2d9's, outermost first (%d): %s", ++lines, line);
-    // The exception handler chain (FS:[0]): a record below ESP would be stale, its handler
-    // putting ESP back where nothing lives any more.
+    // The exception handler chain (FS:[0]), from the crash's own (those of this handler's frames,
+    // below `frames`, left out). A record below ESP would be stale, its handler putting ESP back
+    // where nothing lives any more.
     used = 0;
     count = 0;
     const auto* rec = static_cast<const EXCEPTION_REGISTRATION_RECORD*>(tib->ExceptionList);
+    for (int i = 0; i < 64 && rec && reinterpret_cast<const ULONG_PTR*>(rec) < frames &&
+                    reinterpret_cast<const ULONG_PTR*>(rec) >= limit;
+         i++)
+        rec = rec->Next;
     for (int i = 0; i < 12 && rec && reinterpret_cast<ULONG_PTR>(rec) != ~ULONG_PTR(0); i++) {
         const auto* r = reinterpret_cast<const ULONG_PTR*>(rec);
         if (r < limit || r + 2 > base) {
@@ -623,7 +633,7 @@ static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS* ep) {
         LogReturns(reinterpret_cast<const ULONG_PTR*>(ep->ContextRecord->Esp), "stack (return addresses, innermost first)",
                    nullptr, nullptr);
     else if (modules)
-        LogCrashStack(ep->ExceptionRecord, ep->ContextRecord);
+        LogCrashStack(ep->ExceptionRecord, ep->ContextRecord, static_cast<const ULONG_PTR*>(__builtin_frame_address(0)));
 #endif
     if (modules) ReleaseSRWLockExclusive(&g_modulesLock);
     return EXCEPTION_CONTINUE_SEARCH;

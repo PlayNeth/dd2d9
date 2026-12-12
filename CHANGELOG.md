@@ -3,6 +3,13 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.1.2
+- **The crash log's whole-stack line no longer shows made-up entries** (such as
+  `ddraw.dll+0x8623e610`). It went on into the crash handler's own stack, which changes while
+  it is read, and read each value twice; it now stops where the handler's frames begin and
+  reads each value once, as the other stack lines now do too. The exception handler chain
+  leaves out the handler's own records.
+
 ## 2.1.1
 - **Faster 16-bit and 32-bit colour fills.** `Surface::FillCore` now fills 16-bit and 32-bit
   rows with SSE2 stores, and all CPU pixel conversion, blitting, and fill paths use
