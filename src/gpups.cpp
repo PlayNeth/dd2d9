@@ -35,11 +35,11 @@ namespace {
 // Register types (D3DSPR_*), split as the tokens hold them.
 enum RegType : DWORD { kTemp = 0, kInput = 1, kConst = 2, kTexture = 3, kColorOut = 8, kSampler = 10 };
 enum Op : DWORD {
-    kMov = 1, kAdd = 2, kMad = 4, kMul = 5, kRcp = 6, kDp3 = 8, kMin = 10, kMax = 11, kExp = 14, kFrc = 19,
-    kLrp = 18, kCmp = 88, kDcl = 31, kDef = 81, kTexld = 66, kEnd = 0xFFFF
+    kMov = 1, kAdd = 2, kMad = 4, kMul = 5, kRcp = 6, kDp3 = 8, kDp4 = 9, kMin = 10, kMax = 11, kExp = 14,
+    kLrp = 18, kFrc = 19, kAbs = 35, kDcl = 31, kTexkill = 65, kTexld = 66, kDef = 81, kCmp = 88, kEnd = 0xFFFF
 };
 constexpr DWORD kXyzw = 0xE4, kXxxx = 0x00, kYyyy = 0x55, kZzzz = 0xAA, kWwww = 0xFF;
-constexpr DWORD kMaskAll = 0xF, kMaskRgb = 0x7, kMaskA = 0x8, kMaskX = 0x1, kMaskY = 0x2, kMaskXy = 0x3;
+constexpr DWORD kMaskAll = 0xF, kMaskRgb = 0x7, kMaskA = 0x8, kMaskX = 0x1, kMaskY = 0x2, kMaskZ = 0x4, kMaskXy = 0x3;
 
 DWORD RegBits(DWORD type, DWORD n) { return ((type & 7) << 28) | ((type & 0x18) << 8) | n; }
 
@@ -103,6 +103,11 @@ struct Emit {
         code.push_back(SrcTok(coord));
         code.push_back(SrcTok(Src{kSampler, sampler, kXyzw, false}));
         tex++;
+    }
+    void Texkill(DWORD temp) {
+        code.push_back(kTexkill | (1u << 24));
+        code.push_back(Dst(kTemp, temp, kMaskAll, false));
+        arith++;
     }
 };
 
@@ -411,6 +416,141 @@ void BuildStretchPs(std::vector<DWORD>* code) {
     e.A(kMov, 2, kMaskY, {R(1, kXxxx)});
     e.Texld(3, R(2), 0);
     e.Ins(kMov, e.Dst(kColorOut, 0, kMaskAll, false), {R(3)});
+    e.code.push_back(kEnd);
+    *code = std::move(e.code);
+}
+
+namespace {
+
+// Emits BT.601 video-level coefficients into constants baseC..baseC+2 (matches fourcc.cpp YuvToArgb).
+void DefYuvCoeffs(Emit& e, DWORD baseC) {
+    constexpr float yk = 298.0f / 256.0f;
+    e.Def(baseC + 0, yk, 0.0f, 409.0f / 256.0f, (-298.0f * 16.0f - 409.0f * 128.0f) / (256.0f * 255.0f));
+    e.Def(baseC + 1, yk, -100.0f / 256.0f, -208.0f / 256.0f, (-298.0f * 16.0f + 308.0f * 128.0f) / (256.0f * 255.0f));
+    e.Def(baseC + 2, yk, 516.0f / 256.0f, 0.0f, (-298.0f * 16.0f - 516.0f * 128.0f) / (256.0f * 255.0f));
+}
+
+// Loads Y (s0), U (uSampler), V (vSampler) at `coord` into r0 = (Y, U, V, 1), uses r1 and r2 as scratch.
+void EmitLoadYuv(Emit& e, const Src& coord, DWORD uSampler, DWORD vSampler, const Src& oneConst) {
+    e.Texld(0, coord, 0);
+    e.Texld(1, coord, uSampler);
+    e.Texld(2, coord, vSampler);
+    e.A(kMov, 0, kMaskY, {R(1, kXxxx)});
+    e.A(kMov, 0, kMaskZ, {R(2, kXxxx)});
+    e.A(kMov, 0, kMaskA, {oneConst});
+}
+
+// Converts r0 = (Y, U, V, 1) in-place to BT.601 RGB (saturated 0..1) using `r1` (initialized), `baseC..baseC+2`.
+void EmitYuvToRgb(Emit& e, DWORD baseC, const Src& oneConst, bool writeOutAlpha) {
+    e.A(kDp4, 1, kMaskX, {R(0), C(baseC + 0)}, true);
+    e.A(kDp4, 1, kMaskY, {R(0), C(baseC + 1)}, true);
+    e.A(kDp4, 1, kMaskZ, {R(0), C(baseC + 2)}, true);
+    e.A(kMov, 0, kMaskRgb, {R(1)});
+    if (writeOutAlpha) e.A(kMov, 0, kMaskA, {oneConst});
+}
+
+// Key range check matching |rgb + mid| + half + eps < 0 (sets `tmp` whole first; max channel residual stored in tmp.x).
+void EmitKeyBoxResidual(Emit& e, DWORD tmp, DWORD sampleReg, DWORD midC, DWORD halfC, const Src& zeroConst) {
+    e.A(kMov, tmp, kMaskAll, {zeroConst});
+    e.A(kAdd, tmp, kMaskRgb, {R(sampleReg), C(midC)});
+    e.A(kAbs, tmp, kMaskRgb, {R(tmp)});
+    e.A(kAdd, tmp, kMaskRgb, {R(tmp), C(halfC)});
+    e.A(kMax, tmp, kMaskX, {R(tmp, kXxxx), R(tmp, kYyyy)});
+    e.A(kMax, tmp, kMaskX, {R(tmp, kXxxx), R(tmp, kZzzz)});
+}
+
+}  // namespace
+
+void BuildOverlayPs(bool yuv, std::vector<DWORD>* code) {
+    Emit e;
+    e.code.push_back(0xFFFF0200);
+    e.DclInput(kTexture, 0);
+    e.DclInput(kTexture, 1);
+    e.DclInput(kTexture, 2);
+    e.DclSampler(0, 2);
+    e.DclSampler(1, 2);
+    e.DclSampler(2, 2);
+    e.DclSampler(3, 2);
+    if (yuv) {
+        e.DclSampler(4, 2);
+        e.DclSampler(5, 2);
+    }
+    e.Def(4, 1.0f, 0.0f, 10.0f, -1.0f);  // c4 = (1, 0, 10, -1)
+    if (yuv) DefYuvCoeffs(e, 14);         // c14..c16
+    e.A(kMov, 4, kMaskAll, {C(4, kYyyy)});
+    e.A(kMov, 8, kMaskAll, {C(4, kYyyy)});
+    e.A(kMov, 9, kMaskAll, {C(4, kXxxx)});
+    e.A(kMov, 11, kMaskAll, {C(4, kYyyy)});
+    if (yuv) {
+        EmitLoadYuv(e, T(0), 4, 5, C(4, kXxxx));
+        EmitYuvToRgb(e, 14, C(4, kXxxx), true);
+    } else {
+        e.Texld(0, T(0), 0);
+    }
+    e.Texld(1, T(1), 1);
+    e.Texld(2, T(1), 2);
+    e.Texld(5, T(2), 3);
+    // Source key: r3.x = max(|r0.rgb + c0| + c6) + c3.y; r4.x = (r3.x - 1) * c3.z + 1
+    EmitKeyBoxResidual(e, 3, 0, 0, 6, C(4, kYyyy));
+    e.A(kAdd, 3, kMaskX, {R(3, kXxxx), C(3, kYyyy)});
+    e.A(kAdd, 4, kMaskX, {R(3, kXxxx), C(4, kWwww)});
+    e.A(kMad, 4, kMaskX, {R(4, kXxxx), C(3, kZzzz), R(9, kXxxx)});
+    // Dest key against frame (s1, c1/c7) and GDI (s2, c5/c8): r6.x = min(r6.x, r7.x) + c2.z; r8.x = (-r6.x - 1)*c2.y + 1
+    EmitKeyBoxResidual(e, 6, 1, 1, 7, C(4, kYyyy));
+    EmitKeyBoxResidual(e, 7, 2, 5, 8, C(4, kYyyy));
+    e.A(kAdd, 7, kMaskX, {R(7, kXxxx), C(2, kXxxx)});
+    e.A(kMin, 6, kMaskX, {R(6, kXxxx), R(7, kXxxx)});
+    e.A(kAdd, 6, kMaskX, {R(6, kXxxx), C(2, kZzzz)});
+    e.A(kAdd, 8, kMaskX, {Neg(R(6, kXxxx)), C(4, kWwww)});
+    e.A(kMad, 8, kMaskX, {R(8, kXxxx), C(2, kYyyy), R(9, kXxxx)});
+    e.A(kMin, 4, kMaskAll, {R(4, kXxxx), R(8, kXxxx)});
+    e.Texkill(4);
+    // Alpha & colour matrix: r11.x = (r0.w * c12.x + c12.y) * (r5.w * c13.x + c13.y); r0.w = 1
+    e.A(kMad, 11, kMaskX, {R(0, kWwww), C(12, kXxxx), C(12, kYyyy)});
+    e.A(kMad, 5, kMaskX, {R(5, kWwww), C(13, kXxxx), C(13, kYyyy)});
+    e.A(kMul, 11, kMaskX, {R(11, kXxxx), R(5, kXxxx)});
+    e.A(kMov, 0, kMaskA, {R(9, kXxxx)});
+    e.A(kMov, 10, kMaskAll, {C(4, kYyyy)});
+    e.A(kDp4, 10, kMaskX, {R(0), C(9)});
+    e.A(kDp4, 10, kMaskY, {R(0), C(10)});
+    e.A(kDp4, 10, kMaskZ, {R(0), C(11)});
+    e.A(kMov, 10, kMaskA, {R(11, kXxxx)});
+    e.Ins(kMov, e.Dst(kColorOut, 0, kMaskAll, false), {R(10)});
+    e.code.push_back(kEnd);
+    *code = std::move(e.code);
+}
+
+void BuildYuvBlitPs(bool stretched, bool keyed, std::vector<DWORD>* code) {
+    Emit e;
+    e.code.push_back(0xFFFF0200);
+    e.DclInput(kTexture, 0);
+    if (stretched) e.DclInput(kTexture, 1);
+    e.DclSampler(0, 2);  // Y
+    e.DclSampler(1, 2);  // U
+    e.DclSampler(2, 2);  // V
+    if (stretched) {
+        e.DclSampler(3, 2);  // col map
+        e.DclSampler(4, 2);  // row map
+    }
+    e.Def(3, 1.0f, 0.0f, -0.5f / 255.0f, 0.0f);  // c3 = (1, 0, -0.5/255, 0)
+    DefYuvCoeffs(e, 4);                           // c4..c6
+    if (stretched) {
+        e.Texld(0, T(0), 3);
+        e.Texld(1, T(1), 4);
+        e.A(kMov, 4, kMaskAll, {R(0)});
+        e.A(kMov, 4, kMaskY, {R(1, kXxxx)});
+        EmitLoadYuv(e, R(4), 1, 2, C(3, kXxxx));
+    } else {
+        EmitLoadYuv(e, T(0), 1, 2, C(3, kXxxx));
+    }
+    if (keyed) {
+        // c0 = -mid (Y,U,V,0), c1 = -half (Y,U,V,0): kill where |yuv - mid| - half - 0.5/255 < 0.
+        EmitKeyBoxResidual(e, 3, 0, 0, 1, C(3, kYyyy));
+        e.A(kAdd, 3, kMaskX, {R(3, kXxxx), C(3, kZzzz)});
+        e.Texkill(3);
+    }
+    EmitYuvToRgb(e, 4, C(3, kXxxx), true);
+    e.Ins(kMov, e.Dst(kColorOut, 0, kMaskAll, false), {R(0)});
     e.code.push_back(kEnd);
     *code = std::move(e.code);
 }

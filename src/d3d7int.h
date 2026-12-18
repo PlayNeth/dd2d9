@@ -91,6 +91,7 @@ public:
         d3d_->AddRef();  // its buffer surface holds the DirectDraw interface (D §CreateVertexBuffer)
     }
     ~VertexBuffer7() {
+        DropGpuVb(gpuVb_);
         d3d_->Release();
     }
 
@@ -149,6 +150,7 @@ public:
     bool hasClipCodes_ = false;
     bool optimized_ = false;
     DWORD locks_ = 0;
+    GpuVb* gpuVb_ = nullptr;
 
 private:
     LONG ref_ = 1;
@@ -395,7 +397,7 @@ private:
     HRESULT Replay(const StateBlock* b);
     DWORD NewHandle(StateBlock* b);
     HRESULT DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
-                       bool fromVB);
+                       bool fromVB, const GpuContext::VbRef* vbRef = nullptr);
     HRESULT DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni);
     const WORD* SafeIndices(const WORD* idx, DWORD ni, DWORD n);
     DWORD ClipSpacePlanes(float (*out)[4]) const;

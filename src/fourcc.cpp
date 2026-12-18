@@ -248,6 +248,12 @@ inline __m128i Shift8(Sum4x2 s) { return _mm_packs_epi32(_mm_srai_epi32(s.lo, 8)
 inline __m128i K(int lowFactor, int highFactor) {
     return _mm_set1_epi32(int((uint32_t(uint16_t(highFactor)) << 16) | uint16_t(lowFactor)));
 }
+inline void StoreU32x2(__m128i uv8, uint8_t* uOut, uint8_t* vOut) {
+    const uint32_t u4 = uint32_t(_mm_cvtsi128_si32(uv8));
+    const uint32_t v4 = uint32_t(_mm_cvtsi128_si32(_mm_srli_si128(uv8, 4)));
+    memcpy(uOut, &u4, 4);
+    memcpy(vOut, &v4, 4);
+}
 
 inline void YuvToArgb8(__m128i y, __m128i u, __m128i v, uint8_t* out) {
     const __m128i c = _mm_sub_epi16(y, _mm_set1_epi16(16)), d = _mm_sub_epi16(u, _mm_set1_epi16(128)),
@@ -304,8 +310,22 @@ static void DecodeYuv(const Buffer* b, const ArgbWindow& o, int y0, int y1, int 
     }
 }
 
+// Eight A8R8G8B8 pixels at `src` into eight 16-bit Y, U, V lanes (0..255), matching EncodeYuv.
+inline void ArgbToYuv8(const uint32_t* src, __m128i* outY, __m128i* outU, __m128i* outV) {
+    const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+    const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 4));
+    const __m128i m8 = _mm_set1_epi32(0xFF), one = _mm_set1_epi16(1);
+    const __m128i b = _mm_packs_epi32(_mm_and_si128(p0, m8), _mm_and_si128(p1, m8));
+    const __m128i g = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 8), m8), _mm_and_si128(_mm_srli_epi32(p1, 8), m8));
+    const __m128i r = _mm_packs_epi32(_mm_and_si128(_mm_srli_epi32(p0, 16), m8), _mm_and_si128(_mm_srli_epi32(p1, 16), m8));
+    *outY = _mm_add_epi16(Shift8(Add(MulAdd(r, g, K(66, 129)), MulAdd(b, one, K(25, 128)))), _mm_set1_epi16(16));
+    *outU = _mm_add_epi16(Shift8(Add(MulAdd(r, g, K(-38, -74)), MulAdd(b, one, K(112, 128)))), _mm_set1_epi16(128));
+    *outV = _mm_add_epi16(Shift8(Add(MulAdd(r, g, K(112, -94)), MulAdd(b, one, K(-18, 128)))), _mm_set1_epi16(128));
+}
+
 static void EncodeYuv(const ArgbWindow& src, Buffer* b, const RECT& r) {
     const YuvLayout l = Layout(b->fmt.fourCC);
+    const bool uyvy = b->fmt.fourCC == MAKEFOURCC('U', 'Y', 'V', 'Y');
     const bool lastAlone = (b->w & 1) && b->pitch < LONG(b->w + 1) * 2;
     const int x0 = std::max<LONG>(r.left, 0) & ~1, x1 = std::min<LONG>(r.right, b->w);
     const int y0 = std::max<LONG>(r.top, 0), y1 = std::min<LONG>(r.bottom, b->h);
@@ -315,10 +335,25 @@ static void EncodeYuv(const ArgbWindow& src, Buffer* b, const RECT& r) {
         *u = ((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128;
         *v = ((112 * R - 94 * G - 18 * B + 128) >> 8) + 128;
     };
+    const __m128i pairOnes = _mm_set1_epi16(1), pairRound = _mm_set1_epi32(1);
     for (int y = y0; y < y1; y++) {
         const uint32_t* in = src.Row(y);
         uint8_t* row = b->bits + size_t(y) * b->pitch;
-        for (int x = x0; x < x1; x += 2) {
+        int x = x0;
+        for (; x + 8 <= x1; x += 8) {
+            __m128i ys, us, vs;
+            ArgbToYuv8(in + (x - src.left), &ys, &us, &vs);
+            const __m128i y8 = _mm_packus_epi16(ys, ys);
+            const __m128i uPair = _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(us, pairOnes), pairRound), 1),
+                                                  _mm_setzero_si128());
+            const __m128i vPair = _mm_packs_epi32(_mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(vs, pairOnes), pairRound), 1),
+                                                  _mm_setzero_si128());
+            const __m128i uv16 = _mm_unpacklo_epi16(uPair, vPair);
+            const __m128i uv8 = _mm_packus_epi16(uv16, uv16);
+            const __m128i packed = uyvy ? _mm_unpacklo_epi8(uv8, y8) : _mm_unpacklo_epi8(y8, uv8);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + size_t(x) * 2), packed);
+        }
+        for (; x < x1; x += 2) {
             uint8_t* p = row + size_t(x) * 2;
             int ya, ua, va, yb, ub, vb;
             luma(in[x - src.left], &ya, &ua, &va);
@@ -386,8 +421,30 @@ static void EncodePlanar(const ArgbWindow& in, Buffer* b, const RECT& r) {
     const int x0 = std::max<LONG>(r.left, 0) & ~1, x1 = std::min<LONG>(r.right, b->w);
     const int y0 = std::max<LONG>(r.top, 0) & ~1, y1 = std::min<LONG>(r.bottom, b->h);
     auto px = [&](int x, int y) { return in.Row(y)[x - in.left]; };
+    const __m128i pairOnes = _mm_set1_epi16(1), blockRound = _mm_set1_epi32(2);
     for (int y = y0; y < y1; y += 2) {
-        for (int x = x0; x < x1; x += 2) {
+        int x = x0;
+        if (y + 1 < b->h) {
+            const uint32_t* in0 = in.Row(y);
+            const uint32_t* in1 = in.Row(y + 1);
+            uint8_t* yr0 = p.y + size_t(y) * b->pitch;
+            uint8_t* yr1 = p.y + size_t(y + 1) * b->pitch;
+            uint8_t* ur = p.u + size_t(y / 2) * p.cp;
+            uint8_t* vr = p.v + size_t(y / 2) * p.cp;
+            for (; x + 8 <= x1; x += 8) {
+                __m128i yA, uA, vA, yB, uB, vB;
+                ArgbToYuv8(in0 + (x - in.left), &yA, &uA, &vA);
+                ArgbToYuv8(in1 + (x - in.left), &yB, &uB, &vB);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(yr0 + x), _mm_packus_epi16(yA, yA));
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(yr1 + x), _mm_packus_epi16(yB, yB));
+                const __m128i uSum = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_add_epi16(uA, uB), pairOnes), blockRound), 2);
+                const __m128i vSum = _mm_srli_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_add_epi16(vA, vB), pairOnes), blockRound), 2);
+                const __m128i uv16 = _mm_packs_epi32(uSum, vSum);
+                const __m128i uv8 = _mm_packus_epi16(uv16, uv16);
+                StoreU32x2(uv8, ur + x / 2, vr + x / 2);
+            }
+        }
+        for (; x < x1; x += 2) {
             int us = 0, vs = 0, n = 0;
             for (int dy = 0; dy < 2 && y + dy < b->h; dy++)
                 for (int dx = 0; dx < 2 && x + dx < b->w; dx++) {
@@ -442,6 +499,65 @@ static void KeyYuv(DWORD fourCC, DWORD key, int* y, int* u, int* v) {
         *y = p[l.y0], *u = p[l.u], *v = p[l.v];
     } else {
         *y = int(key & 255), *u = int((key >> 8) & 255), *v = int((key >> 16) & 255);
+    }
+}
+
+void ExtractYuvKey(DWORD fourCC, DWORD key, uint8_t* y, uint8_t* u, uint8_t* v) {
+    int iy, iu, iv;
+    KeyYuv(fourCC, key, &iy, &iu, &iv);
+    *y = uint8_t(iy);
+    *u = uint8_t(iu);
+    *v = uint8_t(iv);
+}
+
+void ExtractYuvPlanes(const Buffer* b, int fieldRow, uint8_t* yDst, int yPitch, uint8_t* uDst, int uPitch, uint8_t* vDst,
+                      int vPitch) {
+    const int h = fieldRow >= 0 ? (b->h - fieldRow + 1) / 2 : b->h;
+    const int cw = (b->w + 1) / 2;
+    if (b->fmt.Planar()) {
+        const Planes p = PlanesOf(b);
+        for (int r = 0; r < h; r++) {
+            const int sy = fieldRow >= 0 ? 2 * r + fieldRow : r;
+            memcpy(yDst + size_t(r) * yPitch, p.y + size_t(sy) * b->pitch, size_t(b->w));
+        }
+        const int ch = fieldRow >= 0 ? h : (b->h + 1) / 2;
+        for (int r = 0; r < ch; r++) {
+            const int sy = fieldRow >= 0 ? (2 * r + fieldRow) / 2 : r;
+            memcpy(uDst + size_t(r) * uPitch, p.u + size_t(sy) * p.cp, size_t(cw));
+            memcpy(vDst + size_t(r) * vPitch, p.v + size_t(sy) * p.cp, size_t(cw));
+        }
+        return;
+    }
+    const YuvLayout l = Layout(b->fmt.fourCC);
+    const bool uyvy = b->fmt.fourCC == MAKEFOURCC('U', 'Y', 'V', 'Y');
+    const bool lastAlone = (b->w & 1) && b->pitch < LONG(b->w + 1) * 2;
+    const __m128i lowBytes = _mm_set1_epi16(0x00FF);
+    const __m128i zero = _mm_setzero_si128();
+    for (int r = 0; r < h; r++) {
+        const int sy = fieldRow >= 0 ? 2 * r + fieldRow : r;
+        const uint8_t* row = b->bits + size_t(sy) * b->pitch;
+        uint8_t* yr = yDst + size_t(r) * yPitch;
+        uint8_t* ur = uDst + size_t(r) * uPitch;
+        uint8_t* vr = vDst + size_t(r) * vPitch;
+        int x = 0;
+        for (; x + 8 <= b->w; x += 8) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t(x) * 2));
+            const __m128i ys = uyvy ? _mm_srli_epi16(v, 8) : _mm_and_si128(v, lowBytes);
+            const __m128i uv = uyvy ? _mm_and_si128(v, lowBytes) : _mm_srli_epi16(v, 8);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(yr + x), _mm_packus_epi16(ys, ys));
+            const __m128i us = _mm_and_si128(uv, _mm_set1_epi32(0xFF));
+            const __m128i vs = _mm_srli_epi32(uv, 16);
+            const __m128i uv8 = _mm_packus_epi16(_mm_packs_epi32(us, vs), zero);
+            StoreU32x2(uv8, ur + x / 2, vr + x / 2);
+        }
+        for (; x < b->w; x += 2) {
+            const uint8_t* px = row + size_t(x) * 2;
+            const bool alone = x + 1 >= b->w && lastAlone;
+            yr[x] = px[l.y0];
+            if (x + 1 < b->w) yr[x + 1] = px[l.y1];
+            ur[x / 2] = alone ? 128 : px[l.u];
+            vr[x / 2] = alone ? 128 : px[l.v];
+        }
     }
 }
 

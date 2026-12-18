@@ -1,6 +1,7 @@
 // Direct3D's GPU copies of textures (see gpures.h, gpuint.h).
 #include "gpuint.h"
 
+#include "fourcc.h"
 #include "quadpass.h"
 
 #include <algorithm>
@@ -655,6 +656,48 @@ IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, boo
     t->shownKeyed = look.keyed;
     *palette = t->idxPal;
     return t->idx;
+}
+
+bool EnsureYuvTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, IDirect3DTexture9* out[3]) {
+    Buffer* b = s->buf;
+    if (!b->fmt.Yuv() && !b->fmt.Planar()) return false;
+    if (s->gpuTex && s->gpuTex->gpu != &gpu) return false;
+    if (!s->gpuTex) s->gpuTex = NewOwner<GpuTex>(gpu, s);
+    GpuTex* t = s->gpuTex;
+    const int w = b->w, h = b->h, cw = (w + 1) / 2, ch = b->fmt.Planar() ? (h + 1) / 2 : h;
+    if (!t->yuv[0] || !t->yuv[1] || !t->yuv[2] || t->yuvW != w || t->yuvH != h || t->yuvCw != cw || t->yuvCh != ch) {
+        t->DropYuv();
+        const int ws[3] = {w, cw, cw}, hs[3] = {h, ch, ch};
+        for (int i = 0; i < 3; i++) {
+            if (FAILED(d->CreateTexture(ws[i], hs[i], 1, D3DUSAGE_DYNAMIC, D3DFMT_L8, D3DPOOL_DEFAULT, &t->yuv[i], nullptr)) &&
+                FAILED(d->CreateTexture(ws[i], hs[i], 1, 0, D3DFMT_L8, D3DPOOL_MANAGED, &t->yuv[i], nullptr))) {
+                t->DropYuv();
+                return false;
+            }
+        }
+        t->yuvW = w;
+        t->yuvH = h;
+        t->yuvCw = cw;
+        t->yuvCh = ch;
+    }
+    if (t->yuvBuf != b || t->yuvSerial != b->cpuSerial) {
+        D3DLOCKED_RECT lr[3];
+        D3DSURFACE_DESC sd;
+        const DWORD lockFlag = (SUCCEEDED(t->yuv[0]->GetLevelDesc(0, &sd)) && sd.Pool == D3DPOOL_DEFAULT) ? D3DLOCK_DISCARD : 0;
+        for (int i = 0; i < 3; i++) {
+            if (FAILED(t->yuv[i]->LockRect(0, &lr[i], nullptr, lockFlag))) {
+                for (int k = 0; k < i; k++) t->yuv[k]->UnlockRect(0);
+                return false;
+            }
+        }
+        ExtractYuvPlanes(b, -1, static_cast<uint8_t*>(lr[0].pBits), lr[0].Pitch, static_cast<uint8_t*>(lr[1].pBits), lr[1].Pitch,
+                         static_cast<uint8_t*>(lr[2].pBits), lr[2].Pitch);
+        for (int i = 0; i < 3; i++) t->yuv[i]->UnlockRect(0);
+        t->yuvBuf = b;
+        t->yuvSerial = b->cpuSerial;
+    }
+    for (int i = 0; i < 3; i++) out[i] = t->yuv[i];
+    return true;
 }
 
 void GpuSurfaceGone(Surface* s) {

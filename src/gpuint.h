@@ -280,6 +280,8 @@ void CopyToMs(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
 void Resolve(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
 void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
 void ReadBack(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
+bool SyncGpuDirty(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const std::vector<RECT>& clips, bool forceUpload);
+bool CanPresentFromGpu(const Surface* dst);
 // gpudepth.cpp
 bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part = nullptr);
 void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
@@ -411,11 +413,27 @@ struct GpuTex final : Gpu::Owner, GpuTexCopy {
         idxPalMade = false;
     }
 
+    // Planar L8 textures (Y, U, V) for GPU FourCC YUV video blits (gpu2d.cpp / gputex.cpp).
+    IDirect3DTexture9* yuv[3] = {};
+    int yuvW = 0, yuvH = 0, yuvCw = 0, yuvCh = 0;
+    const Buffer* yuvBuf = nullptr;
+    unsigned yuvSerial = 0;
+    void DropYuv() {
+        for (IDirect3DTexture9*& t : yuv) {
+            if (t) t->Release();
+            t = nullptr;
+        }
+        yuvBuf = nullptr;
+        yuvW = yuvH = yuvCw = yuvCh = 0;
+        yuvSerial = 0;
+    }
+
     GpuTex(Gpu* g, Surface* s) : gpu(g), top(s) {}
     void DropAll() {
         Drop();
         DropAlt();
         DropIdx();
+        DropYuv();
     }
     void Drop() {
         if (tex) tex->Release();
@@ -440,6 +458,26 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
 // gpups: an 8-bit texture of one level as indices and palette (GpuTex::idx); null where it
 // isn't one (then EnsureTex's converted copy).
 IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool colorKey, IDirect3DTexture9** palette);
+bool EnsureYuvTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, IDirect3DTexture9* out[3]);
+
+// Backing for optimized IDirect3DVertexBuffer7 in D3DPOOL_DEFAULT (gpudraw.cpp).
+struct GpuVb final : Gpu::Owner {
+    Gpu* gpu;
+    IDirect3DVertexBuffer9* buf = nullptr;
+    UINT bytes = 0;
+    bool failed = false;
+    explicit GpuVb(Gpu* g) : gpu(g) {}
+    void ReleaseGpuResources() override {
+        if (buf) buf->Release();
+        buf = nullptr;
+        bytes = 0;
+        failed = false;
+    }
+    void GpuReleased() override {
+        ReleaseGpuResources();
+        gpu = nullptr;
+    }
+};
 
 // ---------------------------------------------------------------- drawing context (gpucontext.cpp, gpudraw.cpp)
 
@@ -558,6 +596,8 @@ struct GpuContext::Impl final : Gpu::Owner {
     DWORD lastFvf = 0xFFFFFFFF;  // Decl's last answer (most draws use the FVF of the one before)
     IDirect3DVertexDeclaration9* lastDecl = nullptr;
     std::vector<uint8_t> scratch;
+    IDirect3DIndexBuffer9* dynIb = nullptr;
+    UINT ibCap = 0, ibPos = 0;
 
     explicit Impl(Gpu& g) : gpu(g) {
         for (DWORD s = 0; s < 8; s++) {  // D3D9's defaults
@@ -587,6 +627,9 @@ struct GpuContext::Impl final : Gpu::Owner {
         if (litVs) litVs->Release();
         if (tlVs) tlVs->Release();
         litVs = tlVs = nullptr;
+        if (dynIb) dynIb->Release();
+        dynIb = nullptr;
+        ibCap = ibPos = 0;
         ReleasePs();
     }
 

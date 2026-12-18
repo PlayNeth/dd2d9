@@ -18,6 +18,7 @@ class Surface;
 struct Buffer;
 struct GpuSurf;
 struct GpuTex;
+struct GpuVb;
 
 // ---------------------------------------------------------------- surfaces' GPU copies
 // A surface's pixels live in its Buffer. A render target or Z buffer Direct3D draws into
@@ -50,6 +51,10 @@ bool GpuSprite(Surface* dst, const RECT& d, Surface* src, const RECT& s, const s
 // A colour fill (`value` the destination's pixel) of a render target whose newest pixels are
 // on the GPU: done there. false: the CPU fills (reading it back). g_lock held.
 bool GpuColorFill(Surface* dst, const std::vector<RECT>& clips, DWORD value);
+// A YUV/Planar FourCC Blt (`src` decoded and optionally colour-keyed/stretched/mirrored on the
+// GPU onto a render target or gpu2d flip chain). false: fall back to CPU BltFourCC. g_lock held.
+bool GpuFourCC(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std::vector<RECT>& clips, bool keyed,
+               DWORD keyLo, DWORD keyHi, bool mirrorX, bool mirrorY);
 // The buffer's render target when its GPU copy is the newest (Direct3D drew there since
 // the CPU copy was last read back), for presenting it as it is; null otherwise. Gpu lock held.
 IDirect3DSurface9* GpuNewestSurface(Buffer* b);
@@ -71,6 +76,9 @@ bool TextureHasAlpha(const Surface* s);
 // Buffer::Release / the Surface destructor: their GPU copies go. g_lock held.
 void GpuBufferGone(Buffer* b);
 void GpuSurfaceGone(Surface* s);
+// D3D9 backing for static / optimized Direct3D 7 vertex buffers (gpudraw.cpp). g_lock held.
+GpuVb* NewGpuVb(Gpu& gpu);
+void DropGpuVb(GpuVb* vb);
 
 // ---------------------------------------------------------------- caps
 // What Direct3D 7 reports for its hardware devices, from the Direct3D 9 adapter.
@@ -142,8 +150,14 @@ public:
         UINT firstVertex, vertexCount, firstIndex, indexCount, primCount;
         bool indexed;
     };
+    struct VbRef {
+        GpuVb* vb = nullptr;
+        const void* mem = nullptr;
+        UINT stride = 0, totalVerts = 0, start = 0;
+    };
     void Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount, const WORD* indices,
-              UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs = nullptr, UINT segCount = 0);
+              UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs = nullptr, UINT segCount = 0,
+              const VbRef* vb = nullptr);
     // gpulit.cpp: untransformed vertices through the lighting vertex shader.
     // toClip: the model to the game's clip space (x and y -w to w, z 0 to w) of the viewport
     // rectangle `rect` (screen x, y, width, height), or of the one SetViewport gave

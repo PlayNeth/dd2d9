@@ -482,6 +482,195 @@ void RunWindowed(IDirectDraw7* dd, HWND hwnd) {
     if (primary) primary->Release();
 }
 
+// GPU render target source blitted with colour key + mirror onto a second render target, and an
+// Optimize()d IDirect3DVertexBuffer7 drawn indexed & non-indexed with non-zero vertex start.
+void RunGpuSourceAndOptVb(IDirectDraw7* dd) {
+    IDirect3D7* d3d = nullptr;
+    if (FAILED(dd->QueryInterface(IID_IDirect3D7, reinterpret_cast<void**>(&d3d)))) return;
+    auto mkRt = [&](int w, int h) -> IDirectDrawSurface7* {
+        DDSURFACEDESC2 sd = {};
+        sd.dwSize = sizeof(sd);
+        sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+        sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
+        sd.dwWidth = DWORD(w);
+        sd.dwHeight = DWORD(h);
+        Format(&sd.ddpfPixelFormat, 32);
+        IDirectDrawSurface7* s = nullptr;
+        dd->CreateSurface(&sd, &s, nullptr);
+        return s;
+    };
+    IDirectDrawSurface7* rtDst = mkRt(kW, kH);
+    IDirectDrawSurface7* rtSrc = mkRt(16, 16);
+    IDirect3DDevice7* dev = nullptr;
+    if (rtDst && rtSrc) d3d->CreateDevice(IID_IDirect3DHALDevice, rtSrc, &dev);
+    if (dev) {
+        D3DVIEWPORT7 vp = {0, 0, 16, 16, 0.0f, 1.0f};
+        dev->SetViewport(&vp);
+        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF00FF00u, 1.0f, 0);
+        D3DTLVERTEX tri[6] = {};
+        // Padding vertices 0..2, real green/red triangle on 3..5 to test vb->start != 0
+        for (int i = 0; i < 6; i++) tri[i].rhw = 1.0f, tri[i].color = i >= 3 ? 0xFFFF0000u : 0xFF0000FFu;
+        tri[3].sx = 0.0f;  tri[3].sy = 0.0f;
+        tri[4].sx = 8.0f;  tri[4].sy = 0.0f;
+        tri[5].sx = 0.0f;  tri[5].sy = 16.0f;
+        D3DVERTEXBUFFERDESC vbd = {sizeof(vbd), 0, D3DFVF_TLVERTEX, 6};
+        IDirect3DVertexBuffer7* vb = nullptr;
+        if (SUCCEEDED(d3d->CreateVertexBuffer(&vbd, &vb, 0))) {
+            void* p = nullptr;
+            vb->Lock(DDLOCK_WAIT, &p, nullptr);
+            memcpy(p, tri, sizeof(tri));
+            vb->Unlock();
+            CHECK(SUCCEEDED(vb->Optimize(dev, 0)), "gpu2d optvb: Optimize succeeds");
+            WORD idx[3] = {0, 1, 2};
+            dev->BeginScene();
+            dev->DrawIndexedPrimitiveVB(D3DPT_TRIANGLELIST, vb, 3, 3, idx, 3, 0);
+            dev->EndScene();
+            vb->Release();
+        }
+        dev->Release();
+    }
+    IDirect3DDevice7* devDst = nullptr;
+    if (rtDst && SUCCEEDED(d3d->CreateDevice(IID_IDirect3DHALDevice, rtDst, &devDst))) {
+        D3DVIEWPORT7 vp = {0, 0, kW, kH, 0.0f, 1.0f};
+        devDst->SetViewport(&vp);
+        devDst->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF0000FFu, 1.0f, 0);
+        DDCOLORKEY ck = {0x00FF00, 0x00FF00};
+        rtSrc->SetColorKey(DDCKEY_SRCBLT, &ck);
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        fx.dwDDFX = DDBLTFX_MIRRORLEFTRIGHT;
+        RECT dstR = {8, 8, 24, 24};
+        rtDst->Blt(&dstR, rtSrc, nullptr, DDBLT_WAIT | DDBLT_KEYSRC | DDBLT_DDFX, &fx);
+        DDSURFACEDESC2 ld = {};
+        ld.dwSize = sizeof(ld);
+        if (SUCCEEDED(rtDst->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+            auto pxAt = [&](int x, int y) {
+                return reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(ld.lpSurface) + y * ld.lPitch)[x] & 0xFFFFFFu;
+            };
+            // Mirrored horizontally: x=8..15 had green (keyed -> blue 0x0000FF), x=23 (mirrored x=0) had red (0xFF0000)
+            const DWORD leftPx = pxAt(9, 10), rightPx = pxAt(22, 9);
+            rtDst->Unlock(nullptr);
+            CHECK(leftPx == 0x0000FFu && rightPx == 0xFF0000u,
+                  "gpu2d gpu-src key+mirror & OptVB: left=%06lx right=%06lx", leftPx, rightPx);
+        }
+        devDst->Release();
+    }
+    if (rtSrc) rtSrc->Release();
+    if (rtDst) rtDst->Release();
+    d3d->Release();
+}
+
+// YUV (YUY2 and YV12) Blt with stretching & source colour key onto a gpu2d exclusive flip chain.
+void RunYuvFlip(IDirectDraw7* dd, HWND hwnd) {
+    dd->SetCooperativeLevel(hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN);
+    if (FAILED(dd->SetDisplayMode(kFw, kFh, 32, 0, 0))) {
+        dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
+        return;
+    }
+    Pump();
+    DDSURFACEDESC2 fd = {};
+    fd.dwSize = sizeof(fd);
+    fd.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+    fd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+    fd.dwBackBufferCount = 1;
+    IDirectDrawSurface7 *front = nullptr, *back = nullptr, *yuv = nullptr;
+    if (SUCCEEDED(dd->CreateSurface(&fd, &front, nullptr))) {
+        DDSCAPS2 bc = {DDSCAPS_BACKBUFFER, 0, 0, {0}};
+        front->GetAttachedSurface(&bc, &back);
+    }
+    DDSURFACEDESC2 yd = {};
+    yd.dwSize = sizeof(yd);
+    yd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+    yd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY;
+    yd.dwWidth = 8;
+    yd.dwHeight = 4;
+    yd.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    yd.ddpfPixelFormat.dwFlags = DDPF_FOURCC;
+    yd.ddpfPixelFormat.dwFourCC = MAKEFOURCC('Y', 'U', 'Y', '2');
+    dd->CreateSurface(&yd, &yuv, nullptr);
+    CHECK(yuv != nullptr, "gpu2d YUY2 surface created");
+    if (front && back && yuv) {
+        DDSURFACEDESC2 ld = {};
+        ld.dwSize = sizeof(ld);
+        yuv->Lock(nullptr, &ld, DDLOCK_WAIT, nullptr);
+        for (int y = 0; y < 4; y++) {
+            DWORD* row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(ld.lpSurface) + y * ld.lPitch);
+            row[0] = 0x80108010u;  // left pixels (0..1): video black (keyed out)
+            row[1] = 0x80EB80EBu;  // white
+            row[2] = 0x80EB80EBu;
+            row[3] = 0x80EB80EBu;
+        }
+        yuv->Unlock(nullptr);
+        DDBLTFX bfx = {};
+        bfx.dwSize = sizeof(bfx);
+        bfx.dwFillColor = 0x0000FFu;  // blue background
+        back->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &bfx);
+        DDCOLORKEY ck = {0x80108010u, 0x80108010u};
+        yuv->SetColorKey(DDCKEY_SRCBLT, &ck);
+        RECT dstR = {0, 0, 16, 8};  // 2x stretched
+        back->Blt(&dstR, yuv, nullptr, DDBLT_WAIT | DDBLT_KEYSRC, nullptr);
+        front->Flip(nullptr, DDFLIP_WAIT);
+        DDSURFACEDESC2 fl = {};
+        fl.dwSize = sizeof(fl);
+        if (SUCCEEDED(front->Lock(nullptr, &fl, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+            auto pxAt = [&](int x, int y) {
+                return reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(fl.lpSurface) + y * fl.lPitch)[x] & 0xFFFFFFu;
+            };
+            const DWORD pKey = pxAt(1, 1), pWhite = pxAt(6, 2);
+            front->Unlock(nullptr);
+            CHECK(pKey == 0x0000FFu && pWhite == 0xFFFFFFu, "gpu2d YUY2 stretched keyed: key=%06lx white=%06lx", pKey,
+                  pWhite);
+        }
+    }
+    if (yuv) yuv->Release();
+    yuv = nullptr;
+    yd.ddpfPixelFormat.dwFourCC = MAKEFOURCC('Y', 'V', '1', '2');
+    dd->CreateSurface(&yd, &yuv, nullptr);
+    CHECK(yuv != nullptr, "gpu2d YV12 surface created");
+    if (front && back && yuv) {
+        DDSURFACEDESC2 ld = {};
+        ld.dwSize = sizeof(ld);
+        yuv->Lock(nullptr, &ld, DDLOCK_WAIT, nullptr);
+        BYTE* yp = static_cast<BYTE*>(ld.lpSurface);
+        BYTE* vp = yp + ld.lPitch * 4;
+        BYTE* up = vp + (ld.lPitch / 2) * 2;
+        for (int y = 0; y < 4; y++) {
+            BYTE* row = yp + y * ld.lPitch;
+            for (int x = 0; x < 8; x++) row[x] = x < 4 ? 16 : 235;
+        }
+        for (int y = 0; y < 2; y++) {
+            memset(vp + y * (ld.lPitch / 2), 0x80, 4);
+            memset(up + y * (ld.lPitch / 2), 0x80, 4);
+        }
+        yuv->Unlock(nullptr);
+        DDBLTFX bfx = {};
+        bfx.dwSize = sizeof(bfx);
+        bfx.dwFillColor = 0x0000FFu;
+        back->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &bfx);
+        DDCOLORKEY ck = {0x00808010u, 0x00808010u};
+        yuv->SetColorKey(DDCKEY_SRCBLT, &ck);
+        RECT dstR = {0, 0, 16, 8};
+        back->Blt(&dstR, yuv, nullptr, DDBLT_WAIT | DDBLT_KEYSRC, nullptr);
+        front->Flip(nullptr, DDFLIP_WAIT);
+        DDSURFACEDESC2 fl = {};
+        fl.dwSize = sizeof(fl);
+        if (SUCCEEDED(front->Lock(nullptr, &fl, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+            auto pxAt = [&](int x, int y) {
+                return reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(fl.lpSurface) + y * fl.lPitch)[x] & 0xFFFFFFu;
+            };
+            const DWORD pKey = pxAt(2, 2), pWhite = pxAt(10, 4);
+            front->Unlock(nullptr);
+            CHECK(pKey == 0x0000FFu && pWhite == 0xFFFFFFu, "gpu2d YV12 stretched keyed: key=%06lx white=%06lx", pKey,
+                  pWhite);
+        }
+    }
+    if (yuv) yuv->Release();
+    if (back) back->Release();
+    if (front) front->Release();
+    dd->RestoreDisplayMode();
+    dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
+}
+
 }  // namespace
 
 int RunGpu2d() {
@@ -494,11 +683,16 @@ int RunGpu2d() {
     RunStretch(dd, 16);
     RunStretch(dd, 32);
     RunWindowed(dd, hwnd);
+    RunGpuSourceAndOptVb(dd);
     dd->Release();
     // (a DirectDraw object of its own for exclusive mode)
     for (int bpp : {16, 32}) {
         if (FAILED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) return 1;
         RunFlip(dd, hwnd, bpp);
+        dd->Release();
+    }
+    if (SUCCEEDED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) {
+        RunYuvFlip(dd, hwnd);
         dd->Release();
     }
     DestroyWindow(hwnd);

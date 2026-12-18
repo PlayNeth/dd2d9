@@ -126,7 +126,8 @@ const WORD* Device7::SafeIndices(const WORD* idx, DWORD ni, DWORD n) {
 
 // fromVB: the vertices are a vertex buffer's (a transformed one's leave the clip status alone).
 HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx,
-                            DWORD ni, bool fromVB) try {
+                            DWORD ni, bool fromVB, const GpuContext::VbRef* vbRef) try {
+    const void* const origV = v;
     const IndexMemoScope memo;  // (SafeIndices's range, for the rest of this call)
     if (!ValidPrim(t)) return D3D_OK;  // no such primitive: XP returns D3D_OK too (what it draws is undefined, V §5.3)
     const UINT prims = PrimCount(t, idx ? ni : n);
@@ -195,7 +196,8 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
         lightingSent_ = lighting;
     }
     SendFog(fvf);
-    ctx_.Draw(t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE);
+    ctx_.Draw(t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE, nullptr, 0,
+              (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr);
     return D3D_OK;
 } catch (const std::bad_alloc&) {  // (the GPU copies of the target and the textures, the draw's scratch vertices)
     return DDERR_OUTOFMEMORY;
@@ -546,7 +548,10 @@ HRESULT Device7::DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWOR
                                     : DrawCommon(ot, vb->fvf_, clipped_.data(), vb->stride_,
                                                  DWORD(clipped_.size() / vb->stride_), nullptr, 0, true);
     }
-    return DrawCommon(t, vb->fvf_, mem, vb->stride_, n, idx, ni, true);
+    const GpuContext::VbRef vbr = vb->gpuVb_
+                                        ? GpuContext::VbRef{vb->gpuVb_, vb->mem_.data(), vb->stride_, vb->count_, start}
+                                        : GpuContext::VbRef{};
+    return DrawCommon(t, vb->fvf_, mem, vb->stride_, n, idx, ni, true, vb->gpuVb_ ? &vbr : nullptr);
 }
 
 HRESULT Device7::DrawPrimitiveVB(D3DPRIMITIVETYPE t, IDirect3DVertexBuffer7* p, DWORD start, DWORD n, DWORD) {

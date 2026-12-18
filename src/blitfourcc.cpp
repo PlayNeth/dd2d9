@@ -1,6 +1,7 @@
 // Blits with a FourCC side (DXT, YUY2/UYVY, YV12/I420): Surface::BltFourCC.
 #include "blitint.h"
 #include "fourcc.h"
+#include "gpures.h"
 
 #include <algorithm>
 #include <new>
@@ -75,6 +76,20 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
     if ((!dstConv && db->fmt.CopyOnly()) || (!srcConv && sb->fmt.CopyOnly())) return DDERR_UNSUPPORTED;
     std::vector<RECT>& clips = g_clips;
     if (HRESULT hr = ClipsFor(this, dr, useClipper, &clips); FAILED(hr)) return hr;
+
+    const DWORD kPlain = DDBLT_WAIT | DDBLT_ASYNC | DDBLT_DONOTWAIT | DDBLT_ROP;
+    const bool mirrorOnly = !(flags & DDBLT_DDFX) ||
+                            !(fx->dwDDFX & ~(DDBLTFX_MIRRORLEFTRIGHT | DDBLTFX_MIRRORUPDOWN | DDBLTFX_NOTEARING));
+    if (!db->fmt.fourcc && (sb->fmt.Yuv() || sb->fmt.Planar()) && !(flags & ~(kPlain | DDBLT_KEYSRC | DDBLT_DDFX)) &&
+        mirrorOnly && (!(flags & DDBLT_ROP) || fx->dwROP == SRCCOPY)) {
+        const KeyRange sk = SourceKeyOf(flags, fx, src, this);
+        if (GpuFourCC(this, dr, src, sr, clips, sk.on, sk.lo, sk.hi,
+                      (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORLEFTRIGHT),
+                      (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN))) {
+            MarkClipsDirty(this, clips);
+            return DD_OK;
+        }
+    }
 
     // Colour keys of a FourCC side as the decoded pixels they match (a source key is in the
     // source's format, a destination key in the destination's). On YUV sides they are

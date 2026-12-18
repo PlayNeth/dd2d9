@@ -37,4 +37,8 @@ bool BuildPs(const PsKey& key, std::vector<DWORD>* code);
 // gpu2d's stretched blits: the source looked up through a column map and a row map (gpups.cpp).
 void BuildStretchPs(std::vector<DWORD>* code);
 
+// Overlays and YUV video blits (gpups.cpp).
+void BuildOverlayPs(bool yuv, std::vector<DWORD>* code);
+void BuildYuvBlitPs(bool stretched, bool keyed, std::vector<DWORD>* code);
+
 }  // namespace dd2d9

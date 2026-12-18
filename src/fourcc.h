@@ -47,5 +47,11 @@ void CopyBlocks(Buffer* dst, const RECT& d, const Buffer* src, const RECT& s);
 // Planar (YV12 / I420) to planar of the same format, no stretching: d and s the same size,
 // their left and top even (the chroma planes copied by 2x2 block).
 void CopyPlanar(Buffer* dst, const RECT& d, const Buffer* src, const RECT& s);
+// A YUV surface's Y, U and V planes as 8-bit bytes (`fieldRow`: -1 for all rows, 0/1 for bob
+// of an interleaved field). U/V buffers are (w+1)/2 wide and `h` rows (for fieldRow >= 0 or
+// packed YUV) or (b->h+1)/2 rows (for full-frame planar YUV).
+void ExtractYuvPlanes(const Buffer* b, int fieldRow, uint8_t* yDst, int yPitch, uint8_t* uDst, int uPitch, uint8_t* vDst,
+                      int vPitch);
+void ExtractYuvKey(DWORD fourCC, DWORD key, uint8_t* y, uint8_t* u, uint8_t* v);
 
 }  // namespace dd2d9

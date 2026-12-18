@@ -235,6 +235,7 @@ HRESULT VertexBuffer7::Optimize(IDirect3DDevice7* device, DWORD flags) {
     if (optimized_) return D3DERR_VERTEXBUFFEROPTIMIZED;
     if (locks_) return D3DERR_VERTEXBUFFERLOCKED;
     optimized_ = true;
+    if (!gpuVb_ && count_ && stride_) gpuVb_ = NewGpuVb(d3d_->dd_->GetGpu());
     return D3D_OK;
 }
 

@@ -3,6 +3,25 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.2.0
+- **YUV video overlays decoded on the GPU.** Plain `YUY2`, `UYVY`, `YV12`, and `I420` overlays
+  upload raw 8-bit `L8` Y/U/V planes and convert to RGB in the overlay pixel shader instead
+  of decoding every frame on the CPU, with automatic CPU fallback where `L8` textures or the
+  shader aren't available.
+- **YUV video blits drawn on the GPU (`gpu2d`).** `YUY2`, `UYVY`, `YV12`, and `I420` blits
+  onto render targets and exclusive flip chains (copies, stretches, mirrors, and source
+  colour keys) run directly in pixel shaders on the GPU.
+- **Keyed and mirrored blits from GPU render-target sources stay on the GPU.** `GpuSprite` now
+  samples GPU render-target sources with coherent serial tracking across CPU uploads and GPU
+  draws instead of triggering a CPU readback.
+- **Optimized Direct3D 7 vertex buffers backed by GPU memory.** `IDirect3DVertexBuffer7::Optimize`
+  buffers keep a `D3DPOOL_DEFAULT` `IDirect3DVertexBuffer9` copy and draw through a dynamic
+  ring index buffer instead of re-streaming via `Draw*UP` each draw.
+- **SSE2 YUV encoders and cleanup.** `EncodeYuv`, `EncodePlanar`, and `ExtractYuvPlanes` use
+  SSE2 paths (checked against scalar reference in `tools/san_pixels.sh`); `gpu2d` and GPU
+  overlay rendering were split into `src/gpu2d.cpp` and `src/overlaygpu.cpp` with shared GPU
+  sync helpers extracted.
+
 ## 2.1.3
 - **YV12 and I420 blits within one surface, overlapping, are copied exactly.** They went
   through A8R8G8B8 and back, which rounded their colours; `CopyPlanar` now copies rows in the

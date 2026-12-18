@@ -9,6 +9,76 @@
 
 namespace dd2d9 {
 
+GpuVb* NewGpuVb(Gpu& gpu) { return NewOwner<GpuVb>(gpu); }
+
+void DropGpuVb(GpuVb* v) {
+    if (!v) return;
+    if (v->gpu) {
+        GpuGuard l(*v->gpu);
+        v->ReleaseGpuResources();
+        v->gpu->RemoveOwner(v);
+    }
+    delete v;
+}
+
+namespace {
+
+IDirect3DVertexBuffer9* EnsureGpuVb(Gpu& gpu, IDirect3DDevice9* d, GpuVb* v, const void* mem, UINT bytes) {
+    if (!v || v->failed || !v->gpu || v->gpu != &gpu || !bytes) return nullptr;
+    if (v->buf && v->bytes == bytes) return v->buf;
+    if (v->buf) v->buf->Release();
+    v->buf = nullptr;
+    v->bytes = 0;
+    if (FAILED(d->CreateVertexBuffer(bytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &v->buf, nullptr)) &&
+        FAILED(d->CreateVertexBuffer(bytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_MANAGED, &v->buf, nullptr))) {
+        v->buf = nullptr;
+        v->failed = true;
+        return nullptr;
+    }
+    void* dst = nullptr;
+    if (FAILED(v->buf->Lock(0, bytes, &dst, 0))) {
+        v->buf->Release();
+        v->buf = nullptr;
+        v->failed = true;
+        return nullptr;
+    }
+    memcpy(dst, mem, bytes);
+    v->buf->Unlock();
+    v->bytes = bytes;
+    return v->buf;
+}
+
+bool UploadDynIb(IDirect3DDevice9* dev, IDirect3DIndexBuffer9** dynIb, UINT* ibCap, UINT* ibPos, const WORD* idx,
+                 UINT count, UINT* outStart) {
+    if (!count) return false;
+    if (!*dynIb || *ibCap < count) {
+        if (*dynIb) (*dynIb)->Release();
+        *dynIb = nullptr;
+        *ibCap = *ibPos = 0;
+        const UINT cap = std::max<UINT>(65536, count);
+        if (FAILED(dev->CreateIndexBuffer(cap * 2, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
+                                          dynIb, nullptr))) {
+            *dynIb = nullptr;
+            return false;
+        }
+        *ibCap = cap;
+    }
+    DWORD fl = D3DLOCK_NOOVERWRITE;
+    if (*ibPos + count > *ibCap) {
+        *ibPos = 0;
+        fl = D3DLOCK_DISCARD;
+    }
+    void* dst = nullptr;
+    if (FAILED((*dynIb)->Lock(*ibPos * 2, count * 2, &dst, fl))) return false;
+    memcpy(dst, idx, count * 2);
+    (*dynIb)->Unlock();
+    *outStart = *ibPos;
+    *ibPos += count;
+    return true;
+}
+
+}  // namespace
+
 // One pass over transformed vertices (x, y, z, rhw first; stride 16 or more): four at a time,
 // transposed so that each lane is a vertex (x, y, z and rhw a vector each), then the ones
 // left one by one. minps and maxps with the vertex first give std::min's and std::max's
@@ -279,7 +349,7 @@ struct Cutter {
 
 void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
                       const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs,
-                      UINT segCount) {
+                      UINT segCount, const VbRef* vb) {
     Impl& p = *p_;
     if (!p.dev || !primCount || !verts || !vertexCount) return;
     if (segCount < 2) segs = nullptr, segCount = 0;
@@ -730,6 +800,8 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         }
     }
     if (!useTlVs) p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
+    const bool canVb = vb && vb->vb && !segs && verts == gameVerts && stride > 0 && vb->stride == stride;
+    IDirect3DVertexBuffer9* d3dvb = canVb ? EnsureGpuVb(p.gpu, p.dev, vb->vb, vb->mem, vb->stride * vb->totalVerts) : nullptr;
     if (indices) {
         // Only the vertices the indices use are copied to the GPU (D3D9 takes them from the
         // lowest one): a few triangles from a big vertex buffer don't send all of it.
@@ -738,8 +810,18 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         // No indices, or one past the vertices: D3D9 would read past what it copied. (The
         // callers replace such indices with vertex 0 already, as XP's runtime tolerated them.)
         if (lo > hi || hi >= vertexCount) return;
-        p.dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(primType), lo, UINT(hi - lo) + 1, primCount, indices, D3DFMT_INDEX16,
-                                      verts, stride);
+        UINT ibStart = 0;
+        if (d3dvb && UploadDynIb(p.dev, &p.dynIb, &p.ibCap, &p.ibPos, indices, indexCount, &ibStart)) {
+            p.dev->SetStreamSource(0, d3dvb, 0, stride);
+            p.dev->SetIndices(p.dynIb);
+            p.dev->DrawIndexedPrimitive(D3DPRIMITIVETYPE(primType), INT(vb->start), lo, UINT(hi - lo) + 1, ibStart, primCount);
+        } else {
+            p.dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(primType), lo, UINT(hi - lo) + 1, primCount, indices,
+                                          D3DFMT_INDEX16, verts, stride);
+        }
+    } else if (d3dvb) {
+        p.dev->SetStreamSource(0, d3dvb, 0, stride);
+        p.dev->DrawPrimitive(D3DPRIMITIVETYPE(primType), vb->start, primCount);
     } else {
         p.dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(primType), primCount, verts, stride);
     }

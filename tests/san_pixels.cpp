@@ -243,6 +243,63 @@ static void TestFourCC(uint32_t& seed) {
             }
             RECT all = {0, 0, w, h};
             EncodeFourCC(win, &b.b, all);
+            if (f.Yuv() || f.Planar()) {
+                // Reference scalar YUV encoding (matching BT.601 video levels in fourcc.cpp).
+                OwnedBuf scalar(w, h, f);
+                scalar.mem = b.mem;
+                auto clamp8 = [](int v) -> uint8_t { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); };
+                auto px = [&](int pxX, int pxY) {
+                    uint32_t c;
+                    memcpy(&c, argb.data() + (size_t(pxY) * w + pxX) * 4, 4);
+                    return c;
+                };
+                if (f.Yuv()) {
+                    const bool uyvy = f.fourCC == MAKEFOURCC('U', 'Y', 'V', 'Y');
+                    const int y0o = uyvy ? 1 : 0, uo = uyvy ? 0 : 1, y1o = uyvy ? 3 : 2, vo = uyvy ? 2 : 3;
+                    for (int sy = 0; sy < h; sy++) {
+                        uint8_t* row = scalar.b.bits + size_t(sy) * scalar.b.pitch;
+                        for (int sx = 0; sx < w; sx += 2) {
+                            auto luma = [&](int x, int* yv, int* uv, int* vv) {
+                                uint32_t c = px(x, sy);
+                                int R = int((c >> 16) & 255), G = int((c >> 8) & 255), B = int(c & 255);
+                                *yv = ((66 * R + 129 * G + 25 * B + 128) >> 8) + 16;
+                                *uv = ((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128;
+                                *vv = ((112 * R - 94 * G - 18 * B + 128) >> 8) + 128;
+                            };
+                            int ya, ua, va, yb, ub, vb;
+                            luma(sx, &ya, &ua, &va);
+                            luma(sx + 1, &yb, &ub, &vb);
+                            row[sx * 2 + y0o] = clamp8(ya);
+                            row[sx * 2 + y1o] = clamp8(yb);
+                            row[sx * 2 + uo] = clamp8((ua + ub + 1) / 2);
+                            row[sx * 2 + vo] = clamp8((va + vb + 1) / 2);
+                        }
+                    }
+                } else {
+                    const LONG cp = scalar.b.pitch / 2;
+                    uint8_t* yp = scalar.b.bits;
+                    uint8_t* first = scalar.b.bits + size_t(scalar.b.pitch) * h;
+                    uint8_t* second = first + size_t(cp) * ((h + 1) / 2);
+                    const bool yv12 = f.fourCC == MAKEFOURCC('Y', 'V', '1', '2');
+                    uint8_t* vp = yv12 ? first : second;
+                    uint8_t* up = yv12 ? second : first;
+                    for (int sy = 0; sy < h; sy += 2)
+                        for (int sx = 0; sx < w; sx += 2) {
+                            int us = 0, vs = 0;
+                            for (int dy = 0; dy < 2; dy++)
+                                for (int dx = 0; dx < 2; dx++) {
+                                    uint32_t c = px(sx + dx, sy + dy);
+                                    int R = int((c >> 16) & 255), G = int((c >> 8) & 255), B = int(c & 255);
+                                    yp[size_t(sy + dy) * scalar.b.pitch + sx + dx] = clamp8(((66 * R + 129 * G + 25 * B + 128) >> 8) + 16);
+                                    us += ((-38 * R - 74 * G + 112 * B + 128) >> 8) + 128;
+                                    vs += ((112 * R - 94 * G - 18 * B + 128) >> 8) + 128;
+                                }
+                            up[size_t(sy / 2) * cp + sx / 2] = clamp8((us + 2) / 4);
+                            vp[size_t(sy / 2) * cp + sx / 2] = clamp8((vs + 2) / 4);
+                        }
+                }
+                Expect(b.mem == scalar.mem, "SSE2 YUV encode vs scalar", f.bpp, w, h);
+            }
             // Block and plane copies, from another surface and overlapping within one (each
             // direction, checked against the same copy from a copy of the surface)
             if (w >= 16 && h >= 16 && (f.BlockCompressed() || f.Planar())) {
