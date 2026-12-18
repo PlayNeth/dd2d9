@@ -17,6 +17,7 @@ dd2d9 is a reimplementation of Windows XP SP3's `ddraw.dll`: DirectDraw 1–7 an
 - [Troubleshooting](#troubleshooting)
 - [Building from source](#building-from-source)
 - [For developers](#for-developers)
+- [How dd2d9 is made](#how-dd2d9-is-made)
 - [License](#license)
 
 ---
@@ -337,6 +338,19 @@ Each section of the second part, and each of those calls, runs in a process of i
 ### Reverse-engineering notes
 
 `re/` has the vtable map of XP SP3's `ddraw.dll` (5.3.2600.5512), with naming scripts for Ghidra and IDA. `re/spec/` describes, from its decompiled code, what each method checks and in which order, with the differences from dd2d9 that remain. [`CHANGELOG.md`](CHANGELOG.md) explains every change and which game or test showed the need for it.
+
+---
+
+## How dd2d9 is made
+
+dd2d9 is developed with AI assistance for the reverse engineering (reading Windows XP SP3's `ddraw.dll` disassembly) and for writing a good part of the code. I direct the work, review the changes and test them, and nothing ships just because it compiles.
+
+What keeps it honest is that behaviour is checked against the original and tested mechanically:
+
+- **Windows XP SP3 `ddraw.dll`:** method checks, return codes and their order follow the decompiled XP SP3 binary (`re/spec/`), verified directly against native `ddraw.dll` with `build/fmtprobe.exe` across Windows 98, XP and modern Windows.
+- **Wine and DirectX 7 SDK:** `tests/wine/` runs Wine's `ddraw` test suite against dd2d9, and `tests/sdk/` compares DirectX 7 SDK sample screenshots against Wine's `ddraw`.
+- **Regression and sanitizers:** `tools/runtests.sh` (running `ddtest`, `d3d7test`, `gditest`, `losstest`, `shimtest`, `di8mouse` and `dfshim` under wined3d and DXVK), `d3dimbench` output hashes, native ASan + UBSan pixel/blit checks (`tools/san_pixels.sh`), and `-Dubsan=true` Win32 builds.
+- **Games:** real games, VM checks and user reports. [`CHANGELOG.md`](CHANGELOG.md) records each fix and what showed it.
 
 ---
 
