@@ -3,6 +3,27 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.2.3
+- **Fixed blinking HUD / flicker on 8-bit and 16-bit software primaries.** The presenter
+  now copies raw 8-bit and 16-bit pixels before taking the GPU device lock (instead of
+  reading the primary surface after waiting for the device or a staging lock), uses a
+  3-surface `D3DLOCK_DONOTWAIT` ring for 16-bit full-frame uploads, restores the
+  frame-drawn flag after offscreen 8-bit palette conversion so overlay tools still see a
+  back-buffer draw call, and fixes two presenter bugs (redundant GPU resource teardown in
+  `EnsureStaging` and double gamma passes after 16-bit GPU conversion).
+- **Fixed Direct3D 3–7 frame-rate drops from 2.2.2's dynamic ring vertex buffer.**
+  Removed the dynamic ring vertex buffer so non-static draws go straight through
+  `Draw*PrimitiveUP` again (restoring `d3d7-tl`, `d3d3-exec`, and `d3d7-states`
+  performance on DXVK), while keeping static GPU vertex buffers for Direct3D 6 and 7
+  `Optimize` buffers with a larger 256K-index dynamic index ring and cached stream/index
+  bindings.
+- **Fixed Direct3D 7 Z table fog fallback without pixel shaders (`nops-d3d7-16`).**
+  `DrawLit` now also checks Z table fog fallback and `D3DTSS_TEXCOORDINDEX` remapping
+  after `UsePs` fails on devices without pixel shaders, avoiding an extra stage scan on
+  every draw when `gpups` is active.
+- **Tighter 32-bit colour-keyed sprite blit.** `KeyRow<uint32_t>` now uses a single
+  `movmskps` mask extract with `__restrict` pointers.
+
 ## 2.2.2
 - **Dynamic ring vertex buffer and broader GPU vertex buffer residency.** Non-static
   Direct3D 3–7 draws now stream through a dynamic `D3DPOOL_DEFAULT` ring vertex buffer and

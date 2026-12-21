@@ -26,7 +26,10 @@ namespace {
 IDirect3DVertexBuffer9* EnsureGpuVb(Gpu& gpu, IDirect3DDevice9* d, GpuVb* v, const void* mem, UINT bytes) {
     if (!v || v->failed || !v->gpu || v->gpu != &gpu || !bytes) return nullptr;
     if (v->buf && v->bytes == bytes) return v->buf;
-    if (v->buf) v->buf->Release();
+    if (v->buf) {
+        if (gpu.lastVb == v->buf) gpu.lastVbEpoch = -1;
+        v->buf->Release();
+    }
     v->buf = nullptr;
     v->bytes = 0;
     if (FAILED(d->CreateVertexBuffer(bytes, D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, &v->buf, nullptr)) &&
@@ -48,20 +51,45 @@ IDirect3DVertexBuffer9* EnsureGpuVb(Gpu& gpu, IDirect3DDevice9* d, GpuVb* v, con
     return v->buf;
 }
 
-bool UploadDynIb(IDirect3DDevice9* dev, IDirect3DIndexBuffer9** dynIb, UINT* ibCap, UINT* ibPos, const WORD* idx,
-                 UINT count, UINT* outStart, WORD baseSub = 0) {
-    if (!count) return false;
+inline void BindStream0(Gpu& gpu, IDirect3DDevice9* dev, IDirect3DVertexBuffer9* vb, UINT stride) {
+    if (gpu.lastVb != vb || gpu.lastVbStride != stride || gpu.lastVbEpoch != g_deviceStateEpoch) {
+        dev->SetStreamSource(0, vb, 0, stride);
+        gpu.lastVb = vb;
+        gpu.lastVbStride = stride;
+        gpu.lastVbEpoch = g_deviceStateEpoch;
+    }
+}
+
+inline void BindIndices(Gpu& gpu, IDirect3DDevice9* dev, IDirect3DIndexBuffer9* ib) {
+    if (gpu.lastIb != ib || gpu.lastIbEpoch != g_deviceStateEpoch) {
+        dev->SetIndices(ib);
+        gpu.lastIb = ib;
+        gpu.lastIbEpoch = g_deviceStateEpoch;
+    }
+}
+
+bool UploadDynIb(Gpu& gpu, IDirect3DDevice9* dev, IDirect3DIndexBuffer9** dynIb, UINT* ibCap, UINT* ibPos,
+                 const WORD* idx, UINT count, UINT* outStart) {
+    if (!count || count > (1u << 24)) return false;
     if (!*dynIb || *ibCap < count) {
-        if (*dynIb) (*dynIb)->Release();
+        if (*dynIb) {
+            if (gpu.lastIb == *dynIb) gpu.lastIbEpoch = -1;
+            (*dynIb)->Release();
+        }
         *dynIb = nullptr;
         *ibCap = *ibPos = 0;
-        const UINT cap = std::max<UINT>(65536, count);
-        if (FAILED(dev->CreateIndexBuffer(cap * 2, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_DEFAULT,
-                                          dynIb, nullptr))) {
+        const UINT want[2] = {std::max<UINT>(262144u, count), 65536u};
+        for (int i = 0; i < 2; i++) {
+            const UINT cap = want[i];
+            if (cap < count || (i > 0 && cap >= want[i - 1])) continue;
+            if (SUCCEEDED(dev->CreateIndexBuffer(cap * 2, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, D3DFMT_INDEX16,
+                                                 D3DPOOL_DEFAULT, dynIb, nullptr))) {
+                *ibCap = cap;
+                break;
+            }
             *dynIb = nullptr;
-            return false;
         }
-        *ibCap = cap;
+        if (!*dynIb) return false;
     }
     DWORD fl = D3DLOCK_NOOVERWRITE;
     if (*ibPos + count > *ibCap) {
@@ -70,52 +98,10 @@ bool UploadDynIb(IDirect3DDevice9* dev, IDirect3DIndexBuffer9** dynIb, UINT* ibC
     }
     void* dst = nullptr;
     if (FAILED((*dynIb)->Lock(*ibPos * 2, count * 2, &dst, fl))) return false;
-    if (!baseSub) {
-        memcpy(dst, idx, count * 2);
-    } else {
-        WORD* out = static_cast<WORD*>(dst);
-        UINT i = 0;
-#ifdef __SSE2__
-        const __m128i sub = _mm_set1_epi16(short(baseSub));
-        for (; i + 8 <= count; i += 8)
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i),
-                             _mm_sub_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(idx + i)), sub));
-#endif
-        for (; i < count; i++) out[i] = WORD(idx[i] - baseSub);
-    }
+    memcpy(dst, idx, count * 2);
     (*dynIb)->Unlock();
     *outStart = *ibPos;
     *ibPos += count;
-    return true;
-}
-
-bool UploadDynVb(IDirect3DDevice9* dev, IDirect3DVertexBuffer9** dynVb, UINT* vbCap, UINT* vbPos, const void* verts,
-                 UINT bytes, UINT stride, UINT* outBaseVertex) {
-    if (!bytes || !stride || bytes > (16u << 20)) return false;
-    if (!*dynVb || *vbCap < bytes) {
-        if (*dynVb) (*dynVb)->Release();
-        *dynVb = nullptr;
-        *vbCap = *vbPos = 0;
-        const UINT cap = std::max<UINT>(2u << 20, bytes);
-        if (FAILED(dev->CreateVertexBuffer(cap, D3DUSAGE_DYNAMIC | D3DUSAGE_WRITEONLY, 0, D3DPOOL_DEFAULT, dynVb,
-                                           nullptr))) {
-            *dynVb = nullptr;
-            return false;
-        }
-        *vbCap = cap;
-    }
-    UINT off = ((*vbPos + stride - 1) / stride) * stride;
-    DWORD fl = D3DLOCK_NOOVERWRITE;
-    if (off + bytes > *vbCap || off < *vbPos) {
-        off = 0;
-        fl = D3DLOCK_DISCARD;
-    }
-    void* dst = nullptr;
-    if (FAILED((*dynVb)->Lock(off, bytes, &dst, fl))) return false;
-    memcpy(dst, verts, bytes);
-    (*dynVb)->Unlock();
-    *outBaseVertex = off / stride;
-    *vbPos = off + bytes;
     return true;
 }
 
@@ -861,34 +847,23 @@ void GpuContext::Impl::IssueDraw(DWORD primType, const void* verts, UINT stride,
         // callers replace such indices with vertex 0 already, as XP's runtime tolerated them.)
         if (lo > hi || hi >= vertexCount) return;
         const UINT numVerts = UINT(hi - lo) + 1;
-        UINT ibStart = 0, baseVert = 0;
-        if (d3dvb && UploadDynIb(dev, &dynIb, &ibCap, &ibPos, indices, indexCount, &ibStart)) {
-            dev->SetStreamSource(0, d3dvb, 0, stride);
-            dev->SetIndices(dynIb);
+        UINT ibStart = 0;
+        if (d3dvb && UploadDynIb(gpu, dev, &dynIb, &ibCap, &ibPos, indices, indexCount, &ibStart)) {
+            BindStream0(gpu, dev, d3dvb, stride);
+            BindIndices(gpu, dev, dynIb);
             dev->DrawIndexedPrimitive(D3DPRIMITIVETYPE(primType), INT(vb->start), lo, numVerts, ibStart, primCount);
-        } else if (!d3dvb &&
-                   UploadDynVb(dev, &dynVb, &vbCap, &vbPos,
-                               static_cast<const uint8_t*>(verts) + size_t(lo) * stride, numVerts * stride, stride,
-                               &baseVert) &&
-                   UploadDynIb(dev, &dynIb, &ibCap, &ibPos, indices, indexCount, &ibStart, lo)) {
-            dev->SetStreamSource(0, dynVb, 0, stride);
-            dev->SetIndices(dynIb);
-            dev->DrawIndexedPrimitive(D3DPRIMITIVETYPE(primType), INT(baseVert), 0, numVerts, ibStart, primCount);
         } else {
             dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(primType), lo, numVerts, primCount, indices, D3DFMT_INDEX16,
                                         verts, stride);
+            gpu.lastVbEpoch = -1;
+            gpu.lastIbEpoch = -1;
         }
     } else if (d3dvb) {
-        dev->SetStreamSource(0, d3dvb, 0, stride);
+        BindStream0(gpu, dev, d3dvb, stride);
         dev->DrawPrimitive(D3DPRIMITIVETYPE(primType), vb->start, primCount);
     } else {
-        UINT baseVert = 0;
-        if (UploadDynVb(dev, &dynVb, &vbCap, &vbPos, verts, vertexCount * stride, stride, &baseVert)) {
-            dev->SetStreamSource(0, dynVb, 0, stride);
-            dev->DrawPrimitive(D3DPRIMITIVETYPE(primType), baseVert, primCount);
-        } else {
-            dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(primType), primCount, verts, stride);
-        }
+        dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(primType), primCount, verts, stride);
+        gpu.lastVbEpoch = -1;
     }
 }
 

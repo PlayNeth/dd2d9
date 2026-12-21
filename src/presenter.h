@@ -100,6 +100,9 @@ private:
     IDirect3DSurface9* staging_ = nullptr;
     std::vector<uint32_t> frame_;  // the CPU frame converted outside the Gpu lock (X8R8G8B8, frameW_ wide)
     UINT frameW_ = 0, frameH_ = 0;
+    std::vector<uint8_t> rawFrame_;  // raw 8/16-bit frame copied outside the Gpu lock (presenter thread only)
+    UINT rawW_ = 0, rawH_ = 0;
+    int rawBpp_ = 0;
     // GPU 8-bit palettized present: L8 indices + 256x1 X8R8G8B8 palette+gamma LUT drawn into convOut_.
     IDirect3DTexture9* palIdxTex_ = nullptr;
     IDirect3DTexture9* palLutTex_ = nullptr;
@@ -112,17 +115,21 @@ private:
     bool palLutValid_ = false;
     PALETTEENTRY palLutShown_[256] = {};
     DWORD palLutGammaVer_ = 0;
-    // GPU 16-bit present: native R5G6B5 / X1R5G5B5 offscreen surface converted by StretchRect.
-    IDirect3DSurface9* staging16_ = nullptr;
+    // GPU 16-bit present: native R5G6B5 / X1R5G5B5 offscreen surfaces converted by StretchRect.
+    static constexpr int kStaging16 = 3;
+    IDirect3DSurface9* staging16_[kStaging16] = {};
+    int st16Cur_ = 0;
     UINT st16W_ = 0, st16H_ = 0;
     int st16Fmt_ = 0;
     int conv16Support_[2] = {-1, -1};  // [0]: R5G6B5, [1]: X1R5G5B5 (-1 untested, 0 no, 1 yes)
     DWORD lastGammaVersion_ = 0;
     bool EnsureConvOut(IDirect3DDevice9* d, UINT w, UINT h);
-    IDirect3DSurface9* PresentPal8Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
-                                      bool fullUpload, const uint8_t (&gamma)[3][256], DWORD gammaVersion);
-    IDirect3DSurface9* Present16Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
-                                    bool fullUpload);
+    IDirect3DSurface9* PresentPal8Gpu(IDirect3DDevice9* d, const Buffer* bufId, unsigned serial,
+                                      const PALETTEENTRY (&pal)[256], const uint8_t* raw, int rawPitch,
+                                      const RECT& src, const RECT& area, bool fullUpload,
+                                      const uint8_t (&gamma)[3][256], DWORD gammaVersion);
+    IDirect3DSurface9* Present16Gpu(IDirect3DDevice9* d, const Format& fmt, const uint8_t* raw, int rawPitch,
+                                    const RECT& src, const RECT& area, bool fullUpload);
     static int Native16Index(const Format& f);
     // filter=sharp: the frame copied into a texture, drawn through a sharp-bilinear shader.
     IDirect3DTexture9* sharpTex_ = nullptr;

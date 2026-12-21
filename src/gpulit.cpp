@@ -135,14 +135,15 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     p.flat2d = false;
     if (!p.BindTargets(false, false) || p.vpEmpty) return true;
     p.BindTextures();
-    bool remappedTci = false;
-    for (DWORD s = 0; s < 8 && p.tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++)
-        if (p.tss[s][D3DTSS_TEXCOORDINDEX] != s) remappedTci = true;
     BOOL b[16];
     memcpy(b, lp.b, sizeof b);
     b[14] = lp.nLights != 0;
     b[15] = p.UsePs(true, true);  // (gpups: its table fog's depth, in oT7)
-    if (remappedTci && !p.psBound) return false;
+    if (!p.psBound) {
+        if (p.TableFogDepth() == 0 && p.fogWSet < 0) return false;
+        for (DWORD s = 0; s < 8 && p.tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++)
+            if (p.tss[s][D3DTSS_TEXCOORDINDEX] != s) return false;
+    }
     if (p.wEmulate) p.wMixed = true;
     if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) p.ClampCutouts(fvf, verts, stride, vertexCount);
     IDirect3DVertexDeclaration9* decl = p.Decl(fvf);

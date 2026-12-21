@@ -465,7 +465,10 @@ struct GpuVb final : Gpu::Owner {
     bool failed = false;
     explicit GpuVb(Gpu* g) : gpu(g) {}
     void ReleaseGpuResources() override {
-        if (buf) buf->Release();
+        if (buf) {
+            if (gpu && gpu->lastVb == buf) gpu->lastVbEpoch = -1;
+            buf->Release();
+        }
         buf = nullptr;
         bytes = 0;
         failed = false;
@@ -595,8 +598,6 @@ struct GpuContext::Impl final : Gpu::Owner {
     std::vector<uint8_t> scratch;
     IDirect3DIndexBuffer9* dynIb = nullptr;
     UINT ibCap = 0, ibPos = 0;
-    IDirect3DVertexBuffer9* dynVb = nullptr;
-    UINT vbCap = 0, vbPos = 0;
 
     explicit Impl(Gpu& g) : gpu(g) {
         for (DWORD s = 0; s < 8; s++) {  // D3D9's defaults
@@ -629,9 +630,6 @@ struct GpuContext::Impl final : Gpu::Owner {
         if (dynIb) dynIb->Release();
         dynIb = nullptr;
         ibCap = ibPos = 0;
-        if (dynVb) dynVb->Release();
-        dynVb = nullptr;
-        vbCap = vbPos = 0;
         ReleasePs();
     }
 

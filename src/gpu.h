@@ -22,6 +22,8 @@ struct IDirect3DSwapChain9;
 struct IDirect3DBaseTexture9;
 struct IDirect3DSurface9;
 struct IDirect3DVertexDeclaration9;
+struct IDirect3DVertexBuffer9;
+struct IDirect3DIndexBuffer9;
 
 namespace dd2d9 {
 
@@ -181,12 +183,18 @@ public:
     LONG lastDeclEpoch = -1;
     IDirect3DBaseTexture9* lastTex[8] = {};
     LONG lastTexEpoch = -1;
+    IDirect3DVertexBuffer9* lastVb = nullptr;
+    UINT lastVbStride = 0;
+    LONG lastVbEpoch = -1;
+    IDirect3DIndexBuffer9* lastIb = nullptr;
+    LONG lastIbEpoch = -1;
     // Direct3D 9 draws only inside BeginScene/EndScene, and presents only outside: a scene
     // opens with the first draw and closes before anything presents or reads back. Lock held.
     void OpenScene();
     void CloseScene();
     // Something drew (opened a scene) since the last PresentTarget. Lock held.
     bool DrewSincePresent() const { return drew_; }
+    void RestoreDrew(bool v) { drew_ = v; }
     // Antialiasing turned off on this device (MultisamplingOff): no multisampled surface made
     // from then on. Lock held.
     bool msaaOff = false;

@@ -236,12 +236,15 @@ void Presenter::ReleaseGpuResources() {
     if (palLutTex_) palLutTex_->Release();
     if (pal8Ps_) pal8Ps_->Release();
     if (convOut_) convOut_->Release();
-    if (staging16_) staging16_->Release();
+    for (int s = 0; s < kStaging16; s++) {
+        if (staging16_[s]) staging16_[s]->Release();
+        staging16_[s] = nullptr;
+    }
     palIdxTex_ = nullptr;
     palLutTex_ = nullptr;
     pal8Ps_ = nullptr;
     convOut_ = nullptr;
-    staging16_ = nullptr;
+    st16Cur_ = 0;
     palIdxW_ = palIdxH_ = convOutW_ = convOutH_ = st16W_ = st16H_ = 0;
     st16Fmt_ = 0;
     palIdxBuf_ = nullptr;
@@ -299,25 +302,6 @@ bool Presenter::EnsureStaging(IDirect3DDevice9* d, UINT w, UINT h) {
     if (staging_ && stW_ == w && stH_ == h) return true;
     if (staging_) staging_->Release();
     staging_ = nullptr;
-    if (palIdxTex_) palIdxTex_->Release();
-    if (palLutTex_) palLutTex_->Release();
-    if (pal8Ps_) pal8Ps_->Release();
-    if (convOut_) convOut_->Release();
-    if (staging16_) staging16_->Release();
-    palIdxTex_ = nullptr;
-    palLutTex_ = nullptr;
-    pal8Ps_ = nullptr;
-    convOut_ = nullptr;
-    staging16_ = nullptr;
-    palIdxW_ = palIdxH_ = convOutW_ = convOutH_ = st16W_ = st16H_ = 0;
-    st16Fmt_ = 0;
-    palIdxBuf_ = nullptr;
-    palIdxSerial_ = 0;
-    palLutValid_ = false;
-    palLutGammaVer_ = 0;
-    shownKind_ = PresentKind::kNone;
-    conv16Support_[0] = conv16Support_[1] = -1;
-    pal8Failed_ = false;
     HRESULT hr = d->CreateOffscreenPlainSurface(w, h, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &staging_, nullptr);
     if (FAILED(hr)) {
         DD2D9_LOG("CreateOffscreenPlainSurface(%u, %u) failed: 0x%08lx", w, h, hr);
@@ -692,6 +676,31 @@ void Presenter::Loop() {
                 DrawOverlays(overlays, snap.buf, src, frame_.data(), sw, windowed ? &g : nullptr);
             }
             convertTime = Seconds() - t0;
+        } else if (snap.buf && !gpuFrame && (wantGpuPal8 || wantGpu16)) {
+            // Snapshot raw 8/16-bit pixels before taking gpu.Lock() so fast software games
+            // cannot flip and clear snap.buf while the presenter waits for the device lock.
+            const double t0 = Seconds();
+            const int wantBpp = wantGpuPal8 ? 1 : 2;
+            const bool rawReset = rawW_ != sw || rawH_ != sh || rawBpp_ != wantBpp || needAll ||
+                                  (wantGpuPal8 ? shownKind_ != PresentKind::kPal8
+                                               : shownKind_ != PresentKind::kNative16);
+            if (rawW_ != sw || rawH_ != sh || rawBpp_ != wantBpp) {
+                rawFrame_.assign(size_t(sw) * sh * size_t(wantBpp), 0);
+                rawW_ = sw;
+                rawH_ = sh;
+                rawBpp_ = wantBpp;
+            }
+            const RECT rawCopy = rawReset ? src : area;
+            if (!IsRectEmpty(&rawCopy)) {
+                const int rawPitch = int(sw) * wantBpp;
+                const size_t rowBytes = size_t(rawCopy.right - rawCopy.left) * size_t(wantBpp);
+                const size_t srcXOff = size_t(rawCopy.left) * size_t(wantBpp);
+                uint8_t* dstRow = rawFrame_.data() + size_t(rawCopy.top - src.top) * rawPitch +
+                                  size_t(rawCopy.left - src.left) * size_t(wantBpp);
+                for (LONG y = rawCopy.top; y < rawCopy.bottom; y++, dstRow += rawPitch)
+                    memcpy(dstRow, snap.buf->Row(y) + srcXOff, rowBytes);
+            }
+            convertTime = Seconds() - t0;
         }
         // The GPU path: what changed in the overlays decoded now, without the device's lock.
         OverlayGdi ovGdi = {nullptr, 0, 0, src.left, src.top};
@@ -735,6 +744,7 @@ void Presenter::Loop() {
             if (keyGammaOn) memcpy(keyGamma, gammaLut_, sizeof(keyGamma));
             LeaveCriticalSection(&gammaLock_);
         }
+        bool handled = false;
         if (gpuFrame && snap.buf) {
             shownKind_ = PresentKind::kNone;
             if (IDirect3DSurface9* rt = GpuNewestSurface(snap.buf)) {
@@ -763,16 +773,19 @@ void Presenter::Loop() {
                 }
                 snap.buf->Release();
                 snap.buf = nullptr;
+                handled = true;
             }
         }
         if (!gpuFrame && snap.buf) {
             if (wantGpuPal8) {
                 const bool full = needAll || shownKind_ != PresentKind::kPal8;
-                if (IDirect3DSurface9* out = PresentPal8Gpu(d, snap, src, area, full, gamma, gammaVersion)) {
+                if (IDirect3DSurface9* out = PresentPal8Gpu(d, snap.buf, snap.serial, snap.pal, rawFrame_.data(),
+                                                            int(sw), src, area, full, gamma, gammaVersion)) {
                     source = keySrc = out;
                     shownKind_ = PresentKind::kPal8;
                     snap.buf->Release();
                     snap.buf = nullptr;
+                    handled = true;
                     static bool loggedPal8;
                     if (!loggedPal8) {
                         loggedPal8 = true;
@@ -781,7 +794,8 @@ void Presenter::Loop() {
                 }
             } else if (wantGpu16) {
                 const bool full = needAll || shownKind_ != PresentKind::kNative16;
-                if (IDirect3DSurface9* out = Present16Gpu(d, snap, src, area, full)) {
+                if (IDirect3DSurface9* out =
+                        Present16Gpu(d, snap.fmt, rawFrame_.data(), int(sw * 2), src, area, full)) {
                     source = keySrc = out;
                     keyGammaOn = false;
                     shownKind_ = PresentKind::kNative16;
@@ -795,6 +809,7 @@ void Presenter::Loop() {
                     }
                     snap.buf->Release();
                     snap.buf = nullptr;
+                    handled = true;
                     static bool logged16;
                     if (!logged16) {
                         logged16 = true;
@@ -832,11 +847,12 @@ void Presenter::Loop() {
                 shownKind_ = PresentKind::kNone;
             }
             snap.buf->Release();
-        } else if (!gpuFrame) {
+        } else if (!handled && !gpuFrame) {
+            IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
             if (shownKind_ == PresentKind::kPal8 && convOut_) {
                 source = keySrc = convOut_;
-            } else if (shownKind_ == PresentKind::kNative16 && staging16_) {
-                source = keySrc = staging16_;
+            } else if (shownKind_ == PresentKind::kNative16 && cur16) {
+                source = keySrc = cur16;
                 keyGammaOn = false;
                 if (gammaOn) {
                     if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
@@ -879,10 +895,11 @@ void Presenter::Loop() {
                 d->ColorFill(bb, &whole, D3DCOLOR_XRGB(0, 0, 0));
             const UINT dw = UINT(dst.right - dst.left), dh = UINT(dst.bottom - dst.top);
             const bool same = dw == sw && dh == sh;
+            IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
             if (same || g_config.filter == 0) {
                 if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_POINT)) &&
-                    source == staging16_ && EnsureConvOut(d, sw, sh) &&
-                    SUCCEEDED(d->StretchRect(staging16_, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
+                    source == cur16 && cur16 && EnsureConvOut(d, sw, sh) &&
+                    SUCCEEDED(d->StretchRect(cur16, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
                     const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
                     d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_POINT);
                 }
@@ -898,8 +915,8 @@ void Presenter::Loop() {
                 d->StretchRect(prescaled_, nullptr, bb, &dst, D3DTEXF_LINEAR);
             } else {
                 if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_LINEAR)) &&
-                    source == staging16_ && EnsureConvOut(d, sw, sh) &&
-                    SUCCEEDED(d->StretchRect(staging16_, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
+                    source == cur16 && cur16 && EnsureConvOut(d, sw, sh) &&
+                    SUCCEEDED(d->StretchRect(cur16, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
                     const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
                     d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_LINEAR);
                 }

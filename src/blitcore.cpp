@@ -209,23 +209,30 @@ static const int* BuildYMap(const BlitJob& j) {
 // SSE2 helpers per pixel size.
 template <typename T> struct Simd;
 template <> struct Simd<uint8_t> {
+    static constexpr int kAll = 0xFFFF;
     static __m128i Set(uint32_t v) { return _mm_set1_epi8(char(v)); }
     static __m128i Eq(__m128i a, __m128i b) { return _mm_cmpeq_epi8(a, b); }
+    static int Mask(__m128i m) { return _mm_movemask_epi8(m); }
 };
 template <> struct Simd<uint16_t> {
+    static constexpr int kAll = 0xFFFF;
     static __m128i Set(uint32_t v) { return _mm_set1_epi16(short(v)); }
     static __m128i Eq(__m128i a, __m128i b) { return _mm_cmpeq_epi16(a, b); }
+    static int Mask(__m128i m) { return _mm_movemask_epi8(m); }
 };
 template <> struct Simd<uint32_t> {
+    static constexpr int kAll = 0xF;
     static __m128i Set(uint32_t v) { return _mm_set1_epi32(int(v)); }
     static __m128i Eq(__m128i a, __m128i b) { return _mm_cmpeq_epi32(a, b); }
+    static int Mask(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)); }
 };
 
 // One row of a 1:1 copy with a single-color source key (the usual sprite blit):
 // pixels whose masked value equals `key` are left alone.
 template <typename T>
 // (Kept out of line: inlined, the loop came out up to a fifth slower, measured with ddbench.)
-__attribute__((noinline)) static void KeyRow(uint8_t* d, const uint8_t* s, int n, uint32_t mask, uint32_t key) {
+__attribute__((noinline)) static void KeyRow(uint8_t* __restrict d, const uint8_t* __restrict s, int n, uint32_t mask,
+                                             uint32_t key) {
     constexpr int kSize = int(sizeof(T));
     constexpr int kPerVector = 16 / kSize;
     const __m128i vmask = Simd<T>::Set(mask), vkey = Simd<T>::Set(key);
@@ -233,8 +240,8 @@ __attribute__((noinline)) static void KeyRow(uint8_t* d, const uint8_t* s, int n
     for (; i + kPerVector <= n; i += kPerVector) {
         const __m128i sv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i * kSize));
         const __m128i keyed = Simd<T>::Eq(_mm_and_si128(sv, vmask), vkey);
-        const int bits = _mm_movemask_epi8(keyed);
-        if (bits == 0xFFFF) continue;  // all transparent
+        const int bits = Simd<T>::Mask(keyed);
+        if (bits == Simd<T>::kAll) continue;  // all transparent
         __m128i* dp = reinterpret_cast<__m128i*>(d + i * kSize);
         if (bits == 0) {  // all opaque
             _mm_storeu_si128(dp, sv);

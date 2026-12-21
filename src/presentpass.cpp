@@ -310,8 +310,10 @@ bool Presenter::EnsureConvOut(IDirect3DDevice9* d, UINT w, UINT h) {
     return true;
 }
 
-IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
-                                             bool fullUpload, const uint8_t (&gamma)[3][256], DWORD gammaVersion) {
+IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Buffer* bufId, unsigned serial,
+                                             const PALETTEENTRY (&pal)[256], const uint8_t* raw, int rawPitch,
+                                             const RECT& src, const RECT& area, bool fullUpload,
+                                             const uint8_t (&gamma)[3][256], DWORD gammaVersion) {
     if (pal8Failed_) return nullptr;
     const UINT w = UINT(src.right - src.left), h = UINT(src.bottom - src.top);
     if (pal8Fail_.Is(w, h)) return nullptr;
@@ -345,47 +347,49 @@ IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Snapshot
         pal8Fail_.Set(w, h);
         return nullptr;
     }
-    const bool newBuf = palIdxBuf_ != s.buf;
-    if (fullUpload || newBuf || palIdxSerial_ != s.serial) {
+    const bool newBuf = palIdxBuf_ != bufId;
+    if (fullUpload || newBuf || palIdxSerial_ != serial) {
         const RECT up = (fullUpload || newBuf) ? src : area;
         const RECT dst = {up.left - src.left, up.top - src.top, up.right - src.left, up.bottom - src.top};
         if (!IsRectEmpty(&dst)) {
             D3DLOCKED_RECT lr;
             if (FAILED(palIdxTex_->LockRect(0, &lr, (fullUpload || newBuf) ? nullptr : &dst, 0))) return nullptr;
             const LONG cw = up.right - up.left, ch = up.bottom - up.top;
+            const uint8_t* const from = raw + size_t(up.top - src.top) * rawPitch + size_t(up.left - src.left);
             for (LONG y = 0; y < ch; y++)
-                memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, s.buf->Row(up.top + y) + up.left,
-                       size_t(cw));
+                memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, from + size_t(y) * rawPitch, size_t(cw));
             palIdxTex_->UnlockRect(0);
         }
-        palIdxBuf_ = s.buf;
-        palIdxSerial_ = s.serial;
+        palIdxBuf_ = bufId;
+        palIdxSerial_ = serial;
     }
-    if (!palLutValid_ || palLutGammaVer_ != gammaVersion || memcmp(palLutShown_, s.pal, sizeof(s.pal)) != 0) {
+    if (!palLutValid_ || palLutGammaVer_ != gammaVersion || memcmp(palLutShown_, pal, sizeof(pal)) != 0) {
         D3DLOCKED_RECT lr;
         if (FAILED(palLutTex_->LockRect(0, &lr, nullptr, 0))) return nullptr;
         auto* t = static_cast<uint32_t*>(lr.pBits);
         for (int i = 0; i < 256; i++)
-            t[i] = 0xFF000000u | (uint32_t(gamma[0][s.pal[i].peRed]) << 16) |
-                   (uint32_t(gamma[1][s.pal[i].peGreen]) << 8) | gamma[2][s.pal[i].peBlue];
+            t[i] = 0xFF000000u | (uint32_t(gamma[0][pal[i].peRed]) << 16) |
+                   (uint32_t(gamma[1][pal[i].peGreen]) << 8) | gamma[2][pal[i].peBlue];
         palLutTex_->UnlockRect(0);
-        memcpy(palLutShown_, s.pal, sizeof(s.pal));
+        memcpy(palLutShown_, pal, sizeof(pal));
         palLutGammaVer_ = gammaVersion;
         palLutValid_ = true;
     }
     Gpu& gpu = dd_->GetGpu();
+    const bool wasDrew = gpu.DrewSincePresent();
     QuadPass pass(gpu, d, pal8Ps_);
     pass.Target(convOut_);
     pass.Texture(0, palIdxTex_, D3DTEXF_POINT);
     pass.Texture(1, palLutTex_, D3DTEXF_POINT);
     const bool drawn = pass.Draw(RECT{0, 0, LONG(w), LONG(h)}, 0, 0, 1, 1);
     gpu.CloseScene();
+    gpu.RestoreDrew(wasDrew);
     return drawn ? convOut_ : nullptr;
 }
 
-IDirect3DSurface9* Presenter::Present16Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
-                                           bool fullUpload) {
-    const int idx = Native16Index(s.fmt);
+IDirect3DSurface9* Presenter::Present16Gpu(IDirect3DDevice9* d, const Format& sfmt, const uint8_t* raw, int rawPitch,
+                                           const RECT& src, const RECT& area, bool fullUpload) {
+    const int idx = Native16Index(sfmt);
     if (idx < 0 || conv16Support_[idx] == 0) return nullptr;
     const D3DFORMAT fmt = idx == 0 ? D3DFMT_R5G6B5 : D3DFMT_X1R5G5B5;
     if (conv16Support_[idx] < 0) {
@@ -400,13 +404,16 @@ IDirect3DSurface9* Presenter::Present16Gpu(IDirect3DDevice9* d, const Snapshot& 
         if (!ok) return nullptr;
     }
     const UINT w = UINT(src.right - src.left), h = UINT(src.bottom - src.top);
-    if (!staging16_ || st16W_ != w || st16H_ != h || st16Fmt_ != int(fmt)) {
-        if (staging16_) staging16_->Release();
-        staging16_ = nullptr;
+    if (!staging16_[0] || st16W_ != w || st16H_ != h || st16Fmt_ != int(fmt)) {
+        for (int s = 0; s < kStaging16; s++) {
+            if (staging16_[s]) staging16_[s]->Release();
+            staging16_[s] = nullptr;
+        }
         st16W_ = st16H_ = 0;
         st16Fmt_ = 0;
-        if (FAILED(d->CreateOffscreenPlainSurface(w, h, fmt, D3DPOOL_DEFAULT, &staging16_, nullptr))) {
-            staging16_ = nullptr;
+        st16Cur_ = 0;
+        if (FAILED(d->CreateOffscreenPlainSurface(w, h, fmt, D3DPOOL_DEFAULT, &staging16_[0], nullptr))) {
+            staging16_[0] = nullptr;
             conv16Support_[idx] = 0;
             return nullptr;
         }
@@ -417,17 +424,57 @@ IDirect3DSurface9* Presenter::Present16Gpu(IDirect3DDevice9* d, const Snapshot& 
     }
     const RECT up = fullUpload ? src : area;
     const RECT dst = {up.left - src.left, up.top - src.top, up.right - src.left, up.bottom - src.top};
-    if (!IsRectEmpty(&dst)) {
+    if (IsRectEmpty(&dst)) return staging16_[st16Cur_];
+    const bool whole = fullUpload || EqualRect(&up, &src);
+    if (whole) {
         D3DLOCKED_RECT lr;
-        if (FAILED(staging16_->LockRect(&lr, fullUpload ? nullptr : &dst, 0))) return nullptr;
-        const LONG cw = up.right - up.left, ch = up.bottom - up.top;
-        const size_t rowBytes = size_t(cw) * 2;
-        for (LONG y = 0; y < ch; y++)
-            memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch,
-                   s.buf->Row(up.top + y) + size_t(up.left) * 2, rowBytes);
-        staging16_->UnlockRect();
+        int chosen = -1;
+        // Pass 1: try any existing slot without blocking.
+        for (int step = 1; step <= kStaging16; step++) {
+            const int s = (st16Cur_ + step) % kStaging16;
+            if (staging16_[s] && SUCCEEDED(staging16_[s]->LockRect(&lr, nullptr, D3DLOCK_DONOTWAIT))) {
+                chosen = s;
+                break;
+            }
+        }
+        // Pass 2: lazily allocate another ring slot if all existing ones are busy.
+        if (chosen < 0) {
+            for (int s = 0; s < kStaging16; s++) {
+                if (!staging16_[s]) {
+                    if (SUCCEEDED(d->CreateOffscreenPlainSurface(w, h, fmt, D3DPOOL_DEFAULT, &staging16_[s], nullptr)) &&
+                        SUCCEEDED(staging16_[s]->LockRect(&lr, nullptr, 0))) {
+                        chosen = s;
+                        break;
+                    }
+                    if (staging16_[s]) staging16_[s]->Release();
+                    staging16_[s] = nullptr;
+                    break;
+                }
+            }
+        }
+        // Pass 3: wait on the oldest slot (or current if it's the only one).
+        if (chosen < 0) {
+            const int next = (st16Cur_ + 1) % kStaging16;
+            const int fallback = staging16_[next] ? next : st16Cur_;
+            if (!staging16_[fallback] || FAILED(staging16_[fallback]->LockRect(&lr, nullptr, 0))) return nullptr;
+            chosen = fallback;
+        }
+        const size_t rowBytes = size_t(w) * 2;
+        for (UINT y = 0; y < h; y++)
+            memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, raw + size_t(y) * rawPitch, rowBytes);
+        staging16_[chosen]->UnlockRect();
+        st16Cur_ = chosen;
+        return staging16_[st16Cur_];
     }
-    return staging16_;
+    D3DLOCKED_RECT lr;
+    if (FAILED(staging16_[st16Cur_]->LockRect(&lr, &dst, 0))) return nullptr;
+    const LONG cw = up.right - up.left, ch = up.bottom - up.top;
+    const size_t rowBytes = size_t(cw) * 2;
+    const uint8_t* const from = raw + size_t(up.top - src.top) * rawPitch + size_t(up.left - src.left) * 2;
+    for (LONG y = 0; y < ch; y++)
+        memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, from + size_t(y) * rawPitch, rowBytes);
+    staging16_[st16Cur_]->UnlockRect();
+    return staging16_[st16Cur_];
 }
 
 // One draw call in a frame that had none, which draws nothing: RivaTuner (and other overlay
