@@ -3,6 +3,23 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.2.1
+- **Direct3D 6 `ComputeSphereVisibility` matches Windows XP's `d3dim.dll`.** Inverts
+  `world * view * proj * mclip` (respecting custom viewport clip windows), builds the six
+  frustum planes from the unprojected corners, returns `D3DERR_INVALIDMATRIX` on singular or
+  degenerate matrices, and uses XP's `0.5` intersection threshold.
+- **SSE2 vertex, depth, readback, and FourCC paths.** Vectorized `MatMul`, `d3d7pipe`
+  (`BlendPoint`, `ClipCodes`, `ComputeSphereVisibility` — also skipping the world transform
+  when no user clip planes are active — and `Process`), `UploadDepth`, `RowFromGpu`
+  unused-bit masking, `MarkYuvKey` (planar and packed YUV), and `EncodeColour` (DXT1–5).
+- **Shared SSE2 palette lookup and matrix inversion.** Consolidated `NearestIndex` and
+  `PaletteMap::Nearest` onto one 4-wide `_mm_madd_epi16` search (`BuildPaletteSearch` /
+  `NearestPaletteEntry`) and shared `InvertMat4` between Direct3D 6 and 7.
+- **Tests and specs.** Added scalar-reference parity checks in `tools/san_pixels.sh` for
+  palette search, `MarkYuvKey`, and DXT1–5 encoding, added `RunComputeSphereVisibility` in
+  `ddtest`, and updated `re/spec/d3d6-device.md` (`_SpanInit` MODULATE alpha confirmed;
+  §8.6 `ComputeSphereVisibility`).
+
 ## 2.2.0
 - **YUV video overlays decoded on the GPU.** Plain `YUY2`, `UYVY`, `YV12`, and `I420` overlays
   upload raw 8-bit `L8` Y/U/V planes and convert to RGB in the overlay pixel shader instead

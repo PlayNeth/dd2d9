@@ -120,16 +120,39 @@ void EncodeColour(const uint32_t px[16], bool dxt1, uint8_t* out) {
     Palette(out, dxt1, pal);
     const int colours = (dxt1 && c0 <= c1) ? 3 : 4;
     uint32_t idx = 0;
+#ifdef __SSE2__
+    alignas(16) int16_t palRg[8], palBz[8];
+    for (int k = 0; k < 4; k++) {
+        palRg[2 * k] = int16_t((pal[k] >> 16) & 255);
+        palRg[2 * k + 1] = int16_t((pal[k] >> 8) & 255);
+        palBz[2 * k] = int16_t(pal[k] & 255);
+        palBz[2 * k + 1] = 0;
+    }
+    const __m128i vPalRg = _mm_load_si128(reinterpret_cast<const __m128i*>(palRg));
+    const __m128i vPalBz = _mm_load_si128(reinterpret_cast<const __m128i*>(palBz));
+#endif
     for (int i = 0; i < 16; i++) {
         int best = 0;
         if (dxt1 && transparent && (px[i] >> 24) < 128) {
             best = 3;
         } else {
+#ifdef __SSE2__
+            const int r = int((px[i] >> 16) & 255), g = int((px[i] >> 8) & 255), b = int(px[i] & 255);
+            const __m128i drg = _mm_sub_epi16(_mm_set1_epi32(r | (g << 16)), vPalRg);
+            const __m128i db = _mm_sub_epi16(_mm_set1_epi32(b), vPalBz);
+            const __m128i dist = _mm_add_epi32(_mm_madd_epi16(drg, drg), _mm_madd_epi16(db, db));
+            alignas(16) int32_t dd[4];
+            _mm_store_si128(reinterpret_cast<__m128i*>(dd), dist);
+            int bd = dd[0];
+            for (int k = 1; k < colours; k++)
+                if (dd[k] < bd) bd = dd[k], best = k;
+#else
             int bd = Dist(px[i], pal[0]);
             for (int k = 1; k < colours; k++) {
                 const int dd = Dist(px[i], pal[k]);
                 if (dd < bd) bd = dd, best = k;
             }
+#endif
         }
         idx |= uint32_t(best) << (2 * i);
     }
@@ -569,6 +592,25 @@ void MarkYuvKey(const Buffer* b, const ArgbWindow& o, DWORD lo, DWORD hi, int y0
     y0 = std::max(y0, 0), y1 = std::min(y1, b->h), x0 = std::max(x0, 0), x1 = std::min(x1, b->w);
     auto in = [&](int y, int u, int v) { return y >= ly && y <= hy && u >= lu && u <= hu && v >= lv && v <= hv; };
     auto set = [](uint32_t* p, bool keyed) { *p = (*p & 0x00FFFFFFu) | (keyed ? 0u : 0xFF000000u); };
+#ifdef __SSE2__
+    const __m128i sign = _mm_set1_epi8(char(0x80));
+    const __m128i vLy = _mm_set1_epi8(char(ly ^ 0x80)), vHy = _mm_set1_epi8(char(hy ^ 0x80));
+    const __m128i vLu = _mm_set1_epi8(char(lu ^ 0x80)), vHu = _mm_set1_epi8(char(hu ^ 0x80));
+    const __m128i vLv = _mm_set1_epi8(char(lv ^ 0x80)), vHv = _mm_set1_epi8(char(hv ^ 0x80));
+    const __m128i zero = _mm_setzero_si128(), rgbMask = _mm_set1_epi32(0x00FFFFFF);
+    auto apply8 = [&](uint32_t* dst, __m128i y8, __m128i u8, __m128i v8) {
+        const __m128i sy = _mm_xor_si128(y8, sign), su = _mm_xor_si128(u8, sign), sv = _mm_xor_si128(v8, sign);
+        const __m128i outY = _mm_or_si128(_mm_cmpgt_epi8(vLy, sy), _mm_cmpgt_epi8(sy, vHy));
+        const __m128i outU = _mm_or_si128(_mm_cmpgt_epi8(vLu, su), _mm_cmpgt_epi8(su, vHu));
+        const __m128i outV = _mm_or_si128(_mm_cmpgt_epi8(vLv, sv), _mm_cmpgt_epi8(sv, vHv));
+        const __m128i m16 = _mm_unpacklo_epi8(zero, _mm_or_si128(_mm_or_si128(outY, outU), outV));
+        const __m128i a0 = _mm_unpacklo_epi16(zero, m16), a1 = _mm_unpackhi_epi16(zero, m16);
+        const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst));
+        const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + 4));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_or_si128(_mm_and_si128(p0, rgbMask), a0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 4), _mm_or_si128(_mm_and_si128(p1, rgbMask), a1));
+    };
+#endif
     if (b->fmt.Planar()) {
         const Planes p = PlanesOf(b);
         for (int y = y0; y < y1; y++) {
@@ -576,16 +618,53 @@ void MarkYuvKey(const Buffer* b, const ArgbWindow& o, DWORD lo, DWORD hi, int y0
             const uint8_t* ur = p.u + size_t(y / 2) * p.cp;
             const uint8_t* vr = p.v + size_t(y / 2) * p.cp;
             uint32_t* out = o.Row(y);
-            for (int x = x0; x < x1; x++) set(out + (x - o.left), in(yr[x], ur[x / 2], vr[x / 2]));
+            int x = x0;
+#ifdef __SSE2__
+            if (x < x1 && (x & 1)) {
+                set(out + (x - o.left), in(yr[x], ur[x / 2], vr[x / 2]));
+                x++;
+            }
+            for (; x + 8 <= x1; x += 8) {
+                const __m128i y8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(yr + x));
+                uint32_t u4, v4;
+                memcpy(&u4, ur + x / 2, 4);
+                memcpy(&v4, vr + x / 2, 4);
+                const __m128i uv0 = _mm_cvtsi32_si128(int(u4)), vv0 = _mm_cvtsi32_si128(int(v4));
+                apply8(out + (x - o.left), y8, _mm_unpacklo_epi8(uv0, uv0), _mm_unpacklo_epi8(vv0, vv0));
+            }
+#endif
+            for (; x < x1; x++) set(out + (x - o.left), in(yr[x], ur[x / 2], vr[x / 2]));
         }
         return;
     }
     const YuvLayout l = Layout(b->fmt.fourCC);
+    const bool uyvy = b->fmt.fourCC == MAKEFOURCC('U', 'Y', 'V', 'Y');
     const bool lastAlone = (b->w & 1) && b->pitch < LONG(b->w + 1) * 2;  // (as DecodeYuv: grey chroma)
+    const int xEnd = lastAlone ? std::min(x1, b->w & ~1) : x1;
+#ifdef __SSE2__
+    const __m128i lowBytes = _mm_set1_epi16(0x00FF);
+#endif
     for (int y = y0; y < y1; y++) {
         const uint8_t* row = b->bits + size_t(y) * b->pitch;
         uint32_t* out = o.Row(y);
-        for (int x = x0; x < x1; x++) {
+        int x = x0;
+#ifdef __SSE2__
+        if (x < xEnd && (x & 1)) {
+            const uint8_t* p = row + size_t(x & ~1) * 2;
+            const bool alone = (x | 1) >= b->w && lastAlone;
+            set(out + (x - o.left), alone ? in(p[l.y0], 128, 128) : in(p[l.y1], p[l.u], p[l.v]));
+            x++;
+        }
+        for (; x + 8 <= xEnd; x += 8) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t(x) * 2));
+            const __m128i ys = uyvy ? _mm_srli_epi16(v, 8) : _mm_and_si128(v, lowBytes);
+            const __m128i uv = uyvy ? _mm_and_si128(v, lowBytes) : _mm_srli_epi16(v, 8);
+            const __m128i us = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, _MM_SHUFFLE(2, 2, 0, 0)), _MM_SHUFFLE(2, 2, 0, 0));
+            const __m128i vs = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
+            apply8(out + (x - o.left), _mm_packus_epi16(ys, ys), _mm_packus_epi16(us, us), _mm_packus_epi16(vs, vs));
+        }
+#endif
+        for (; x < x1; x++) {
             const uint8_t* p = row + size_t(x & ~1) * 2;
             const int yy = (x & 1) ? p[l.y1] : p[l.y0];
             const bool alone = (x | 1) >= b->w && lastAlone;

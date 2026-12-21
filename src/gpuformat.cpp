@@ -68,16 +68,51 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
         // the CPU's blits and fills would have left it as their sources have it, clear.
         const DWORD used = b->fmt.r | b->fmt.g | b->fmt.b | b->fmt.a;
         if (bytes == 2 && used && used != 0xFFFF) {
-            const auto* s16 = reinterpret_cast<const uint16_t*>(src);
-            auto* d16 = reinterpret_cast<uint16_t*>(dst);
-            for (int x = 0; x < w; x++) d16[x] = uint16_t(s16[x] & used);
+            int x = 0;
+#ifdef __SSE2__
+            const __m128i vused = _mm_set1_epi16(short(used));
+            for (; x + 8 <= w; x += 8) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 2));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 2), _mm_and_si128(v, vused));
+            }
+#endif
+            for (; x < w; x++) {
+                uint16_t v;
+                memcpy(&v, src + x * 2, 2);
+                v = uint16_t(v & used);
+                memcpy(dst + x * 2, &v, 2);
+            }
         } else if (bytes == 4 && used && used != 0xFFFFFFFF) {
-            const auto* s32 = reinterpret_cast<const uint32_t*>(src);
-            auto* d32 = reinterpret_cast<uint32_t*>(dst);
+            int x = 0;
             if (b->softDrawn || b->gpu2d) {
-                for (int x = 0; x < w; x++) d32[x] = s32[x] & used;
+#ifdef __SSE2__
+                const __m128i vused = _mm_set1_epi32(int(used));
+                for (; x + 4 <= w; x += 4) {
+                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 4), _mm_and_si128(v, vused));
+                }
+#endif
+                for (; x < w; x++) {
+                    uint32_t v;
+                    memcpy(&v, src + x * 4, 4);
+                    v &= used;
+                    memcpy(dst + x * 4, &v, 4);
+                }
             } else {
-                for (int x = 0; x < w; x++) d32[x] = s32[x] | ~used;
+                const uint32_t setBits = ~used;
+#ifdef __SSE2__
+                const __m128i vset = _mm_set1_epi32(int(setBits));
+                for (; x + 4 <= w; x += 4) {
+                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 4), _mm_or_si128(v, vset));
+                }
+#endif
+                for (; x < w; x++) {
+                    uint32_t v;
+                    memcpy(&v, src + x * 4, 4);
+                    v |= setBits;
+                    memcpy(dst + x * 4, &v, 4);
+                }
             }
         } else {
             memcpy(dst, src, size_t(w) * bytes);
@@ -97,29 +132,9 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
     for (int x = 0; x < w; x++, dst += bytes) WritePixel(dst, bytes, ARGBToPixel(b->fmt, in[x]));
 }
 
-// Four entries at a time: each one's red and green differences squared and summed by one
-// _mm_madd_epi16, its blue's by another. A lane keeps the lowest of its entries (4n + lane)
-// at its smallest distance; the lanes' smallest then decides, the lowest entry on a tie.
 int16_t PaletteMap::Nearest(uint32_t key) const {
     const int r = int((key >> 10) << 3 | 4), g = int(((key >> 5) & 31) << 3 | 4), b = int((key & 31) << 3 | 4);
-    const __m128i crg = _mm_set1_epi32(r | g << 16), cb = _mm_set1_epi32(b), four = _mm_set1_epi32(4);
-    __m128i best = _mm_set1_epi32(INT_MAX), bestAt = _mm_setzero_si128(), at = _mm_setr_epi32(0, 1, 2, 3);
-    for (int i = 0; i < 512; i += 8) {
-        const __m128i drg = _mm_sub_epi16(crg, _mm_loadu_si128(reinterpret_cast<const __m128i*>(rg + i)));
-        const __m128i db = _mm_sub_epi16(cb, _mm_loadu_si128(reinterpret_cast<const __m128i*>(bz + i)));
-        const __m128i dist = _mm_add_epi32(_mm_madd_epi16(drg, drg), _mm_madd_epi16(db, db));
-        const __m128i nearer = _mm_cmplt_epi32(dist, best);
-        best = _mm_or_si128(_mm_and_si128(nearer, dist), _mm_andnot_si128(nearer, best));
-        bestAt = _mm_or_si128(_mm_and_si128(nearer, at), _mm_andnot_si128(nearer, bestAt));
-        at = _mm_add_epi32(at, four);
-    }
-    alignas(16) int32_t dists[4], entries[4];
-    _mm_store_si128(reinterpret_cast<__m128i*>(dists), best);
-    _mm_store_si128(reinterpret_cast<__m128i*>(entries), bestAt);
-    int k = 0;
-    for (int l = 1; l < 4; l++)
-        if (dists[l] < dists[k] || (dists[l] == dists[k] && entries[l] < entries[k])) k = l;
-    return int16_t(entries[k]);
+    return NearestPaletteEntry(rg, bz, r, g, b);
 }
 
 // The Z buffer's bits in its CPU format: mask, shift, largest value.

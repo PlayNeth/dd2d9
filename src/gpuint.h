@@ -58,10 +58,7 @@ struct PaletteMap {
             slotRgb[k] = rgb;
             slotIndex[k] = uint8_t(i);
         }
-        for (int i = 0; i < 256; i++) {
-            rg[2 * i] = p[i].peRed, rg[2 * i + 1] = p[i].peGreen;
-            bz[2 * i] = p[i].peBlue, bz[2 * i + 1] = 0;
-        }
+        BuildPaletteSearch(p, rg, bz);
         nearest.assign(32768, -1);
     }
     uint8_t Index(uint32_t argb) {

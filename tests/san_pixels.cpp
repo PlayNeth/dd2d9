@@ -6,6 +6,8 @@
 #include "convert.h"
 #include "fourcc.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -327,6 +329,192 @@ static void TestFourCC(uint32_t& seed) {
     }
 }
 
+static void TestPaletteSearch(uint32_t& seed) {
+    PALETTEENTRY pal[256];
+    for (int i = 0; i < 256; i++) {
+        // Include deliberate duplicates to verify lowest-index tie breaking.
+        if (i > 0 && (i & 31) == 0) pal[i] = pal[i - 16];
+        else {
+            pal[i].peRed = uint8_t(Rng(seed) >> 24);
+            pal[i].peGreen = uint8_t(Rng(seed) >> 24);
+            pal[i].peBlue = uint8_t(Rng(seed) >> 24);
+            pal[i].peFlags = 0;
+        }
+    }
+    int16_t rg[512], bz[512];
+    BuildPaletteSearch(pal, rg, bz);
+    for (int t = 0; t < 4096; t++) {
+        const int r = int(Rng(seed) & 255), g = int(Rng(seed) & 255), b = int(Rng(seed) & 255);
+        int best = 0, bd = INT_MAX;
+        for (int i = 0; i < 256; i++) {
+            const int dr = r - pal[i].peRed, dg = g - pal[i].peGreen, db = b - pal[i].peBlue;
+            const int dd = dr * dr + dg * dg + db * db;
+            if (dd < bd) bd = dd, best = i;
+        }
+        const int got = NearestPaletteEntry(rg, bz, r, g, b);
+        Expect(got == best, "NearestPaletteEntry vs scalar", 8, got, best);
+    }
+}
+
+static void TestFourCCParity(uint32_t& seed) {
+    // 1. MarkYuvKey parity across planar and packed formats, odd widths, sub-rects, and lo > hi.
+    const Format yuvFmts[] = {
+        MakeFourCC(MAKEFOURCC('Y', 'U', 'Y', '2'), 16),
+        MakeFourCC(MAKEFOURCC('U', 'Y', 'V', 'Y'), 16),
+        MakeFourCC(MAKEFOURCC('Y', 'V', '1', '2'), 12),
+        MakeFourCC(MAKEFOURCC('I', '4', '2', '0'), 12),
+    };
+    const int yuvSizes[][2] = {{1, 1}, {5, 3}, {11, 7}, {17, 5}, {25, 9}, {36, 10}};
+    for (const Format& f : yuvFmts) {
+        for (const auto& sz : yuvSizes) {
+            int w = sz[0], h = sz[1];
+            if (f.Planar() && ((w & 1) || (h & 1))) continue;
+            OwnedBuf b(w, h, f);
+            b.FillRand(seed);
+            const bool uyvy = f.fourCC == MAKEFOURCC('U', 'Y', 'V', 'Y');
+            const int y0o = uyvy ? 1 : 0, uo = uyvy ? 0 : 1, y1o = uyvy ? 3 : 2, vo = uyvy ? 2 : 3;
+            const bool lastAlone = f.Yuv() && (w & 1) && b.b.pitch < LONG(w + 1) * 2;
+            const int x0 = std::min(1, w - 1), x1 = w;
+            const int y0 = 0, y1 = h;
+            for (int mode = 0; mode < 3; mode++) {
+                DWORD lo = Rng(seed), hi = Rng(seed);
+                if (mode == 1) hi = lo;  // exact single key
+                if (mode == 2) lo = 0xFFFFFFu, hi = 0x000000u;  // lo > hi clamped to lo
+                std::vector<uint8_t> gotMem(size_t(w) * size_t(h) * 4, 0x5A);
+                std::vector<uint8_t> refMem = gotMem;
+                ArgbWindow gotW{gotMem.data(), LONG(w * 4), 0, 0};
+                MarkYuvKey(&b.b, gotW, lo, hi, y0, y1, x0, x1);
+
+                auto keyYuv = [&](DWORD key, int* ky, int* ku, int* kv) {
+                    if (f.Yuv()) {
+                        const uint8_t p[4] = {uint8_t(key), uint8_t(key >> 8), uint8_t(key >> 16), uint8_t(key >> 24)};
+                        *ky = p[y0o], *ku = p[uo], *kv = p[vo];
+                    } else {
+                        *ky = int(key & 255), *ku = int((key >> 8) & 255), *kv = int((key >> 16) & 255);
+                    }
+                };
+                int ly, lu, lv, hy, hu, hv;
+                keyYuv(lo, &ly, &lu, &lv);
+                keyYuv(hi, &hy, &hu, &hv);
+                hy = std::max(hy, ly), hu = std::max(hu, lu), hv = std::max(hv, lv);
+                auto in = [&](int yy, int uu, int vv) { return yy >= ly && yy <= hy && uu >= lu && uu <= hu && vv >= lv && vv <= hv; };
+                for (int y = y0; y < y1; y++) {
+                    for (int x = x0; x < x1; x++) {
+                        bool k = false;
+                        if (f.Planar()) {
+                            const LONG cp = b.b.pitch / 2;
+                            const uint8_t* yp = b.b.bits;
+                            const uint8_t* first = b.b.bits + size_t(b.b.pitch) * h;
+                            const uint8_t* second = first + size_t(cp) * ((h + 1) / 2);
+                            const bool yv12 = f.fourCC == MAKEFOURCC('Y', 'V', '1', '2');
+                            const uint8_t* up = yv12 ? second : first;
+                            const uint8_t* vp = yv12 ? first : second;
+                            k = in(yp[size_t(y) * b.b.pitch + x], up[size_t(y / 2) * cp + x / 2], vp[size_t(y / 2) * cp + x / 2]);
+                        } else {
+                            const uint8_t* p = b.b.bits + size_t(y) * b.b.pitch + size_t(x & ~1) * 2;
+                            const int yy = (x & 1) ? p[y1o] : p[y0o];
+                            const bool alone = (x | 1) >= w && lastAlone;
+                            k = alone ? in(p[y0o], 128, 128) : in(yy, p[uo], p[vo]);
+                        }
+                        uint32_t px;
+                        memcpy(&px, refMem.data() + (size_t(y) * w + x) * 4, 4);
+                        px = (px & 0x00FFFFFFu) | (k ? 0u : 0xFF000000u);
+                        memcpy(refMem.data() + (size_t(y) * w + x) * 4, &px, 4);
+                    }
+                }
+                Expect(gotMem == refMem, "SSE2 MarkYuvKey vs scalar", f.bpp, w, mode);
+            }
+        }
+    }
+
+    // 2. DXT1-5 EncodeColour parity vs scalar reference.
+    auto from565 = [](uint16_t c, int* r, int* g, int* b) {
+        int r5 = c >> 11, g6 = (c >> 5) & 63, b5 = c & 31;
+        *r = (r5 << 3) | (r5 >> 2); *g = (g6 << 2) | (g6 >> 4); *b = (b5 << 3) | (b5 >> 2);
+    };
+    auto to565 = [](int r, int g, int b) {
+        return uint16_t((((r * 31 + 127) / 255) << 11) | (((g * 63 + 127) / 255) << 5) | ((b * 31 + 127) / 255));
+    };
+    auto dist = [](uint32_t x, uint32_t y) {
+        int dr = int((x >> 16) & 255) - int((y >> 16) & 255);
+        int dg = int((x >> 8) & 255) - int((y >> 8) & 255);
+        int db = int(x & 255) - int(y & 255);
+        return dr * dr + dg * dg + db * db;
+    };
+    const DWORD dxtCcs[] = {MAKEFOURCC('D', 'X', 'T', '1'), MAKEFOURCC('D', 'X', 'T', '2'), MAKEFOURCC('D', 'X', 'T', '3'),
+                            MAKEFOURCC('D', 'X', 'T', '4'), MAKEFOURCC('D', 'X', 'T', '5')};
+    for (DWORD cc : dxtCcs) {
+        const Format f = MakeFourCC(cc, 8);
+        const bool dxt1 = cc == MAKEFOURCC('D', 'X', 'T', '1');
+        OwnedBuf b(16, 16, f);
+        std::vector<uint8_t> argb(16 * 16 * 4);
+        for (int i = 0; i < 256; i++) {
+            uint32_t c = Rng(seed);
+            if (dxt1 && (i & 7) == 0) c &= 0x00FFFFFFu;  // exercise 3-colour transparent mode
+            memcpy(argb.data() + i * 4, &c, 4);
+        }
+        ArgbWindow win{argb.data(), 16 * 4, 0, 0};
+        RECT all = {0, 0, 16, 16};
+        EncodeFourCC(win, &b.b, all);
+        const int bs = dxt1 ? 8 : 16;
+        for (int by = 0; by < 4; by++) {
+            for (int bx = 0; bx < 4; bx++) {
+                uint32_t px[16];
+                for (int y = 0; y < 4; y++)
+                    for (int x = 0; x < 4; x++)
+                        memcpy(&px[y * 4 + x], argb.data() + ((by * 4 + y) * 16 + bx * 4 + x) * 4, 4);
+                const uint8_t* blk = b.b.bits + size_t(by) * 4 * size_t(b.b.pitch) + size_t(bx) * bs + (dxt1 ? 0 : 8);
+                bool transparent = false;
+                int ia = -1, ib = -1, farthest = -1;
+                for (int i = 0; i < 16; i++) {
+                    if (dxt1 && (px[i] >> 24) < 128) { transparent = true; continue; }
+                    if (ia < 0) ia = ib = i, farthest = 0;
+                    for (int j = 0; j < i; j++) {
+                        if (dxt1 && (px[j] >> 24) < 128) continue;
+                        if (int dd = dist(px[i], px[j]); dd > farthest) farthest = dd, ia = i, ib = j;
+                    }
+                }
+                int hi[3] = {0, 0, 0}, lo[3] = {0, 0, 0};
+                if (ia >= 0) {
+                    for (int k = 0; k < 3; k++) {
+                        hi[k] = int((px[ia] >> (16 - 8 * k)) & 255);
+                        lo[k] = int((px[ib] >> (16 - 8 * k)) & 255);
+                    }
+                }
+                uint16_t c0 = to565(hi[0], hi[1], hi[2]), c1 = to565(lo[0], lo[1], lo[2]);
+                if (transparent ? c0 > c1 : c0 < c1) std::swap(c0, c1);
+                int r[4], g[4], bl[4];
+                from565(c0, &r[0], &g[0], &bl[0]);
+                from565(c1, &r[1], &g[1], &bl[1]);
+                uint32_t pal[4];
+                if (!dxt1 || c0 > c1) {
+                    r[2] = (2 * r[0] + r[1] + 1) / 3; r[3] = (r[0] + 2 * r[1] + 1) / 3;
+                    g[2] = (2 * g[0] + g[1] + 1) / 3; g[3] = (g[0] + 2 * g[1] + 1) / 3;
+                    bl[2] = (2 * bl[0] + bl[1] + 1) / 3; bl[3] = (bl[0] + 2 * bl[1] + 1) / 3;
+                } else {
+                    r[2] = (r[0] + r[1]) / 2; g[2] = (g[0] + g[1]) / 2; bl[2] = (bl[0] + bl[1]) / 2;
+                    r[3] = g[3] = bl[3] = 0;
+                }
+                for (int i = 0; i < 4; i++) pal[i] = 0xFF000000u | (uint32_t(r[i]) << 16) | (uint32_t(g[i]) << 8) | uint32_t(bl[i]);
+                const int colours = (dxt1 && c0 <= c1) ? 3 : 4;
+                uint32_t wantIdx = 0;
+                for (int i = 0; i < 16; i++) {
+                    int best = 0;
+                    if (dxt1 && transparent && (px[i] >> 24) < 128) best = 3;
+                    else {
+                        int bd = dist(px[i], pal[0]);
+                        for (int k = 1; k < colours; k++)
+                            if (int dd = dist(px[i], pal[k]); dd < bd) bd = dd, best = k;
+                    }
+                    wantIdx |= uint32_t(best) << (2 * i);
+                }
+                uint32_t gotIdx = uint32_t(blk[4]) | (uint32_t(blk[5]) << 8) | (uint32_t(blk[6]) << 16) | (uint32_t(blk[7]) << 24);
+                Expect(gotIdx == wantIdx, "SSE2 DXT EncodeColour vs scalar", f.bpp, int(bx), int(by));
+            }
+        }
+    }
+}
+
 }  // namespace dd2d9
 
 int main() {
@@ -334,6 +522,8 @@ int main() {
     dd2d9::TestRowConverters(seed);
     dd2d9::TestBlitCore(seed);
     dd2d9::TestFourCC(seed);
+    dd2d9::TestPaletteSearch(seed);
+    dd2d9::TestFourCCParity(seed);
     printf("dd2d9 native ASan + UBSan pixel/blit/FourCC suite: %d checks passed\n", dd2d9::g_checks);
     return 0;
 }

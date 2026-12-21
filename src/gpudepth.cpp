@@ -190,17 +190,45 @@ void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     ZBits(b->fmt, &mask, &shift, &maxv);
     const DWORD bytes = b->fmt.Bytes();
     const float inv = maxv ? 1.0f / float(maxv) : 0.0f;
+    const bool narrow = maxv <= 0x7FFFFFFF;
+#ifdef __SSE2__
+    const __m128i zero = _mm_setzero_si128(), vmask = _mm_set1_epi32(int(mask));
+    const __m128i vshift = _mm_cvtsi32_si128(int(shift));
+    const __m128 vinv = _mm_set1_ps(inv);
+#endif
     for (LONG y = rc.top; y < rc.bottom; y++) {
         float* dst = reinterpret_cast<float*>(static_cast<uint8_t*>(lr.pBits) + size_t(y - rc.top) * lr.Pitch);
         const uint8_t* row = b->Row(y);
         const LONG n = rc.right - rc.left;
         const uint8_t* px = row + size_t(rc.left) * bytes;
         if (bytes == 2) {  // (the usual sizes as their own words)
-            const auto* p = reinterpret_cast<const uint16_t*>(px);
-            for (LONG x = 0; x < n; x++) dst[x] = float((p[x] & mask) >> shift) * inv;
+            LONG x = 0;
+#ifdef __SSE2__
+            for (; narrow && x + 4 <= n; x += 4) {
+                const __m128i v = _mm_unpacklo_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(px + size_t(x) * 2)), zero);
+                const __m128i u = _mm_srl_epi32(_mm_and_si128(v, vmask), vshift);
+                _mm_storeu_ps(dst + x, _mm_mul_ps(_mm_cvtepi32_ps(u), vinv));
+            }
+#endif
+            for (; x < n; x++) {
+                uint16_t v;
+                memcpy(&v, px + size_t(x) * 2, 2);
+                dst[x] = float((v & mask) >> shift) * inv;
+            }
         } else if (bytes == 4) {
-            const auto* p = reinterpret_cast<const uint32_t*>(px);
-            for (LONG x = 0; x < n; x++) dst[x] = float((p[x] & mask) >> shift) * inv;
+            LONG x = 0;
+#ifdef __SSE2__
+            for (; narrow && x + 4 <= n; x += 4) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(px + size_t(x) * 4));
+                const __m128i u = _mm_srl_epi32(_mm_and_si128(v, vmask), vshift);
+                _mm_storeu_ps(dst + x, _mm_mul_ps(_mm_cvtepi32_ps(u), vinv));
+            }
+#endif
+            for (; x < n; x++) {
+                uint32_t v;
+                memcpy(&v, px + size_t(x) * 4, 4);
+                dst[x] = float((v & mask) >> shift) * inv;
+            }
         } else {
             for (LONG x = 0; x < n; x++) dst[x] = float((ReadPixel(px + size_t(x) * bytes, bytes) & mask) >> shift) * inv;
         }

@@ -1032,3 +1032,86 @@ int RunDrawnPrimary(DWORD bpp) {
     DestroyWindow(hwnd);
     return 0;
 }
+
+int RunComputeSphereVisibility() {
+    IDirectDraw* dd1 = nullptr;
+    if (FAILED(DirectDrawCreate(nullptr, &dd1, nullptr))) return 1;
+    HWND hwnd = MakeWindow(WS_POPUP, 64, 64);
+    IDirectDraw4* dd = nullptr;
+    IDirect3D3* d3d = nullptr;
+    dd1->QueryInterface(IID_IDirectDraw4, reinterpret_cast<void**>(&dd));
+    dd1->QueryInterface(IID_IDirect3D3, reinterpret_cast<void**>(&d3d));
+    if (!dd || !d3d) {
+        if (d3d) d3d->Release();
+        if (dd) dd->Release();
+        dd1->Release();
+        DestroyWindow(hwnd);
+        return 1;
+    }
+    dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
+    DDSURFACEDESC2 sd = {};
+    sd.dwSize = sizeof(sd);
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+    sd.dwWidth = sd.dwHeight = 64;
+    sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_SYSTEMMEMORY;
+    sd.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
+    sd.ddpfPixelFormat.dwFlags = DDPF_RGB;
+    sd.ddpfPixelFormat.dwRGBBitCount = 32;
+    sd.ddpfPixelFormat.dwRBitMask = 0xFF0000;
+    sd.ddpfPixelFormat.dwGBitMask = 0x00FF00;
+    sd.ddpfPixelFormat.dwBBitMask = 0x0000FF;
+    IDirectDrawSurface4* rt = nullptr;
+    IDirect3DDevice3* dev = nullptr;
+    IDirect3DViewport3* vp = nullptr;
+    const bool made = SUCCEEDED(dd->CreateSurface(&sd, &rt, nullptr)) &&
+                      SUCCEEDED(d3d->CreateDevice(IID_IDirect3DRGBDevice, rt, &dev, nullptr)) &&
+                      SUCCEEDED(d3d->CreateViewport(&vp, nullptr)) && SUCCEEDED(dev->AddViewport(vp));
+    if (made) {
+        D3DVIEWPORT2 vd = {};
+        vd.dwSize = sizeof(vd);
+        vd.dwWidth = vd.dwHeight = 64;
+        vd.dvClipX = -1.0f, vd.dvClipY = 1.0f, vd.dvClipWidth = vd.dvClipHeight = 2.0f;
+        vd.dvMaxZ = 1.0f;
+        vp->SetViewport2(&vd);
+        dev->SetCurrentViewport(vp);
+        // DX6 ComputeSphereVisibility (d3dim.dll 0x6deb3534 / 0x6deb341f): ortho [-10,10]^2 x [0,10]
+        D3DMATRIX id = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        D3DMATRIX ortho = {0.1f, 0, 0, 0, 0, 0.1f, 0, 0, 0, 0, 0.1f, 0, 0, 0, 0, 1};
+        dev->SetTransform(D3DTRANSFORMSTATE_WORLD, &id);
+        dev->SetTransform(D3DTRANSFORMSTATE_VIEW, &id);
+        dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &ortho);
+        D3DVECTOR cs[4] = {{0, 0, 5}, {0, 0, 5}, {0, 0, 5}, {20, 0, 5}};
+        D3DVALUE rs[4] = {1.0f, 4.75f, 4.25f, 1.0f};  // inside, 0.5f-boundary intersect (dist=5, 5-4.75=0.25<0.5), inside (0.75>=0.5), outside right
+        DWORD vis[4] = {};
+        const HRESULT vh = dev->ComputeSphereVisibility(cs, rs, 4, 0, vis);
+        CHECK(vh == D3D_OK && vis[0] == 0 && (vis[1] & D3DVIS_INTERSECT_FRUSTUM) && vis[2] == 0 &&
+                  (vis[3] & D3DVIS_OUTSIDE_FRUSTUM) && (vis[3] & D3DVIS_OUTSIDE_RIGHT),
+              "DX6 ComputeSphereVisibility: ortho/0.5f boundary (0x%08lx: %lx %lx %lx %lx)", vh, vis[0], vis[1], vis[2], vis[3]);
+        // Custom viewport clip window (shifted left by +20 in world X via dvClipX = 1.0).
+        D3DVIEWPORT2 cv = vd;
+        cv.dvClipX = 1.0f;
+        vp->SetViewport2(&cv);
+        dev->SetCurrentViewport(vp);
+        D3DVECTOR vcs[2] = {{20, 0, 5}, {0, 0, 5}};  // world x=20 maps to clip x=2.0 (now center)
+        D3DVALUE vrs[2] = {1.0f, 1.0f};
+        DWORD vvis[2] = {};
+        const HRESULT cvh = dev->ComputeSphereVisibility(vcs, vrs, 2, 0, vvis);
+        CHECK(cvh == D3D_OK && vvis[0] == 0 && (vvis[1] & D3DVIS_OUTSIDE_LEFT),
+              "DX6 ComputeSphereVisibility: custom dvClipX (0x%08lx: %lx %lx)", cvh, vvis[0], vvis[1]);
+        // Singular matrix returns D3DERR_INVALIDMATRIX.
+        D3DMATRIX zero = {};
+        dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &zero);
+        const HRESULT sh = dev->ComputeSphereVisibility(cs, rs, 1, 0, vis);
+        CHECK(sh == D3DERR_INVALIDMATRIX, "DX6 ComputeSphereVisibility: singular matrix (0x%08lx)", sh);
+    } else {
+        CHECK(false, "DX6 ComputeSphereVisibility: setup failed");
+    }
+    if (vp) vp->Release();
+    if (dev) dev->Release();
+    if (rt) rt->Release();
+    d3d->Release();
+    dd->Release();
+    dd1->Release();
+    DestroyWindow(hwnd);
+    return 0;
+}

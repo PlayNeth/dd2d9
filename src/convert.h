@@ -89,4 +89,9 @@ inline void WritePixel(uint8_t* p, DWORD bytes, uint32_t v) {
     }
 }
 
+// Palette nearest-entry search tables shared by PaletteMap (gpuformat.cpp) and NearestIndex
+// (blitcore.cpp): rg holds {R, G} pairs and bz holds {B, 0} pairs for all 256 entries.
+void BuildPaletteSearch(const PALETTEENTRY pal[256], int16_t rg[512], int16_t bz[512]);
+int16_t NearestPaletteEntry(const int16_t rg[512], const int16_t bz[512], int r, int g, int b);
+
 }  // namespace dd2d9

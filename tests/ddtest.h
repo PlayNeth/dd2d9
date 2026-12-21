@@ -117,6 +117,7 @@ int RunGpu2d();
 int RunModes(const char* cmd);
 int RunPalTarget();
 int RunDrawnPrimary(DWORD bpp);
+int RunComputeSphereVisibility();
 int RunFormats();
 int RunDesktop8();
 int RunYuvSurfaces();

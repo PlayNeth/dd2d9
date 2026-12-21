@@ -84,12 +84,14 @@ struct BlitJob {
 // again when the palette's colours change. g_lock held. Without a palette: index 0.
 struct NearestIndex {
     PALETTEENTRY pal[256] = {};
+    int16_t rg[512] = {}, bz[512] = {};
     uint16_t lut[32768];
     bool valid = false;
     // Once per blit: the palette the lookups pick from.
     void Prepare(const PALETTEENTRY* p) {
         if (p && (!valid || memcmp(pal, p, sizeof(pal)) != 0)) {
             memcpy(pal, p, sizeof(pal));
+            BuildPaletteSearch(pal, rg, bz);
             memset(lut, 0xFF, sizeof(lut));
             valid = true;
         }
@@ -100,13 +102,7 @@ struct NearestIndex {
         if (lut[key] == 0xFFFF) {
             const int r = int((key >> 10) << 3 | (key >> 12)), g = int(((key >> 5) & 31) << 3 | ((key >> 7) & 7)),
                       b = int((key & 31) << 3 | ((key >> 2) & 7));
-            int best = 0, bd = INT32_MAX;
-            for (int i = 0; i < 256; i++) {
-                const int dr = r - pal[i].peRed, dg = g - pal[i].peGreen, db = b - pal[i].peBlue;
-                const int dd = dr * dr + dg * dg + db * db;
-                if (dd < bd) bd = dd, best = i;
-            }
-            lut[key] = uint16_t(best);
+            lut[key] = uint16_t(NearestPaletteEntry(rg, bz, r, g, b));
         }
         return uint8_t(lut[key]);
     }

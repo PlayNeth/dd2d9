@@ -502,7 +502,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     else if (strstr(cmd, "endlog")) r = RunEndLogChild(strstr(cmd, "terminate") != nullptr);
     else if (strstr(cmd, "settings")) r = RunSettingsChild();
     else
-        r = RunUnit() | RunExecute() | RunTargetGone() | RunLargeTarget() | RunPalTarget() | RunDrawnPrimary(8) |
+        r = RunUnit() | RunExecute() | RunTargetGone() | RunLargeTarget() | RunPalTarget() |
+            RunComputeSphereVisibility() | RunDrawnPrimary(8) |
             RunDrawnPrimary(32) | RunFormats() | RunYuvSurfaces() | RunOwnDc() | RunKeyRanges() | RunLifetime() |
             RunCoopModes() | RunHookedModules() | RunEndLog() | RunSettings() | RunActivation() | RunPrintScreen() |
             RunScreenPalette() | RunGamma() | RunMeasured();

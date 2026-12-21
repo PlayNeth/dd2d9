@@ -252,10 +252,10 @@ TEXTUREMAPBLEND (D3DTA_DIFFUSE 0, CURRENT 1, TEXTURE 2):
 | DECAL 1, DECALMASK 5, COPY 7, anything else | SELECTARG1 (TEXTURE, ARG2 unchanged) | SELECTARG1 (TEXTURE, ARG2 unchanged) | 36-41, 18-20 |
 
 MODULATE's alpha: the span setup recognises "single stage, COLOROP MODULATE (TEXTURE, DIFFUSE), ALPHAOP
-SELECTARG1" and picks the *modulate-alpha* span routine when the texture has an alpha channel and the plain
-*modulate* routine otherwise (`_SpanInit_6ded65e2.c:301-311`), i.e. the DX5 rule "alpha from the texture
-if it has alpha, else from the vertex" (the meaning of `local_84` = "texture has alpha" is inferred;
-*uncertain*).
+SELECTARG1" and picks the *modulate-alpha* span routine when `local_84` is set and the plain *modulate*
+routine otherwise (`_SpanInit_6ded65e2.c:301-311`), i.e. the DX5 rule "alpha from the texture if it has
+alpha, else from the vertex" (`local_84`, `-0xc(%ebp)` in `_SpanInit` `@0x6ded694e-0x6ded6a16`, is confirmed
+from `d3dim.dll` to be "texture has alpha", including palettized textures with palette alpha).
 
 ## 2. Light states
 
@@ -687,9 +687,13 @@ the whole buffer** (`DrawIndexedPrimitiveVB_6dea9edb.c:28-31`; mingw `d3d.h:1194
 
 ### 8.6 ComputeSphereVisibility (v3) — `ComputeSphereVisibility_6deb34a4.c`
 
-Dirty transforms updated (19-26), then the geometry pipeline's routine with the same arguments (27-29): the
-algorithm of S §ComputeSphereVisibility (axis-aligned box per sphere, union | intersection << 12; DX6 has no
-user clip planes). Flags ignored, no checks.
+Dirty transforms updated (19-26), then the geometry pipeline's routine (`0x6deb3534` / `0x6deb341f` /
+`0x6decac51`): inverts `world x view x proj x mclip` (returning `D3DERR_INVALIDMATRIX` if singular or if
+any inverse-projected corner has `w == 0` or any plane normal is degenerate), forms 7 `[0,1]^3` frustum
+corners from the inverse rows, builds 6 normalized inward-facing planes (`left`, `right`, `top`, `bottom`,
+`near`, `far`), and tests each sphere with `dist + r < 0.0f` (outside, `0x8` shifted by `2*k`) and
+`dist - r < 0.5f` (intersecting, `0x4` shifted by `2*k`, constant `0x6dea1efc` = `0.5f`). DX6 has no
+user clip planes; flags ignored, no checks.
 
 ### 8.7 SetClipStatus / GetClipStatus (v2, v3) — `SetClipStatus_6deb265b.c`, `GetClipStatus_6deb26e1.c`
 
@@ -962,8 +966,9 @@ D3DVIEWPORT2 of the current viewport (§5.6):
   turned into an error or crashes; only explicit NULL checks are listed.
 - Whether the render-state array of HAL devices (buffer from context creation) is written by drivers, which
   would make GetRenderState return driver-changed values.
-- The meaning of `local_84` in `_SpanInit_6ded65e2.c:307` ("texture has alpha", inferred) and so the exact alpha
-  rule of legacy MODULATE in the reference rasterizer; HAL drivers each implemented their own mapping.
+- Confirmed from `d3dim.dll` (`_SpanInit` `@0x6ded694e-0x6ded6a16`): `local_84` (`-0xc(%ebp)`) is "texture has
+  alpha" (including palettized with palette alpha) for legacy MODULATE in the reference rasterizer; HAL
+  drivers each implemented their own mapping.
 - What a stale TEXTUREHANDLE does after SetRenderTarget invalidated the handles (driver-specific).
 - The stored descriptors' dwSize when the driver gives no extended caps (GetCaps overwrites the caller's dwSize).
 - Handling of D3DDP_DONOTCLIP / D3DDP_DONOTUPDATEEXTENTS for untransformed vertices (inside the PSGP/FE

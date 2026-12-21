@@ -1073,39 +1073,72 @@ HRESULT Device::F3::BeginIndexed(D3DPRIMITIVETYPE t, DWORD fvf, void* v, DWORD n
     return o->BeginI(t, fvf, v, n, flags, true);
 }
 
-// ComputeSphereVisibility: DX6 answers in D3DVIS_* flags (Wine's test_compute_sphere_visibility),
-// per frustum plane inside, intersecting or outside, from the sphere's distance to the planes
-// of world x view x projection.
+// ComputeSphereVisibility: matches XP's d3dim.dll (0x6deb3534 / 0x6deb341f / 0x6decac51):
+// inverts world x view x projection x mclip, builds the 6 normalized inward-facing frustum
+// planes from the 7 inverse-projected [0,1]^3 corners, and tests each sphere against them
+// (outside when dist + r < 0, intersecting when dist - r < 0.5).
 HRESULT Device::ComputeSphereVisibilityI(const D3DVECTOR* c, const D3DVALUE* r, DWORD n, DWORD* ret) {
     if (!c || !r || !ret) return DDERR_INVALIDPARAMS;
     Guard l;
-    const D3DMATRIX m = Mul(Mul(world, view), proj);
-    const float col[4][4] = {{m._11, m._21, m._31, m._41}, {m._12, m._22, m._32, m._42},
-                             {m._13, m._23, m._33, m._43}, {m._14, m._24, m._34, m._44}};
+    D3DMATRIX mclip = {};
+    if (map.valid) {
+        mclip = map.mclip;
+    } else {
+        mclip._11 = 0.5f; mclip._41 = 0.5f;
+        mclip._22 = 0.5f; mclip._42 = 0.5f;
+        mclip._33 = 1.0f; mclip._44 = 1.0f;
+    }
+    const D3DMATRIX mCTM = Mul(Mul(Mul(world, view), proj), mclip);
+    float inv[16];
+    if (!InvertMat4(mCTM, inv)) return D3DERR_INVALIDMATRIX;
+    auto makeCorner = [&](int addR0, int addR1, int addR2, float out[3]) -> bool {
+        const float w = (addR0 ? inv[3] : 0.0f) + (addR1 ? inv[7] : 0.0f) + (addR2 ? inv[11] : 0.0f) + inv[15];
+        if (w == 0.0f || !std::isfinite(w)) return false;
+        const float rw = 1.0f / w;
+        out[0] = ((addR0 ? inv[0] : 0.0f) + (addR1 ? inv[4] : 0.0f) + (addR2 ? inv[8] : 0.0f) + inv[12]) * rw;
+        out[1] = ((addR0 ? inv[1] : 0.0f) + (addR1 ? inv[5] : 0.0f) + (addR2 ? inv[9] : 0.0f) + inv[13]) * rw;
+        out[2] = ((addR0 ? inv[2] : 0.0f) + (addR1 ? inv[6] : 0.0f) + (addR2 ? inv[10] : 0.0f) + inv[14]) * rw;
+        return true;
+    };
+    float c000[3], c100[3], c110[3], c010[3], c001[3], c101[3], c011[3];
+    if (!makeCorner(0, 0, 0, c000) || !makeCorner(1, 0, 0, c100) || !makeCorner(1, 1, 0, c110) ||
+        !makeCorner(0, 1, 0, c010) || !makeCorner(0, 0, 1, c001) || !makeCorner(1, 0, 1, c101) ||
+        !makeCorner(0, 1, 1, c011))
+        return D3DERR_INVALIDMATRIX;
+    auto makePlane = [](const float p0[3], const float p1[3], const float p2[3], float out[4]) -> bool {
+        const float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+        const float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+        const float nx = uy * vz - uz * vy;
+        const float ny = uz * vx - ux * vz;
+        const float nz = ux * vy - uy * vx;
+        const float d = -(nx * p0[0] + ny * p0[1] + nz * p0[2]);
+        const double len2 = double(nx) * nx + double(ny) * ny + double(nz) * nz;
+        if (len2 <= 0.0 || !std::isfinite(len2)) return false;
+        const float rl = float(1.0 / sqrt(len2));
+        out[0] = nx * rl;
+        out[1] = ny * rl;
+        out[2] = nz * rl;
+        out[3] = d * rl;
+        return true;
+    };
     float planes[6][4];
-    for (int k = 0; k < 4; k++) {
-        planes[0][k] = col[3][k] + col[0][k];  // left
-        planes[1][k] = col[3][k] - col[0][k];  // right
-        planes[2][k] = col[3][k] - col[1][k];  // top
-        planes[3][k] = col[3][k] + col[1][k];  // bottom
-        planes[4][k] = col[2][k];              // near
-        planes[5][k] = col[3][k] - col[2][k];  // far
-    }
-    for (auto& p : planes) {
-        const float len = sqrtf(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
-        if (len > 0)
-            for (float& v : p) v /= len;
-    }
+    if (!makePlane(c000, c010, c001, planes[0]) ||  // left
+        !makePlane(c100, c101, c110, planes[1]) ||  // right
+        !makePlane(c010, c110, c011, planes[2]) ||  // top
+        !makePlane(c000, c001, c100, planes[3]) ||  // bottom
+        !makePlane(c000, c100, c110, planes[4]) ||  // near
+        !makePlane(c101, c001, c011, planes[5]))    // far
+        return D3DERR_INVALIDMATRIX;
     for (DWORD s = 0; s < n; s++) {
         DWORD res = 0;
         bool out = false, cross = false;
         for (int k = 0; k < 6; k++) {
             const float* p = planes[k];
             const float dist = p[0] * c[s].x + p[1] * c[s].y + p[2] * c[s].z + p[3];
-            if (dist < -r[s]) {
+            if (dist + r[s] < 0.0f) {
                 res |= 8u << (2 * k);
                 out = true;
-            } else if (dist <= r[s]) {
+            } else if (dist - r[s] < 0.5f) {
                 res |= 4u << (2 * k);
                 cross = true;
             }
