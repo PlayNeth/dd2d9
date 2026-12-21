@@ -76,7 +76,7 @@ bool TextureHasAlpha(const Surface* s);
 // Buffer::Release / the Surface destructor: their GPU copies go. g_lock held.
 void GpuBufferGone(Buffer* b);
 void GpuSurfaceGone(Surface* s);
-// D3D9 backing for static / optimized Direct3D 7 vertex buffers (gpudraw.cpp). g_lock held.
+// D3D9 backing for static / optimized vertex buffers (gpudraw.cpp). g_lock held.
 GpuVb* NewGpuVb(Gpu& gpu);
 void DropGpuVb(GpuVb* vb);
 
@@ -121,6 +121,9 @@ public:
     void SetTextureStageState(DWORD stage, DWORD type, DWORD value);
     void SetSamplerState(DWORD stage, DWORD type, DWORD value);
     void SetTransform(DWORD type, const float* m16);
+    // Updates the emulated W-buffering projection parameters (wProj, wDepthFar, wDepthPerRhw,
+    // wNear) without sending D3DTS_PROJECTION to D3D9. Used by DX6 DrawLit (gpumesh/gpuexec).
+    void SetWProj(const float* m16);
     // Direct3D 3-6 (their transform is dd2d9's, D3D9's projection otherwise unused): the
     // depth table fog takes, from the game's projection as D3D9 decides it, w for a
     // perspective one (_14, _24, _34 not all 0 or _44 not 1), z for the rest. D3D9 is given
@@ -174,7 +177,7 @@ public:
         UINT nLights;
     };
     bool DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
-                 const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled);
+                 const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const VbRef* vb = nullptr);
     void EndScene();  // the game's EndScene: D3D9's scene closes (presentation may follow)
 
 private:

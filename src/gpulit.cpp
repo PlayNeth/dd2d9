@@ -116,24 +116,13 @@ static void ToSentClip(const float* m, const float* r, const D3DVIEWPORT9& s, bo
     }
 }
 
-static void Issue(IDirect3DDevice9* dev, DWORD primType, const void* verts, UINT stride, UINT vertexCount,
-                  const WORD* indices, UINT indexCount, UINT primCount) {
-    if (indices) {
-        WORD lo, hi;
-        IndexRangeOf(indices, indexCount, &lo, &hi);
-        if (lo > hi || hi >= vertexCount) return;
-        dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(primType), lo, UINT(hi - lo) + 1, primCount, indices, D3DFMT_INDEX16,
-                                    verts, stride);
-    } else {
-        dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(primType), primCount, verts, stride);
-    }
-}
-
 bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const void* verts, UINT stride,
-                         UINT vertexCount, const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled) {
+                         UINT vertexCount, const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled,
+                         const VbRef* vb) {
     Impl& p = *p_;
     if (!p.dev || !primCount || !verts || !vertexCount) return true;
-    if (p.wEmulate || lp.nLights > kLitMaxLights) return false;  // (the depth from rhw: Draw's)
+    if (lp.nLights > kLitMaxLights) return false;
+    if (p.wEmulate && !p.wProj) return false;
     // Table fog: D3D9 takes its depth from the projection it has (Direct3D 3-6: the stand-in,
     // SetFogProjection), w for a perspective one, the same w as the transformed vertices'
     // draw; z for the rest, where the shader's w is 1, so a D3D9 that takes z before the
@@ -146,6 +135,15 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     p.flat2d = false;
     if (!p.BindTargets(false, false) || p.vpEmpty) return true;
     p.BindTextures();
+    bool remappedTci = false;
+    for (DWORD s = 0; s < 8 && p.tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++)
+        if (p.tss[s][D3DTSS_TEXCOORDINDEX] != s) remappedTci = true;
+    BOOL b[16];
+    memcpy(b, lp.b, sizeof b);
+    b[14] = lp.nLights != 0;
+    b[15] = p.UsePs(true, true);  // (gpups: its table fog's depth, in oT7)
+    if (remappedTci && !p.psBound) return false;
+    if (p.wEmulate) p.wMixed = true;
     if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) p.ClampCutouts(fvf, verts, stride, vertexCount);
     IDirect3DVertexDeclaration9* decl = p.Decl(fvf);
     if (!decl) return true;
@@ -163,10 +161,6 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     const float vpRect[4] = {float(p.vp.X), float(p.vp.Y), float(p.vp.Width), float(p.vp.Height)};
     ToSentClip(lp.toClip, lp.rectFromVp ? vpRect : lp.rect, p.vpSent, g_config.pixelCenter, &c[0][0]);
     memcpy(&c[4][0], lp.c, sizeof lp.c);
-    BOOL b[16];
-    memcpy(b, lp.b, sizeof b);
-    b[14] = lp.nLights != 0;
-    b[15] = p.UsePs(true, true);  // (gpups: its table fog's depth, in oT7)
     p.UseVs(p.litVs);
     p.VsConstF(0, &c[0][0], 23);
     if (lp.nLights) p.VsConstF(24, &lp.lights[0][0], lp.nLights * 8);
@@ -184,7 +178,7 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
                                  : "Direct3D 3-6 untransformed vertices");
     }
     p.gpu.OpenScene();
-    Issue(p.dev, primType, verts, stride, vertexCount, indices, indexCount, primCount);
+    p.IssueDraw(primType, verts, stride, vertexCount, indices, indexCount, primCount, vb);
     p.Drawn(zEnabled, false, RECT{});  // (the shader stays bound: Draw takes it off, UseVs)
     return true;
 }

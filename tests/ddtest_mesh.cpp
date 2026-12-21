@@ -225,6 +225,175 @@ int RunMesh() {
               "mesh: the clip status after a triangle past the right edge: 0x%08lx (union right, not left), extents "
               "%g,%g-%g,%g (16,16-16,48)", got.dwStatus, got.minx, got.miny, got.maxx, got.maxy);
     }
+    // DX6 IDirect3DDevice3: optimized VBuf through gpumesh, stage 1 TEXCOORDINDEX=0, and D3DZB_USEW
+    // with a perspective projection.
+    {
+        IDirectDraw4* dd4 = nullptr;
+        IDirect3D3* d3d3 = nullptr;
+        IDirectDrawSurface4* rt4 = nullptr;
+        IDirect3DDevice3* dev3 = nullptr;
+        IDirect3DViewport3* vp3 = nullptr;
+        HRESULT hr3 = dd->QueryInterface(IID_IDirectDraw4, reinterpret_cast<void**>(&dd4));
+        if (SUCCEEDED(hr3)) hr3 = dd4->QueryInterface(IID_IDirect3D3, reinterpret_cast<void**>(&d3d3));
+        DDSURFACEDESC2 sd4 = {};
+        sd4.dwSize = sizeof(sd4);
+        sd4.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+        sd4.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
+        sd4.dwWidth = sd4.dwHeight = 64;
+        sd4.ddpfPixelFormat.dwSize = sizeof(sd4.ddpfPixelFormat);
+        sd4.ddpfPixelFormat.dwFlags = DDPF_RGB;
+        sd4.ddpfPixelFormat.dwRGBBitCount = 32;
+        sd4.ddpfPixelFormat.dwRBitMask = 0xFF0000;
+        sd4.ddpfPixelFormat.dwGBitMask = 0xFF00;
+        sd4.ddpfPixelFormat.dwBBitMask = 0xFF;
+        if (SUCCEEDED(hr3)) hr3 = dd4->CreateSurface(&sd4, &rt4, nullptr);
+        if (SUCCEEDED(hr3)) hr3 = d3d3->CreateDevice(IID_IDirect3DHALDevice, rt4, &dev3, nullptr);
+        if (SUCCEEDED(hr3)) hr3 = d3d3->CreateViewport(&vp3, nullptr);
+        if (SUCCEEDED(hr3)) hr3 = dev3->AddViewport(vp3);
+        if (SUCCEEDED(hr3)) hr3 = vp3->SetViewport2(&vd);
+        if (SUCCEEDED(hr3)) hr3 = dev3->SetCurrentViewport(vp3);
+        if (SUCCEEDED(hr3)) {
+            auto centre4 = [&] {
+                DWORD c = 0xBAD;
+                DDSURFACEDESC2 ld = {};
+                ld.dwSize = sizeof(ld);
+                if (SUCCEEDED(rt4->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+                    c = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(ld.lpSurface) + 32 * ld.lPitch)[32] & 0xFFFFFF;
+                    rt4->Unlock(nullptr);
+                }
+                return c;
+            };
+            dev3->SetTransform(D3DTRANSFORMSTATE_WORLD, &id);
+            dev3->SetTransform(D3DTRANSFORMSTATE_VIEW, &id);
+            dev3->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &id);
+            dev3->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+            dev3->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+            dev3->SetRenderState(D3DRENDERSTATE_SPECULARENABLE, FALSE);
+            D3DVERTEXBUFFERDESC vbd = {};
+            vbd.dwSize = sizeof(vbd);
+            vbd.dwFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE;
+            vbd.dwNumVertices = 4;
+            IDirect3DVertexBuffer* vb = nullptr;
+            struct LV {
+                float x, y, z;
+                DWORD c;
+            };
+            const LV qv[4] = {{-1, 1, 0.5f, 0xFF00FF00}, {1, 1, 0.5f, 0xFF00FF00}, {-1, -1, 0.5f, 0xFF00FF00},
+                              {1, -1, 0.5f, 0xFF00FF00}};
+            if (SUCCEEDED(d3d3->CreateVertexBuffer(&vbd, &vb, 0, nullptr)) && vb) {
+                void* ptr = nullptr;
+                if (SUCCEEDED(vb->Lock(DDLOCK_WAIT, &ptr, nullptr))) {
+                    memcpy(ptr, qv, sizeof(qv));
+                    vb->Unlock();
+                }
+                const HRESULT optHr = vb->Optimize(dev3, 0);
+                vp3->Clear(1, &all, D3DCLEAR_TARGET);
+                dev3->BeginScene();
+                dev3->DrawPrimitiveVB(D3DPT_TRIANGLESTRIP, vb, 0, 4, 0);
+                dev3->EndScene();
+                const DWORD c1 = centre4();
+                WORD idx[6] = {0, 1, 2, 2, 1, 3};
+                vp3->Clear(1, &all, D3DCLEAR_TARGET);
+                dev3->BeginScene();
+                dev3->DrawIndexedPrimitiveVB(D3DPT_TRIANGLELIST, vb, idx, 6, 0);
+                dev3->EndScene();
+                const DWORD c2 = centre4();
+                CHECK(SUCCEEDED(optHr) && near2(c1, 0x00FF00) && near2(c2, 0x00FF00),
+                      "mesh: DX6 VBuf::Optimize DrawPrimitiveVB/DrawIndexedPrimitiveVB: 0x%06lx / 0x%06lx (00ff00)",
+                      c1, c2);
+                vb->Release();
+            } else {
+                CHECK(false, "mesh: DX6 VBuf::Optimize creation");
+            }
+            // Stage 1 TEXCOORDINDEX = 0 under gpumesh (UV0=0.25 red, UV1=0.75 blue).
+            DDSURFACEDESC2 td = {};
+            td.dwSize = sizeof(td);
+            td.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+            td.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY;
+            td.dwWidth = 2;
+            td.dwHeight = 1;
+            td.ddpfPixelFormat.dwSize = sizeof(td.ddpfPixelFormat);
+            td.ddpfPixelFormat.dwFlags = DDPF_RGB;
+            td.ddpfPixelFormat.dwRGBBitCount = 32;
+            td.ddpfPixelFormat.dwRBitMask = 0xFF0000;
+            td.ddpfPixelFormat.dwGBitMask = 0x00FF00;
+            td.ddpfPixelFormat.dwBBitMask = 0x0000FF;
+            IDirectDrawSurface4* tsurf = nullptr;
+            IDirect3DTexture2* tex2 = nullptr;
+            if (SUCCEEDED(dd4->CreateSurface(&td, &tsurf, nullptr)) && tsurf &&
+                SUCCEEDED(tsurf->QueryInterface(IID_IDirect3DTexture2, reinterpret_cast<void**>(&tex2))) && tex2) {
+                DDSURFACEDESC2 tld = {};
+                tld.dwSize = sizeof(tld);
+                if (SUCCEEDED(tsurf->Lock(nullptr, &tld, DDLOCK_WAIT, nullptr))) {
+                    DWORD* px = static_cast<DWORD*>(tld.lpSurface);
+                    px[0] = 0x00FF0000;
+                    px[1] = 0x000000FF;
+                    tsurf->Unlock(nullptr);
+                }
+                struct LVT2 {
+                    float x, y, z;
+                    DWORD c;
+                    float u0, v0, u1, v1;
+                };
+                const LVT2 qt[4] = {{-1, 1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f},
+                                    {1, 1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f},
+                                    {-1, -1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f},
+                                    {1, -1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f}};
+                dev3->SetTexture(0, tex2);
+                dev3->SetTexture(1, tex2);
+                dev3->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                dev3->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                dev3->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+                dev3->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                dev3->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                dev3->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+                dev3->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_DISABLE);
+                dev3->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_POINT);
+                dev3->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTFN_POINT);
+                dev3->SetTextureStageState(1, D3DTSS_MAGFILTER, D3DTFG_POINT);
+                dev3->SetTextureStageState(1, D3DTSS_MINFILTER, D3DTFN_POINT);
+                vp3->Clear(1, &all, D3DCLEAR_TARGET);
+                dev3->BeginScene();
+                dev3->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2,
+                                    const_cast<LVT2*>(qt), 4, 0);
+                dev3->EndScene();
+                const DWORD tc = centre4();
+                CHECK(near2(tc, 0xFF0000), "mesh: DX6 multi-stage TEXCOORDINDEX=0 on stage 1 (gpumesh): 0x%06lx (ff0000)",
+                      tc);
+                dev3->SetTexture(0, nullptr);
+                dev3->SetTexture(1, nullptr);
+                tex2->Release();
+            } else {
+                CHECK(false, "mesh: DX6 multi-stage TEXCOORDINDEX setup");
+            }
+            if (tsurf) tsurf->Release();
+            // Perspective projection with D3DZB_USEW through gpumesh (no Z buffer needed for colour check,
+            // exercises wEmulate + wProj gate).
+            D3DMATRIX pr = {};
+            pr._11 = pr._22 = pr._33 = pr._34 = 1.0f;
+            pr._43 = -1.0f;
+            dev3->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &pr);
+            dev3->SetRenderState(D3DRENDERSTATE_ZENABLE, D3DZB_USEW);
+            const LV qw[4] = {{-2, 2, 2.0f, 0xFF00FFFF}, {2, 2, 2.0f, 0xFF00FFFF}, {-2, -2, 2.0f, 0xFF00FFFF},
+                              {2, -2, 2.0f, 0xFF00FFFF}};
+            vp3->Clear(1, &all, D3DCLEAR_TARGET);
+            dev3->BeginScene();
+            dev3->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZ | D3DFVF_DIFFUSE, const_cast<LV*>(qw), 4, 0);
+            dev3->EndScene();
+            const DWORD wc = centre4();
+            dev3->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+            dev3->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &id);
+            CHECK(near2(wc, 0x00FFFF), "mesh: DX6 perspective projection under D3DZB_USEW (gpumesh): 0x%06lx (00ffff)",
+                  wc);
+        } else {
+            CHECK(false, "mesh: DX6 IDirect3DDevice3 setup (0x%08lx)", hr3);
+        }
+        if (vp3) vp3->Release();
+        if (dev3) dev3->Release();
+        if (rt4) rt4->Release();
+        if (d3d3) d3d3->Release();
+        if (dd4) dd4->Release();
+    }
     light->Release();
     mat->Release();
     vp->Release();

@@ -271,6 +271,165 @@ bool Presenter::DrawSharp(IDirect3DDevice9* d, IDirect3DSurface9* src, const REC
     return true;
 }
 
+// ps_2_0: L8 palette index (s0) looked up in 256x1 X8R8G8B8 palette+gamma LUT (s1).
+// Assembled from the same validated subset as kGammaPs:
+//   dcl t0.xy / dcl_2d s0 / dcl_2d s1 / def c0, 255/256, 0.5/256, 0.5, 1
+//   texld r0, t0, s0 / mov r1, c0.zzzz / mad r1.x, r0.x, c0.x, c0.y
+//   texld r4, r1, s1 / mov oC0, r4
+static const DWORD kPal8PresentPs[] = {
+    0xffff0200,
+    0x0200001f, 0x80000000, 0xb0030000,
+    0x0200001f, 0x90000000, 0xa00f0800,
+    0x0200001f, 0x90000000, 0xa00f0801,
+    0x05000051, 0xa00f0000, 0x3f7f0000, 0x3b000000, 0x3f000000, 0x3f800000,
+    0x03000042, 0x800f0000, 0xb0e40000, 0xa0e40800,
+    0x02000001, 0x800f0001, 0xa0aa0000,
+    0x04000004, 0x80010001, 0x80000000, 0xa0000000, 0xa0550000,
+    0x03000042, 0x800f0004, 0x80e40001, 0xa0e40801,
+    0x02000001, 0x800f0800, 0x80e40004,
+    0x0000ffff};
+
+int Presenter::Native16Index(const Format& f) {
+    if (f.pal8 || f.bpp != 16 || f.a) return -1;
+    if (f.r == 0xF800 && f.g == 0x07E0 && f.b == 0x001F) return 0;
+    if (f.r == 0x7C00 && f.g == 0x03E0 && f.b == 0x001F) return 1;
+    return -1;
+}
+
+bool Presenter::EnsureConvOut(IDirect3DDevice9* d, UINT w, UINT h) {
+    if (convOut_ && convOutW_ == w && convOutH_ == h) return true;
+    if (convOut_) convOut_->Release();
+    convOut_ = nullptr;
+    convOutW_ = convOutH_ = 0;
+    if (FAILED(d->CreateRenderTarget(w, h, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &convOut_, nullptr))) {
+        convOut_ = nullptr;
+        return false;
+    }
+    convOutW_ = w;
+    convOutH_ = h;
+    return true;
+}
+
+IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
+                                             bool fullUpload, const uint8_t (&gamma)[3][256], DWORD gammaVersion) {
+    if (pal8Failed_) return nullptr;
+    const UINT w = UINT(src.right - src.left), h = UINT(src.bottom - src.top);
+    if (pal8Fail_.Is(w, h)) return nullptr;
+    if (!pal8Ps_ && FAILED(d->CreatePixelShader(kPal8PresentPs, &pal8Ps_))) {
+        pal8Ps_ = nullptr;
+        pal8Failed_ = true;
+        DD2D9_LOG("presenter: no pixel shader for 8-bit conversion (converting on the CPU instead)");
+        return nullptr;
+    }
+    if (!palLutTex_ && FAILED(d->CreateTexture(256, 1, 1, 0, D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &palLutTex_, nullptr))) {
+        palLutTex_ = nullptr;
+        pal8Failed_ = true;
+        return nullptr;
+    }
+    if (!palIdxTex_ || palIdxW_ != w || palIdxH_ != h) {
+        if (palIdxTex_) palIdxTex_->Release();
+        palIdxTex_ = nullptr;
+        palIdxW_ = palIdxH_ = 0;
+        palIdxBuf_ = nullptr;
+        palIdxSerial_ = 0;
+        if (FAILED(d->CreateTexture(w, h, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED, &palIdxTex_, nullptr))) {
+            palIdxTex_ = nullptr;
+            pal8Fail_.Set(w, h);
+            return nullptr;
+        }
+        palIdxW_ = w;
+        palIdxH_ = h;
+        fullUpload = true;
+    }
+    if (!EnsureConvOut(d, w, h)) {
+        pal8Fail_.Set(w, h);
+        return nullptr;
+    }
+    const bool newBuf = palIdxBuf_ != s.buf;
+    if (fullUpload || newBuf || palIdxSerial_ != s.serial) {
+        const RECT up = (fullUpload || newBuf) ? src : area;
+        const RECT dst = {up.left - src.left, up.top - src.top, up.right - src.left, up.bottom - src.top};
+        if (!IsRectEmpty(&dst)) {
+            D3DLOCKED_RECT lr;
+            if (FAILED(palIdxTex_->LockRect(0, &lr, (fullUpload || newBuf) ? nullptr : &dst, 0))) return nullptr;
+            const LONG cw = up.right - up.left, ch = up.bottom - up.top;
+            for (LONG y = 0; y < ch; y++)
+                memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, s.buf->Row(up.top + y) + up.left,
+                       size_t(cw));
+            palIdxTex_->UnlockRect(0);
+        }
+        palIdxBuf_ = s.buf;
+        palIdxSerial_ = s.serial;
+    }
+    if (!palLutValid_ || palLutGammaVer_ != gammaVersion || memcmp(palLutShown_, s.pal, sizeof(s.pal)) != 0) {
+        D3DLOCKED_RECT lr;
+        if (FAILED(palLutTex_->LockRect(0, &lr, nullptr, 0))) return nullptr;
+        auto* t = static_cast<uint32_t*>(lr.pBits);
+        for (int i = 0; i < 256; i++)
+            t[i] = 0xFF000000u | (uint32_t(gamma[0][s.pal[i].peRed]) << 16) |
+                   (uint32_t(gamma[1][s.pal[i].peGreen]) << 8) | gamma[2][s.pal[i].peBlue];
+        palLutTex_->UnlockRect(0);
+        memcpy(palLutShown_, s.pal, sizeof(s.pal));
+        palLutGammaVer_ = gammaVersion;
+        palLutValid_ = true;
+    }
+    Gpu& gpu = dd_->GetGpu();
+    QuadPass pass(gpu, d, pal8Ps_);
+    pass.Target(convOut_);
+    pass.Texture(0, palIdxTex_, D3DTEXF_POINT);
+    pass.Texture(1, palLutTex_, D3DTEXF_POINT);
+    const bool drawn = pass.Draw(RECT{0, 0, LONG(w), LONG(h)}, 0, 0, 1, 1);
+    gpu.CloseScene();
+    return drawn ? convOut_ : nullptr;
+}
+
+IDirect3DSurface9* Presenter::Present16Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
+                                           bool fullUpload) {
+    const int idx = Native16Index(s.fmt);
+    if (idx < 0 || conv16Support_[idx] == 0) return nullptr;
+    const D3DFORMAT fmt = idx == 0 ? D3DFMT_R5G6B5 : D3DFMT_X1R5G5B5;
+    if (conv16Support_[idx] < 0) {
+        bool ok = false;
+        IDirect3D9* d3d = nullptr;
+        D3DDEVICE_CREATION_PARAMETERS cp = {};
+        if (SUCCEEDED(d->GetCreationParameters(&cp)) && SUCCEEDED(d->GetDirect3D(&d3d))) {
+            ok = SUCCEEDED(d3d->CheckDeviceFormatConversion(cp.AdapterOrdinal, cp.DeviceType, fmt, D3DFMT_X8R8G8B8));
+            d3d->Release();
+        }
+        conv16Support_[idx] = ok ? 1 : 0;
+        if (!ok) return nullptr;
+    }
+    const UINT w = UINT(src.right - src.left), h = UINT(src.bottom - src.top);
+    if (!staging16_ || st16W_ != w || st16H_ != h || st16Fmt_ != int(fmt)) {
+        if (staging16_) staging16_->Release();
+        staging16_ = nullptr;
+        st16W_ = st16H_ = 0;
+        st16Fmt_ = 0;
+        if (FAILED(d->CreateOffscreenPlainSurface(w, h, fmt, D3DPOOL_DEFAULT, &staging16_, nullptr))) {
+            staging16_ = nullptr;
+            conv16Support_[idx] = 0;
+            return nullptr;
+        }
+        st16W_ = w;
+        st16H_ = h;
+        st16Fmt_ = int(fmt);
+        fullUpload = true;
+    }
+    const RECT up = fullUpload ? src : area;
+    const RECT dst = {up.left - src.left, up.top - src.top, up.right - src.left, up.bottom - src.top};
+    if (!IsRectEmpty(&dst)) {
+        D3DLOCKED_RECT lr;
+        if (FAILED(staging16_->LockRect(&lr, fullUpload ? nullptr : &dst, 0))) return nullptr;
+        const LONG cw = up.right - up.left, ch = up.bottom - up.top;
+        const size_t rowBytes = size_t(cw) * 2;
+        for (LONG y = 0; y < ch; y++)
+            memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch,
+                   s.buf->Row(up.top + y) + size_t(up.left) * 2, rowBytes);
+        staging16_->UnlockRect();
+    }
+    return staging16_;
+}
+
 // One draw call in a frame that had none, which draws nothing: RivaTuner (and other overlay
 // tools) draws its overlay only into frames that had one, and a 2D game's are only copied into
 // the back buffer (StretchRect): it showed in Direct3D games and with filter=sharp (a draw),

@@ -582,11 +582,13 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
 // for kLitMaxLights lights); false: more lights than that, or texture coordinates the
 // shader doesn't pass so. GpuMeshDraw: false, drawn on the CPU after all.
 bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, float (*L)[4]) {
-    // The shader gives stage s texture coordinate set s: a stage in use that takes another
-    // (D3DTSS_TEXCOORDINDEX, 0 at every stage by default) is drawn the CPU's way, whose
-    // transformed vertices D3D9 indexes as the game asked (Wine's test_texcoordindex).
-    for (DWORD st = 0; st < 8 && d->tss[st][D3DTSS_COLOROP] != D3DTOP_DISABLE; st++)
-        if (d->tss[st][D3DTSS_TEXCOORDINDEX] != st) return false;
+    // With gpups the shader routes each stage to the texture coordinate set TEXCOORDINDEX names;
+    // without it, stage s must use set s.
+    for (DWORD st = 0; st < 8 && d->tss[st][D3DTSS_COLOROP] != D3DTOP_DISABLE; st++) {
+        const DWORD tci = d->tss[st][D3DTSS_TEXCOORDINDEX];
+        if ((tci & ~7u) != 0) return false;
+        if (tci != st && !g_config.gpuPs) return false;
+    }
     GpuContext::LitParams& lp = *out;
     const Layout in(fvf & 0xFFFF);
     const D3DMATRIX wv = Mul(d->world, d->view);
@@ -665,12 +667,14 @@ bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, 
 }
 
 bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                 DWORD ni, UINT prims, bool light) {
+                 DWORD ni, UINT prims, bool light, const GpuContext::VbRef* vbRef) {
     static float L[kLitMaxLights * 8][4];  // (g_lock held)
     GpuContext::LitParams lp;
     if (!GpuLitParams(d, fvf, light, &lp, L)) return false;
     d->ctx.SetFogProjection(&d->proj._11);
-    return d->ctx.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, d->rs[7] != D3DZB_FALSE);
+    const D3DMATRIX pm = Mul(d->proj, d->map.mclip);
+    d->ctx.SetWProj(&pm._11);
+    return d->ctx.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, d->rs[7] != D3DZB_FALSE, vbRef);
 }
 
 }  // namespace d6

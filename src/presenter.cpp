@@ -232,6 +232,25 @@ void Presenter::ReleaseGpuResources() {
     ReleasePaletteFrame(palFrame_);
     if (staging_) staging_->Release();
     staging_ = nullptr;
+    if (palIdxTex_) palIdxTex_->Release();
+    if (palLutTex_) palLutTex_->Release();
+    if (pal8Ps_) pal8Ps_->Release();
+    if (convOut_) convOut_->Release();
+    if (staging16_) staging16_->Release();
+    palIdxTex_ = nullptr;
+    palLutTex_ = nullptr;
+    pal8Ps_ = nullptr;
+    convOut_ = nullptr;
+    staging16_ = nullptr;
+    palIdxW_ = palIdxH_ = convOutW_ = convOutH_ = st16W_ = st16H_ = 0;
+    st16Fmt_ = 0;
+    palIdxBuf_ = nullptr;
+    palIdxSerial_ = 0;
+    palLutValid_ = false;
+    palLutGammaVer_ = 0;
+    shownKind_ = PresentKind::kNone;
+    conv16Support_[0] = conv16Support_[1] = -1;
+    pal8Failed_ = false;
     if (gammaSrc_) gammaSrc_->Release();
     if (gammaOut_) gammaOut_->Release();
     if (gammaLutTex_) gammaLutTex_->Release();
@@ -259,7 +278,7 @@ void Presenter::ReleaseGpuResources() {
     sharpW_ = sharpH_ = 0;
     stW_ = stH_ = 0;
     stagingStale_ = true;
-    gammaFail_ = colorFail_ = preFail_ = sharpFail_ = FailedSize();  // (a new device may make them)
+    gammaFail_ = colorFail_ = preFail_ = sharpFail_ = pal8Fail_ = FailedSize();  // (a new device may make them)
     gammaLutFailed_ = false;
 }
 
@@ -280,6 +299,25 @@ bool Presenter::EnsureStaging(IDirect3DDevice9* d, UINT w, UINT h) {
     if (staging_ && stW_ == w && stH_ == h) return true;
     if (staging_) staging_->Release();
     staging_ = nullptr;
+    if (palIdxTex_) palIdxTex_->Release();
+    if (palLutTex_) palLutTex_->Release();
+    if (pal8Ps_) pal8Ps_->Release();
+    if (convOut_) convOut_->Release();
+    if (staging16_) staging16_->Release();
+    palIdxTex_ = nullptr;
+    palLutTex_ = nullptr;
+    pal8Ps_ = nullptr;
+    convOut_ = nullptr;
+    staging16_ = nullptr;
+    palIdxW_ = palIdxH_ = convOutW_ = convOutH_ = st16W_ = st16H_ = 0;
+    st16Fmt_ = 0;
+    palIdxBuf_ = nullptr;
+    palIdxSerial_ = 0;
+    palLutValid_ = false;
+    palLutGammaVer_ = 0;
+    shownKind_ = PresentKind::kNone;
+    conv16Support_[0] = conv16Support_[1] = -1;
+    pal8Failed_ = false;
     HRESULT hr = d->CreateOffscreenPlainSurface(w, h, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &staging_, nullptr);
     if (FAILED(hr)) {
         DD2D9_LOG("CreateOffscreenPlainSurface(%u, %u) failed: 0x%08lx", w, h, hr);
@@ -467,7 +505,7 @@ void Presenter::Loop() {
             gpu.SetWindowHint(hwnd);
             gpu.PresenterThreadHere();
             IDirect3DDevice9* d = gpu.Ensure();
-            ready = d && gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync()) && EnsureStaging(d, sw, sh);
+            ready = d && gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync());
         }
         if (!ready) {
             active_ = false;
@@ -505,6 +543,11 @@ void Presenter::Loop() {
         // The primary's colour controls, and whether the CPU applies them (see below).
         bool colorOn = false, colorCpu = false;
         ColorTransform color;
+        uint8_t gamma[3][256];
+        bool gammaOn = false, gammaCpu = false, gammaChanged = false;
+        DWORD gammaVersion = 0;
+        bool inside = false;
+        bool needAll = false;
         RECT area = {0, 0, 0, 0};  // what to convert, in primary surface coordinates
         uint64_t seq = 0;
         bool primaryExists = false;
@@ -526,13 +569,18 @@ void Presenter::Loop() {
                 EnterCriticalSection(&gammaLock_);
                 colorOn = colorActive_;
                 color = color_;
-                const bool gammaCpu = gammaActive_ && GammaOnCpu(sw, sh);
+                gammaOn = gammaActive_;
+                gammaVersion = gammaVersion_;
+                memcpy(gamma, gammaLut_, sizeof(gamma));
+                gammaCpu = gammaOn && GammaOnCpu(sw, sh);
                 LeaveCriticalSection(&gammaLock_);
+                gammaChanged = gammaVersion != lastGammaVersion_;
+                lastGammaVersion_ = gammaVersion;
                 colorCpu = colorOn && ColorOnCpu(sw, sh);
                 // The staging surface holds the last converted frame: a partial update
                 // needs it to show this very surface and buffer, at the same position.
                 all = all || stagingStale_ || !EqualRect(&src, &lastSrc_) || p != lastPrimary_ || p->buf != lastBuf_ ||
-                      colorCpu != colorCpuShown_;
+                      colorCpu != colorCpuShown_ || shownKind_ == PresentKind::kNone;
                 colorCpuShown_ = colorCpu;
                 // Overlays shown on it: drawn over the frame in the back buffer (DrawOverlaysGpu),
                 // or without pixel shaders laid over the whole frame on the CPU, converted whole
@@ -547,7 +595,9 @@ void Presenter::Loop() {
                 }
                 if (p->dcOut) all = true;  // GDI may be drawing anywhere
                 else if (p->lockCount) UnionRect(&changed, &changed, &p->lockArea);  // being written right now
-                if (all) area = src;
+                needAll = all;
+                inside = src.left >= 0 && src.top >= 0 && src.right <= p->buf->w && src.bottom <= p->buf->h;
+                if (all || (gammaChanged && !p->buf->fmt.pal8)) area = src;
                 else if (!IntersectRect(&area, &changed, &src)) SetRectEmpty(&area);
                 // Direct3D drew into it since the CPU copy was made: shown straight from
                 // its render target, the whole frame (the staging surface no longer holds it),
@@ -556,7 +606,6 @@ void Presenter::Loop() {
                 // for a source rectangle outside the surface (a window partly off the screen),
                 // which StretchRect would refuse, with overlays laid over it on the CPU, and with a
                 // gamma ramp or colour controls the CPU applies.
-                const bool inside = src.left >= 0 && src.top >= 0 && src.right <= p->buf->w && src.bottom <= p->buf->h;
                 if (p->buf->fmt.pal8 && !palFrame_) {
                     try {
                         palFrame_ = NewPaletteFrame();
@@ -575,10 +624,11 @@ void Presenter::Loop() {
                     area = src;
                     stagingStale_ = true;
                 }
-                if (!IsRectEmpty(&area)) {
+                if (!IsRectEmpty(&area) || (gammaChanged && p->buf->fmt.pal8 && !gpuFrame)) {
                     snap.buf = p->buf;
                     snap.buf->AddRef();
                     snap.fmt = snap.buf->fmt;
+                    snap.serial = (p->lockCount || p->dcOut) ? NextCpuSerial() : p->buf->cpuSerial;
                     if (snap.fmt.pal8) {
                         const Palette* sp = p->ShownPalette();
                         memcpy(snap.pal, sp ? sp->entries : dd_->defaultPalette, sizeof(snap.pal));
@@ -603,6 +653,16 @@ void Presenter::Loop() {
             PublishPresented(seq);
             continue;
         }
+        // Decide whether this software frame can be converted directly on the GPU.
+        const int n16Idx = (snap.buf && !gpuFrame) ? Native16Index(snap.fmt) : -1;
+        const bool wantGpuPal8 = snap.buf && !gpuFrame && inside && !cpuOverlays && !colorCpu && snap.fmt.pal8 &&
+                                 !pal8Failed_ && !pal8Fail_.Is(sw, sh);
+        const bool wantGpu16 = snap.buf && !gpuFrame && inside && !cpuOverlays && !colorCpu && n16Idx >= 0 &&
+                               !gammaCpu && conv16Support_[n16Idx] != 0;
+        if (snap.buf && !gpuFrame && !wantGpuPal8 && !wantGpu16 && gammaChanged) {
+            area = src;
+            needAll = true;
+        }
         // The CPU frame converted here, before the shared device is taken: the game's
         // Direct3D calls wait for that lock, and conversion is the slow part (the lock then
         // covers a row copy into the staging surface only). frame_ holds the last converted
@@ -612,9 +672,12 @@ void Presenter::Loop() {
             frame_.assign(size_t(sw) * sh, 0);
             frameW_ = sw;
             frameH_ = sh;
-            if (snap.buf) area = src;  // (the reference to the pixels is held: all of them)
+            if (snap.buf) {
+                area = src;  // (the reference to the pixels is held: all of them)
+                needAll = true;
+            }
         }
-        if (snap.buf && !gpuFrame) {
+        if (snap.buf && !gpuFrame && !wantGpuPal8 && !wantGpu16) {
             const double t0 = Seconds();
             uint32_t* const at = frame_.data() + size_t(area.top - src.top) * sw + (area.left - src.left);
             Convert(snap, area, at, int(sw * 4));
@@ -647,7 +710,7 @@ void Presenter::Loop() {
         gpu.Lock();
         gpu.CloseScene();  // a game's Direct3D scene: D3D9 presents only outside one
         IDirect3DDevice9* const d = gpu.CurrentDevice();  // (reset only in the first section, before g_lock)
-        if (!d || !staging_ || !gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync())) {
+        if (!d || !gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync())) {
             gpu.Unlock();
             if (snap.buf) snap.buf->Release();
             stagingStale_ = true;
@@ -673,6 +736,7 @@ void Presenter::Loop() {
             LeaveCriticalSection(&gammaLock_);
         }
         if (gpuFrame && snap.buf) {
+            shownKind_ = PresentKind::kNone;
             if (IDirect3DSurface9* rt = GpuNewestSurface(snap.buf)) {
                 rt->AddRef();  // snap.buf may hold the last reference to it: released after Present
                 heldRt = rt;
@@ -689,9 +753,6 @@ void Presenter::Loop() {
                         MarkDirty();  // (read back from the next frame on)
                     }
                 }
-                EnterCriticalSection(&gammaLock_);
-                const bool gammaOn = gammaActive_;
-                LeaveCriticalSection(&gammaLock_);
                 if (gammaOn) {
                     if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
                         source = g;
@@ -704,31 +765,98 @@ void Presenter::Loop() {
                 snap.buf = nullptr;
             }
         }
+        if (!gpuFrame && snap.buf) {
+            if (wantGpuPal8) {
+                const bool full = needAll || shownKind_ != PresentKind::kPal8;
+                if (IDirect3DSurface9* out = PresentPal8Gpu(d, snap, src, area, full, gamma, gammaVersion)) {
+                    source = keySrc = out;
+                    shownKind_ = PresentKind::kPal8;
+                    snap.buf->Release();
+                    snap.buf = nullptr;
+                    static bool loggedPal8;
+                    if (!loggedPal8) {
+                        loggedPal8 = true;
+                        DD2D9_LOG("presenter: 8-bit palettized frames converted on the GPU");
+                    }
+                }
+            } else if (wantGpu16) {
+                const bool full = needAll || shownKind_ != PresentKind::kNative16;
+                if (IDirect3DSurface9* out = Present16Gpu(d, snap, src, area, full)) {
+                    source = keySrc = out;
+                    keyGammaOn = false;
+                    shownKind_ = PresentKind::kNative16;
+                    if (gammaOn) {
+                        if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
+                            source = g;
+                            sourceRect = {0, 0, LONG(sw), LONG(sh)};
+                        } else if (GammaOnCpu(sw, sh)) {
+                            MarkDirty();
+                        }
+                    }
+                    snap.buf->Release();
+                    snap.buf = nullptr;
+                    static bool logged16;
+                    if (!logged16) {
+                        logged16 = true;
+                        DD2D9_LOG("presenter: 16-bit frames converted on the GPU");
+                    }
+                }
+            }
+        }
         if (snap.buf) {
-            // (A GPU frame whose render target went meanwhile: converted only now.)
-            if (gpuFrame) {
+            // (A GPU frame whose render target went meanwhile, or a GPU conversion fallback: converted now.)
+            if (gpuFrame || wantGpuPal8 || wantGpu16) {
+                if (shownKind_ != PresentKind::kStaging32) area = src;
                 const double t0 = Seconds();
                 Convert(snap, area, frame_.data() + size_t(area.top - src.top) * sw + (area.left - src.left), int(sw * 4));
                 convertTime = Seconds() - t0;
             }
-            RECT dst = {area.left - src.left, area.top - src.top, area.right - src.left, area.bottom - src.top};
-            D3DLOCKED_RECT lr;
-            if (!IsRectEmpty(&dst) && SUCCEEDED(staging_->LockRect(&lr, &dst, 0))) {
-                const size_t rowBytes = size_t(dst.right - dst.left) * 4;
-                for (LONG y = dst.top; y < dst.bottom; y++)
-                    memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y - dst.top) * lr.Pitch,
-                           frame_.data() + size_t(y) * sw + dst.left, rowBytes);
-                staging_->UnlockRect();
-            } else if (!IsRectEmpty(&dst)) {
-                stagingStale_ = true;  // convert everything next time
+            if (EnsureStaging(d, sw, sh)) {
+                source = keySrc = staging_;
+                RECT dst = {area.left - src.left, area.top - src.top, area.right - src.left, area.bottom - src.top};
+                D3DLOCKED_RECT lr;
+                if (!IsRectEmpty(&dst) && SUCCEEDED(staging_->LockRect(&lr, &dst, 0))) {
+                    const size_t rowBytes = size_t(dst.right - dst.left) * 4;
+                    for (LONG y = dst.top; y < dst.bottom; y++)
+                        memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y - dst.top) * lr.Pitch,
+                               frame_.data() + size_t(y) * sw + dst.left, rowBytes);
+                    staging_->UnlockRect();
+                    shownKind_ = PresentKind::kStaging32;
+                } else if (!IsRectEmpty(&dst)) {
+                    stagingStale_ = true;  // convert everything next time
+                    shownKind_ = PresentKind::kNone;
+                }
+            } else {
+                source = keySrc = nullptr;
+                stagingStale_ = true;
+                shownKind_ = PresentKind::kNone;
             }
             snap.buf->Release();
+        } else if (!gpuFrame) {
+            if (shownKind_ == PresentKind::kPal8 && convOut_) {
+                source = keySrc = convOut_;
+            } else if (shownKind_ == PresentKind::kNative16 && staging16_) {
+                source = keySrc = staging16_;
+                keyGammaOn = false;
+                if (gammaOn) {
+                    if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
+                        source = g;
+                        sourceRect = {0, 0, LONG(sw), LONG(sh)};
+                    } else if (GammaOnCpu(sw, sh)) {
+                        MarkDirty();
+                    }
+                }
+            } else if (staging_) {
+                source = keySrc = staging_;
+            } else {
+                source = keySrc = nullptr;
+            }
         }
         CountPresent(lockTime, convertTime,
                      double(area.right - area.left) * (area.bottom - area.top) / (double(sw) * sh));
         // The primary's colour controls, over the frame as it is shown by now (overlays get
         // their own as they're drawn). Without pixel shaders, by the CPU from the next frame on.
-        if (colorOn && !colorCpu) {
+        if (source && colorOn && !colorCpu) {
             if (IDirect3DSurface9* c = ApplyColorGpu(d, source, sourceRect, color)) {
                 source = c;
                 sourceRect = {0, 0, sourceRect.right - sourceRect.left, sourceRect.bottom - sourceRect.top};
@@ -737,7 +865,7 @@ void Presenter::Loop() {
             }
         }
 
-        if (IDirect3DSurface9* bb = gpu.TargetBackBuffer()) {
+        if (source) if (IDirect3DSurface9* bb = gpu.TargetBackBuffer()) {
             // Fitted into the target area of the back buffer (the client area's part on the
             // screen, see DDraw::PresentTarget).
             RECT tg;
@@ -752,7 +880,12 @@ void Presenter::Loop() {
             const UINT dw = UINT(dst.right - dst.left), dh = UINT(dst.bottom - dst.top);
             const bool same = dw == sw && dh == sh;
             if (same || g_config.filter == 0) {
-                d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_POINT);
+                if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_POINT)) &&
+                    source == staging16_ && EnsureConvOut(d, sw, sh) &&
+                    SUCCEEDED(d->StretchRect(staging16_, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
+                    const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
+                    d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_POINT);
+                }
             } else if (g_config.filter == 2 && dw > sw && dh > sh && DrawSharp(d, source, sourceRect, bb, dst)) {
                 // Sharp bilinear: drawn.
             } else if (g_config.filter == 2 && dw > sw && dh > sh &&
@@ -764,7 +897,12 @@ void Presenter::Loop() {
                 d->StretchRect(source, &sourceRect, prescaled_, nullptr, D3DTEXF_POINT);
                 d->StretchRect(prescaled_, nullptr, bb, &dst, D3DTEXF_LINEAR);
             } else {
-                d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_LINEAR);
+                if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_LINEAR)) &&
+                    source == staging16_ && EnsureConvOut(d, sw, sh) &&
+                    SUCCEEDED(d->StretchRect(staging16_, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
+                    const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
+                    d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_LINEAR);
+                }
             }
             if (!overlays.empty() && !cpuOverlays &&
                 !DrawOverlaysGpu(ovGpu_, gpu, d, overlays, bb, src, dst, keySrc, keyRect, keyPrimary ? &ovGdi : nullptr,

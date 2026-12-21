@@ -186,9 +186,10 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
     // gpups with table fog: the lighting shader too, whatever the lights, so the pixel
     // shader has each pixel's depth (gpups.cpp) and the fog is the same on every D3D9.
     const bool psFog = g_config.gpuPs && !rhw && rs_[D3DRENDERSTATE_FOGENABLE] == TRUE && rs_[35] != D3DFOG_NONE;
+    const GpuContext::VbRef* const fwdVb = (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr;
     if ((cpuLit && g_config.gpuLights) || (psFog && !cpuLit)) {
         SendFog(fvf);  // (table fog's start and end, which D3D9 takes from its states with the shader too)
-        if (LitOnGpu(t, fvf, v, stride, n, idx, ni, prims)) return D3D_OK;
+        if (LitOnGpu(t, fvf, v, stride, n, idx, ni, prims, fwdVb)) return D3D_OK;
     }
     if (cpuLit && !LightOnCpu(&fvf, &v, &stride, &n, idx, ni)) return DDERR_OUTOFMEMORY;
     if (const DWORD lighting = cpuLit ? DWORD(FALSE) : rs_[D3DRENDERSTATE_LIGHTING]; lighting != lightingSent_) {

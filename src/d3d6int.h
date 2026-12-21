@@ -346,6 +346,7 @@ public:
     std::vector<WORD> clip;  // XYZRHW without D3DDP_DONOTCLIP (C §7.1 step 7)
     bool optimized = false;
     DWORD locks = 0;
+    GpuVb* gpuVb = nullptr;
     LONG ref_ = 1;
 };
 
@@ -586,7 +587,8 @@ public:
     // deref: Device2's DrawIndexedPrimitive, which transforms only the vertices its indices
     // use when they are fewer than half (B §8.1).
     HRESULT DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                       DWORD ni, DWORD flags, const WORD* vbClip, bool deref = false);
+                       DWORD ni, DWORD flags, const WORD* vbClip, bool deref = false,
+                       const GpuContext::VbRef* vbRef = nullptr);
     HRESULT ExecuteI(ExecBuf* eb, DWORD flags);
     void ForgetSurface(Surface* s);     // a surface it refers to is being destroyed
     void InvalidateTexHandles();        // SetRenderTarget (B §3.5)
@@ -761,7 +763,7 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
 // and its constants alone.
 bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, float (*L)[4]);
 bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                 DWORD ni, UINT prims, bool light);
+                 DWORD ni, UINT prims, bool light, const GpuContext::VbRef* vbRef = nullptr);
 // Draws PVerts (indexed or not): screen coordinates as they are where clip is false or every
 // vertex is inside, else clipped against XP's volume first. inside: the caller knows that
 // every vertex has clip code 0 (from TransformVerts).

@@ -848,6 +848,7 @@ VBuf::VBuf(D3D* d3d, const D3DVERTEXBUFFERDESC& d, DWORD flags)
 }
 
 VBuf::~VBuf() {
+    DropGpuVb(gpuVb);
     if (d3d_) Unlink(d3d_->vbufs, this);
 }
 
@@ -902,6 +903,7 @@ HRESULT VBuf::Optimize(IDirect3DDevice3* dev, DWORD flags) {
     if (locks) return D3DERR_VERTEXBUFFERLOCKED;
     optimized = true;
     caps |= D3DVBCAPS_OPTIMIZED;
+    if (!gpuVb && d3d_ && d3d_->dd && count && stride) gpuVb = NewGpuVb(d3d_->dd->GetGpu());
     return D3D_OK;
 }
 

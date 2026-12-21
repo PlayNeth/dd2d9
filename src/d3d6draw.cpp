@@ -528,7 +528,9 @@ void CountPrims(Device* d, D3DPRIMITIVETYPE t, UINT prims, DWORD verts) {
 // The draws of Device2 and Device3 (B §8). Scratch that can't grow gives E_OUTOFMEMORY, as
 // XP's TL buffer (V §1), not an exception through the game's call.
 HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                           DWORD ni, DWORD flags, const WORD* vbClip, bool deref) try {
+                           DWORD ni, DWORD flags, const WORD* vbClip, bool deref,
+                           const GpuContext::VbRef* vbRef) try {
+    const uint8_t* const origV = v;
     if (!ValidPrim(t)) return D3D_OK;  // 0 primitives: nothing drawn
     const UINT prims = PrimCount(t, idx ? ni : n);
     if (!prims || !n) return D3D_OK;
@@ -604,7 +606,8 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
                 break;
             }
         ctx.SetFogProjection(&proj._11);
-        ctx.Draw(t, fvf & ~DWORD(0x001), v, stride, n, idx, ni, prims, rs[7] != D3DZB_FALSE);
+        ctx.Draw(t, fvf & ~DWORD(0x001), v, stride, n, idx, ni, prims, rs[7] != D3DZB_FALSE, nullptr, 0,
+                 (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr);
         return D3D_OK;
     }
     const bool light = (fvf & D3DFVF_NORMAL) && !(flags & D3DDP_DONOTLIGHT) && FindMatHandle(ls.material);
@@ -613,7 +616,8 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
         Use u(this);
         if (!u.ok) return D3D_OK;
         BindTextures9();
-        if (GpuMeshDraw(this, t, fvf, v, stride, n, idx, ni, prims, light)) {
+        if (GpuMeshDraw(this, t, fvf, v, stride, n, idx, ni, prims, light,
+                        (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr)) {
             // The clip status and extents, once the game has asked for them: the positions
             // alone (every vertex, as below; colours and the rest are the shader's).
             const bool extents = !(flags & D3DDP_DONOTUPDATEEXTENTS);

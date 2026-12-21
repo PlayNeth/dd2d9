@@ -3,6 +3,28 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.2.2
+- **Dynamic ring vertex buffer and broader GPU vertex buffer residency.** Non-static
+  Direct3D 3–7 draws now stream through a dynamic `D3DPOOL_DEFAULT` ring vertex buffer and
+  index buffer instead of `Draw*PrimitiveUP`; Direct3D 6 `IDirect3DVertexBuffer::Optimize`
+  buffers are now backed by static GPU vertex buffers, and Direct3D 7 `Optimize` buffers
+  stay resident on the GPU even when drawn through the lighting vertex shader (`gpulights` /
+  `gpups` table fog).
+- **Fewer CPU fallbacks in the lighting vertex shader (`gpumesh`, `gpulights`, `gpuexec`).**
+  Multi-stage draws where a stage reads a different texture coordinate set
+  (`D3DTSS_TEXCOORDINDEX != stage`, such as stage 1 sharing set 0) now stay on the GPU when
+  `gpups` is active, and untransformed meshes with a perspective projection stay on the GPU
+  under emulated W-buffering (`wbuffer=on`/`force`).
+- **8-bit palettized and 16-bit software primaries converted on the GPU.** The presenter now
+  uploads 8-bit palettized primaries as `L8` indices plus a 256×1 palette/gamma lookup
+  texture (skipping index uploads on palette- or gamma-only changes) and 16-bit
+  `R5G6B5`/`X1R5G5B5` primaries natively with hardware conversion and GPU gamma, falling
+  back to the CPU path automatically where unsupported.
+- **Tests.** Added `d3d7test` checks for optimized vertex buffers and multi-stage
+  `D3DTSS_TEXCOORDINDEX` under `LitOnGpu` with table fog, and `ddtest mesh` checks for
+  Direct3D 6 `IDirect3DVertexBuffer::Optimize`, stage-1 `D3DTSS_TEXCOORDINDEX`, and
+  perspective `D3DZB_USEW` through `gpumesh`.
+
 ## 2.2.1
 - **Direct3D 6 `ComputeSphereVisibility` matches Windows XP's `d3dim.dll`.** Inverts
   `world * view * proj * mclip` (respecting custom viewport clip windows), builds the six

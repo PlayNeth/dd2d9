@@ -63,6 +63,7 @@ private:
         Buffer* buf = nullptr;  // referenced: the game may flip or release it meanwhile
         Format fmt;
         PALETTEENTRY pal[256];  // 8-bit formats
+        unsigned serial = 0;    // buf->cpuSerial when taken (or a fresh serial if locked/DC out)
     };
     void Convert(const Snapshot& s, const RECT& area, void* bits, int pitch);
     // A windowed program's window as GDI draws it (WM_PRINT, refreshed every 0.1 s at most),
@@ -94,9 +95,35 @@ private:
     int64_t lastPresent_ = 0;  // QueryPerformanceCounter at the last present (the presenter's thread)
 
     bool usingGpu_ = false;            // presenting through the shared device (an owner of it)
+    enum class PresentKind { kNone, kStaging32, kPal8, kNative16 };
+    PresentKind shownKind_ = PresentKind::kNone;
     IDirect3DSurface9* staging_ = nullptr;
     std::vector<uint32_t> frame_;  // the CPU frame converted outside the Gpu lock (X8R8G8B8, frameW_ wide)
     UINT frameW_ = 0, frameH_ = 0;
+    // GPU 8-bit palettized present: L8 indices + 256x1 X8R8G8B8 palette+gamma LUT drawn into convOut_.
+    IDirect3DTexture9* palIdxTex_ = nullptr;
+    IDirect3DTexture9* palLutTex_ = nullptr;
+    IDirect3DPixelShader9* pal8Ps_ = nullptr;
+    IDirect3DSurface9* convOut_ = nullptr;
+    UINT palIdxW_ = 0, palIdxH_ = 0, convOutW_ = 0, convOutH_ = 0;
+    const Buffer* palIdxBuf_ = nullptr;
+    unsigned palIdxSerial_ = 0;
+    bool pal8Failed_ = false;
+    bool palLutValid_ = false;
+    PALETTEENTRY palLutShown_[256] = {};
+    DWORD palLutGammaVer_ = 0;
+    // GPU 16-bit present: native R5G6B5 / X1R5G5B5 offscreen surface converted by StretchRect.
+    IDirect3DSurface9* staging16_ = nullptr;
+    UINT st16W_ = 0, st16H_ = 0;
+    int st16Fmt_ = 0;
+    int conv16Support_[2] = {-1, -1};  // [0]: R5G6B5, [1]: X1R5G5B5 (-1 untested, 0 no, 1 yes)
+    DWORD lastGammaVersion_ = 0;
+    bool EnsureConvOut(IDirect3DDevice9* d, UINT w, UINT h);
+    IDirect3DSurface9* PresentPal8Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
+                                      bool fullUpload, const uint8_t (&gamma)[3][256], DWORD gammaVersion);
+    IDirect3DSurface9* Present16Gpu(IDirect3DDevice9* d, const Snapshot& s, const RECT& src, const RECT& area,
+                                    bool fullUpload);
+    static int Native16Index(const Format& f);
     // filter=sharp: the frame copied into a texture, drawn through a sharp-bilinear shader.
     IDirect3DTexture9* sharpTex_ = nullptr;
     IDirect3DPixelShader9* sharpPs_ = nullptr;
@@ -138,7 +165,7 @@ private:
         bool Is(UINT ww, UINT hh) const { return w == ww && h == hh; }
         void Set(UINT ww, UINT hh) { w = ww, h = hh; }
     };
-    FailedSize gammaFail_, colorFail_, preFail_, sharpFail_;
+    FailedSize gammaFail_, colorFail_, preFail_, sharpFail_, pal8Fail_;
     // The gamma ramp's and colour controls' GPU passes over a w x h frame can't be done (no
     // pixel shaders, nothing made at that size): the CPU applies them instead.
     bool GammaOnCpu(UINT w, UINT h) const { return gammaFailed_ || gammaLutFailed_ || gammaFail_.Is(w, h); }

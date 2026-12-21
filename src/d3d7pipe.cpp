@@ -511,12 +511,15 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
 // clip planes, texture coordinates passed through (each stage in use its own set, no
 // generated or transformed ones).
 bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
-                       UINT prims) {
+                       UINT prims, const GpuContext::VbRef* vbRef) {
     if (blendSent_ || rs_[D3DRENDERSTATE_CLIPPLANEENABLE]) return false;
     // (The stages up to the first disabled one: those D3D9 draws with. Direct3D 7's default
-    // index is 0 at every stage; the shader gives stage s set s.)
-    for (DWORD s = 0; s < 8 && tss_[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++)
-        if (tss_[s][D3DTSS_TEXCOORDINDEX] != s || tss_[s][D3DTSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE) return false;
+    // index is 0 at every stage; with gpups the shader routes each stage to its set.)
+    for (DWORD s = 0; s < 8 && tss_[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
+        const DWORD tci = tss_[s][D3DTSS_TEXCOORDINDEX];
+        if ((tci & ~7u) != 0 || tss_[s][D3DTSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE) return false;
+        if (tci != s && !g_config.gpuPs) return false;
+    }
     const Layout in(fvf);
     D3DMATRIX wv, wvp;
     MatMul(&wv, world_, view_);
@@ -596,7 +599,7 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     }
     lp.lights = L;
     lp.nLights = nl;
-    return ctx_.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE);
+    return ctx_.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE, vbRef);
 }
 
 // Does the processing of V §8.5 on the CPU: transform (always), clip codes (D3DVOP_CLIP),

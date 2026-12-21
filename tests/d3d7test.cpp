@@ -2059,6 +2059,124 @@ static int Run(int w, int h, int bpp) {
                 CHECK(false, "video-memory vertex buffer");
             }
             if (vb) vb->Release();
+
+            // Optimized vertex buffer drawn through LitOnGpu (linear table fog enabled): both
+            // non-indexed and indexed draws must produce half-fogged white (0xFF8080).
+            {
+                D3DVERTEXBUFFERDESC ovd = {};
+                ovd.dwSize = sizeof(ovd);
+                ovd.dwFVF = D3DFVF_XYZ | D3DFVF_DIFFUSE;
+                ovd.dwNumVertices = 6;
+                IDirect3DVertexBuffer7* ovb = nullptr;
+                if (SUCCEEDED(d3d->CreateVertexBuffer(&ovd, &ovb, 0)) && ovb) {
+                    void* ptr = nullptr;
+                    const V3 v[6] = {{-1, -1, 0.5f, 0xFFFFFFFF}, {-1, 1, 0.5f, 0xFFFFFFFF}, {-0.1f, 0, 0.5f, 0xFFFFFFFF},
+                                     {1, 1, 0.5f, 0xFFFFFFFF}, {1, -1, 0.5f, 0xFFFFFFFF}, {0.1f, 0, 0.5f, 0xFFFFFFFF}};
+                    if (SUCCEEDED(ovb->Lock(DDLOCK_WAIT, &ptr, nullptr))) {
+                        memcpy(ptr, v, sizeof(v));
+                        ovb->Unlock();
+                    }
+                    const HRESULT optHr = ovb->Optimize(dev, 0);
+                    float f0 = 0.0f, f1 = 1.0f;
+                    DWORD dw0, dw1;
+                    memcpy(&dw0, &f0, 4);
+                    memcpy(&dw1, &f1, 4);
+                    dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, TRUE);
+                    dev->SetRenderState(D3DRENDERSTATE_FOGCOLOR, 0x00FF0000);
+                    dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_LINEAR);
+                    dev->SetRenderState(D3DRENDERSTATE_FOGSTART, dw0);
+                    dev->SetRenderState(D3DRENDERSTATE_FOGEND, dw1);
+                    static WORD idx[3] = {0, 1, 2};
+                    dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);
+                    dev->BeginScene();
+                    dev->DrawPrimitiveVB(D3DPT_TRIANGLELIST, ovb, 0, 3, 0);
+                    dev->DrawIndexedPrimitiveVB(D3DPT_TRIANGLELIST, ovb, 3, 3, idx, 3, 0);
+                    dev->EndScene();
+                    const DWORD pl = pixel(w / 8, h / 2), pr = pixel(w - w / 8, h / 2);
+                    auto closeTo = [](DWORD a, DWORD b) {
+                        for (int s = 0; s < 24; s += 8)
+                            if (abs(int((a >> s) & 0xFF) - int((b >> s) & 0xFF)) > 16) return false;
+                        return true;
+                    };
+                    CHECK(SUCCEEDED(optHr) && closeTo(pl, 0xFF8080) && closeTo(pr, 0xFF8080),
+                          "optimized VB with table fog (LitOnGpu + VbRef): left 0x%06lx, right 0x%06lx (expected ~ff8080)",
+                          pl, pr);
+                    // Multi-stage draw with stage 1 TEXCOORDINDEX = 0 under LitOnGpu (table fog on):
+                    // texture is red at u=0 and blue at u=1; UV0=(0,0), UV1=(1,0), so stage 1 must
+                    // sample red, not blue.
+                    DDSURFACEDESC2 td = {};
+                    td.dwSize = sizeof(td);
+                    td.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+                    td.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+                    td.dwWidth = 2;
+                    td.dwHeight = 1;
+                    td.ddpfPixelFormat.dwSize = sizeof(td.ddpfPixelFormat);
+                    td.ddpfPixelFormat.dwFlags = DDPF_RGB;
+                    td.ddpfPixelFormat.dwRGBBitCount = 32;
+                    td.ddpfPixelFormat.dwRBitMask = 0xFF0000;
+                    td.ddpfPixelFormat.dwGBitMask = 0x00FF00;
+                    td.ddpfPixelFormat.dwBBitMask = 0x0000FF;
+                    IDirectDrawSurface7* tsurf = nullptr;
+                    if (SUCCEEDED(dd->CreateSurface(&td, &tsurf, nullptr)) && tsurf) {
+                        DDSURFACEDESC2 tld = {};
+                        tld.dwSize = sizeof(tld);
+                        if (SUCCEEDED(tsurf->Lock(nullptr, &tld, DDLOCK_WAIT, nullptr))) {
+                            DWORD* px = static_cast<DWORD*>(tld.lpSurface);
+                            px[0] = 0x00FF0000;  // red at u = 0
+                            px[1] = 0x000000FF;  // blue at u = 1
+                            tsurf->Unlock(nullptr);
+                        }
+                        struct V3T2 {
+                            float x, y, z;
+                            DWORD c;
+                            float u0, v0, u1, v1;
+                        };
+                        const V3T2 q[4] = {{-1, 1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f},
+                                           {1, 1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f},
+                                           {-1, -1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f},
+                                           {1, -1, 0.5f, 0xFFFFFFFF, 0.25f, 0.5f, 0.75f, 0.5f}};
+                        dev->SetTexture(0, tsurf);
+                        dev->SetTexture(1, tsurf);
+                        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+                        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+                        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+                        dev->SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                        dev->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 0);
+                        dev->SetTextureStageState(2, D3DTSS_COLOROP, D3DTOP_DISABLE);
+                        dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_POINT);
+                        dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTFN_POINT);
+                        dev->SetTextureStageState(1, D3DTSS_MAGFILTER, D3DTFG_POINT);
+                        dev->SetTextureStageState(1, D3DTSS_MINFILTER, D3DTFN_POINT);
+                        dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, TRUE);
+                        dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_LINEAR);
+                        dev->SetRenderState(D3DRENDERSTATE_FOGCOLOR, 0x00000000);
+                        dev->SetRenderState(D3DRENDERSTATE_FOGSTART, dw0);
+                        dev->SetRenderState(D3DRENDERSTATE_FOGEND, dw1);
+                        dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000, 1.0f, 0);
+                        dev->BeginScene();
+                        dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX2,
+                                           const_cast<V3T2*>(q), 4, 0);
+                        dev->EndScene();
+                        const DWORD pc = pixel(w / 2, h / 2);
+                        CHECK(closeTo(pc, 0x800000),
+                              "LitOnGpu multi-stage TEXCOORDINDEX=0 on stage 1 (table fog on): 0x%06lx (expected ~800000)",
+                              pc);
+                        dev->SetTexture(0, nullptr);
+                        dev->SetTexture(1, nullptr);
+                        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+                        dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+                        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+                        dev->SetTextureStageState(1, D3DTSS_TEXCOORDINDEX, 1);
+                        tsurf->Release();
+                    }
+                    dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, FALSE);
+                    dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_NONE);
+                    ovb->Release();
+                } else {
+                    CHECK(false, "optimized VB for table fog");
+                }
+            }
             dev->SetRenderState(D3DRENDERSTATE_LIGHTING, lighting);
             dev->SetRenderState(D3DRENDERSTATE_ZENABLE, zenable);
             dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &proj);

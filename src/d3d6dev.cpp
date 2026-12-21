@@ -981,7 +981,11 @@ HRESULT Device::DrawPrimitiveVBI(D3DPRIMITIVETYPE t, VBuf* vb, DWORD start, DWOR
     if (start > vb->count) return DDERR_INVALIDPARAMS;
     n = std::min(n, vb->count - start);
     const WORD* clipCodes = vb->clip.empty() || (flags & D3DDP_DONOTCLIP) ? nullptr : vb->clip.data() + start;
-    return DrawCommon(t, vb->fvf, vb->mem.data() + size_t(start) * vb->stride, vb->stride, n, idx, ni, flags, clipCodes);
+    const GpuContext::VbRef vbr = vb->gpuVb
+                                      ? GpuContext::VbRef{vb->gpuVb, vb->mem.data(), vb->stride, vb->count, start}
+                                      : GpuContext::VbRef{};
+    return DrawCommon(t, vb->fvf, vb->mem.data() + size_t(start) * vb->stride, vb->stride, n, idx, ni, flags, clipCodes,
+                      false, vb->gpuVb ? &vbr : nullptr);
 }
 
 HRESULT Device::F3::DrawPrimitiveVB(D3DPRIMITIVETYPE t, IDirect3DVertexBuffer* vb, DWORD start, DWORD n, DWORD flags) {

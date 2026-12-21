@@ -337,7 +337,8 @@ public:
     bool LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, const WORD* idx, DWORD ni);
     // gpulights=on: such a draw lit by the lighting vertex shader instead (false: not
     // drawn, LightOnCpu's way then).
-    bool LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni, UINT prims);
+    bool LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
+                  UINT prims, const GpuContext::VbRef* vbRef = nullptr);
     D3DCLIPSTATUS cs_ = {};
     // The clip status drawing updates (as XP's front end): kept only once the game has asked
     // for it (GetClipStatus), as it costs a transform of every untransformed vertex drawn.

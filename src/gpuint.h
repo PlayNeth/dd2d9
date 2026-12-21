@@ -457,7 +457,7 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
 IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool colorKey, IDirect3DTexture9** palette);
 bool EnsureYuvTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, IDirect3DTexture9* out[3]);
 
-// Backing for optimized IDirect3DVertexBuffer7 in D3DPOOL_DEFAULT (gpudraw.cpp).
+// Backing for optimized vertex buffers in D3DPOOL_DEFAULT (gpudraw.cpp).
 struct GpuVb final : Gpu::Owner {
     Gpu* gpu;
     IDirect3DVertexBuffer9* buf = nullptr;
@@ -595,6 +595,8 @@ struct GpuContext::Impl final : Gpu::Owner {
     std::vector<uint8_t> scratch;
     IDirect3DIndexBuffer9* dynIb = nullptr;
     UINT ibCap = 0, ibPos = 0;
+    IDirect3DVertexBuffer9* dynVb = nullptr;
+    UINT vbCap = 0, vbPos = 0;
 
     explicit Impl(Gpu& g) : gpu(g) {
         for (DWORD s = 0; s < 8; s++) {  // D3D9's defaults
@@ -627,6 +629,9 @@ struct GpuContext::Impl final : Gpu::Owner {
         if (dynIb) dynIb->Release();
         dynIb = nullptr;
         ibCap = ibPos = 0;
+        if (dynVb) dynVb->Release();
+        dynVb = nullptr;
+        vbCap = vbPos = 0;
         ReleasePs();
     }
 
@@ -643,6 +648,8 @@ struct GpuContext::Impl final : Gpu::Owner {
     bool OverlayPass(bool zEnabled) const;
     void DepthStates(bool zEnabled);
     void Drawn(bool zEnabled, bool flat2d, const RECT& flatRect);
+    void IssueDraw(DWORD primType, const void* verts, UINT stride, UINT vertexCount, const WORD* indices,
+                   UINT indexCount, UINT primCount, const VbRef* vb);
     // dd2d9's vertex shaders (gpulit.cpp), released with the device.
     IDirect3DVertexShader9* litVs = nullptr;
     IDirect3DVertexShader9* tlVs = nullptr;
