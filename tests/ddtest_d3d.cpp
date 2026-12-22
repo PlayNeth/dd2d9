@@ -989,7 +989,9 @@ int RunDrawnPrimary(DWORD bpp) {
         };
         const DWORD colours[] = {rgb(10), rgb(77), 0x808080, 0xFF0000, 0x00FF00, 0x123456};
         int warm;
-        show(0x00FFFF, &warm);  // (a first frame, not checked: it may come late, the device's first)
+        // (First frames, not checked: the device's first may come late, after what the screen
+        // showed before has passed for it.)
+        for (int k = 0; k < 4 && show(0x00FFFF, &warm) != 0x00FFFF && bpp != 8; k++) {}
         int wrong = 0;
         char seen[320] = "";
         for (DWORD c : colours) {

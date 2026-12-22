@@ -422,59 +422,54 @@ IDirect3DSurface9* Presenter::Present16Gpu(IDirect3DDevice9* d, const Format& sf
         st16Fmt_ = int(fmt);
         fullUpload = true;
     }
-    const RECT up = fullUpload ? src : area;
-    const RECT dst = {up.left - src.left, up.top - src.top, up.right - src.left, up.bottom - src.top};
-    if (IsRectEmpty(&dst)) return staging16_[st16Cur_];
-    const bool whole = fullUpload || EqualRect(&up, &src);
-    if (whole) {
-        D3DLOCKED_RECT lr;
-        int chosen = -1;
-        // Pass 1: try any existing slot without blocking.
-        for (int step = 1; step <= kStaging16; step++) {
-            const int s = (st16Cur_ + step) % kStaging16;
-            if (staging16_[s] && SUCCEEDED(staging16_[s]->LockRect(&lr, nullptr, D3DLOCK_DONOTWAIT))) {
-                chosen = s;
-                break;
-            }
-        }
-        // Pass 2: lazily allocate another ring slot if all existing ones are busy.
-        if (chosen < 0) {
-            for (int s = 0; s < kStaging16; s++) {
-                if (!staging16_[s]) {
-                    if (SUCCEEDED(d->CreateOffscreenPlainSurface(w, h, fmt, D3DPOOL_DEFAULT, &staging16_[s], nullptr)) &&
-                        SUCCEEDED(staging16_[s]->LockRect(&lr, nullptr, 0))) {
-                        chosen = s;
-                        break;
-                    }
-                    if (staging16_[s]) staging16_[s]->Release();
-                    staging16_[s] = nullptr;
-                    break;
-                }
-            }
-        }
-        // Pass 3: wait on the oldest slot (or current if it's the only one).
-        if (chosen < 0) {
-            const int next = (st16Cur_ + 1) % kStaging16;
-            const int fallback = staging16_[next] ? next : st16Cur_;
-            if (!staging16_[fallback] || FAILED(staging16_[fallback]->LockRect(&lr, nullptr, 0))) return nullptr;
-            chosen = fallback;
-        }
-        const size_t rowBytes = size_t(w) * 2;
-        for (UINT y = 0; y < h; y++)
-            memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, raw + size_t(y) * rawPitch, rowBytes);
-        staging16_[chosen]->UnlockRect();
-        st16Cur_ = chosen;
-        return staging16_[st16Cur_];
-    }
+    const size_t rowBytes = size_t(w) * 2;
     D3DLOCKED_RECT lr;
-    if (FAILED(staging16_[st16Cur_]->LockRect(&lr, &dst, 0))) return nullptr;
-    const LONG cw = up.right - up.left, ch = up.bottom - up.top;
-    const size_t rowBytes = size_t(cw) * 2;
-    const uint8_t* const from = raw + size_t(up.top - src.top) * rawPitch + size_t(up.left - src.left) * 2;
-    for (LONG y = 0; y < ch; y++)
-        memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, from + size_t(y) * rawPitch, rowBytes);
-    staging16_[st16Cur_]->UnlockRect();
-    return staging16_[st16Cur_];
+    if (!fullUpload && !EqualRect(&area, &src)) {
+        const RECT dst = {area.left - src.left, area.top - src.top, area.right - src.left, area.bottom - src.top};
+        if (IsRectEmpty(&dst)) return staging16_[st16Cur_];
+        // What changed, into the frame shown last; while the GPU still reads that one, the whole
+        // frame (`raw` always holds it) into another surface below, rather than waiting for it.
+        if (SUCCEEDED(staging16_[st16Cur_]->LockRect(&lr, &dst, D3DLOCK_DONOTWAIT))) {
+            const uint8_t* const from = raw + size_t(dst.top) * rawPitch + size_t(dst.left) * 2;
+            for (LONG y = 0; y < dst.bottom - dst.top; y++)
+                memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, from + size_t(y) * rawPitch,
+                       size_t(dst.right - dst.left) * 2);
+            staging16_[st16Cur_]->UnlockRect();
+            return staging16_[st16Cur_];
+        }
+    }
+    int chosen = -1;
+    // Any surface of the ring that isn't in use.
+    for (int step = 1; step <= kStaging16 && chosen < 0; step++) {
+        const int s = (st16Cur_ + step) % kStaging16;
+        if (staging16_[s] && SUCCEEDED(staging16_[s]->LockRect(&lr, nullptr, D3DLOCK_DONOTWAIT))) chosen = s;
+    }
+    // All busy: one more, up to kStaging16.
+    for (int s = 0; s < kStaging16 && chosen < 0; s++) {
+        if (staging16_[s]) continue;
+        if (FAILED(d->CreateOffscreenPlainSurface(w, h, fmt, D3DPOOL_DEFAULT, &staging16_[s], nullptr))) {
+            staging16_[s] = nullptr;
+            break;
+        }
+        if (SUCCEEDED(staging16_[s]->LockRect(&lr, nullptr, 0))) {
+            chosen = s;
+            break;
+        }
+        staging16_[s]->Release();
+        staging16_[s] = nullptr;
+        break;
+    }
+    // Else the oldest, waited for.
+    if (chosen < 0) {
+        const int next = (st16Cur_ + 1) % kStaging16;
+        chosen = staging16_[next] ? next : st16Cur_;
+        if (!staging16_[chosen] || FAILED(staging16_[chosen]->LockRect(&lr, nullptr, 0))) return nullptr;
+    }
+    for (UINT y = 0; y < h; y++)
+        memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, raw + size_t(y) * rawPitch, rowBytes);
+    staging16_[chosen]->UnlockRect();
+    st16Cur_ = chosen;
+    return staging16_[chosen];
 }
 
 // One draw call in a frame that had none, which draws nothing: RivaTuner (and other overlay

@@ -19,6 +19,10 @@ namespace {
 // draw, a read back, the presenter, ...). The texture and target are referenced meanwhile.
 struct SpriteBatch {
     IDirect3DSurface9* rt = nullptr;
+    // resolution=: the target's larger image (GpuSurf::ms, `k` times its size), drawn into as well,
+    // so that what Direct3D drew around a sprite's pixels stays as it is there. Null: none.
+    IDirect3DSurface9* large = nullptr;
+    int k = 1;
     IDirect3DBaseTexture9* tex = nullptr;
     const Surface* src = nullptr;  // (compared only)
     unsigned srcSerial = 0;        // its Buffer's cpuSerial when queued
@@ -56,12 +60,13 @@ SpriteBatch& BatchOf(Gpu& g) {
 void DropBatch(Gpu& g) {
     SpriteBatch& b = BatchOf(g);
     if (b.rt) b.rt->Release();
+    if (b.large) b.large->Release();
     if (b.tex) b.tex->Release();
-    b.rt = nullptr;
+    b.rt = b.large = nullptr;
     b.tex = nullptr;
     b.src = nullptr;
     b.srcSerial = b.srcGpuSerial = 0;
-    b.fill = false;
+    b.fill = b.keyed = false;  // (a fill's own alpha isn't tested: 0 on an ARGB target is a colour)
     b.v.clear();
     g.spritesPending = false;
 }
@@ -78,7 +83,7 @@ void FlushSprites(Gpu& g) {
         dev->GetRenderState(D3DRS_ALPHAFUNC, &func);
         {
             const UINT floats = b.fill ? 5 : 6;  // a vertex's
-            QuadPass pass(g, dev, nullptr, b.fill ? D3DFVF_XYZRHW | D3DFVF_DIFFUSE : D3DFVF_XYZRHW | D3DFVF_TEX1);
+            QuadPass pass(g, dev, nullptr, D3DFVF_XYZRHW | (b.fill ? D3DFVF_DIFFUSE : D3DFVF_TEX1));
             pass.Target(b.rt);
             if (b.fill) {  // (stage 0's arguments: SavedDeviceState puts them back)
                 dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
@@ -92,6 +97,16 @@ void FlushSprites(Gpu& g) {
                 pass.State(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
             }
             pass.DrawUP(D3DPT_TRIANGLELIST, UINT(b.v.size() / (3 * floats)), b.v.data(), floats * sizeof(uint32_t));
+            if (b.large) {
+                pass.Target(b.large);
+                for (size_t i = 0; i < b.v.size(); i += floats)
+                    for (size_t c = i; c < i + 2; c++) {  // (x and y: half a pixel off a corner, see below)
+                        float f;
+                        memcpy(&f, &b.v[c], 4);
+                        b.v[c] = Bits((f + 0.5f) * float(b.k) - 0.5f);
+                    }
+                pass.DrawUP(D3DPT_TRIANGLELIST, UINT(b.v.size() / (3 * floats)), b.v.data(), floats * sizeof(uint32_t));
+            }
         }
         dev->SetRenderState(D3DRS_ALPHAREF, ref);
         dev->SetRenderState(D3DRS_ALPHAFUNC, func);
@@ -109,9 +124,9 @@ bool Gpu2dCandidate(Surface* dst, bool gpuSrc = false) {
     if (gpuSrc && CanPresentFromGpu(dst)) return true;
     const DWORD caps = dst->desc.ddsCaps.dwCaps;
     if (!(caps & DDSCAPS_VIDEOMEMORY) || (caps & (DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_OVERLAY))) return false;
-    // A flip chain's buffer in exclusive mode. (Not an offscreen surface: a windowed game's
-    // frame composed there went to the primary on the GPU, presented from there, and the game
-    // ran at a steady 85 fps instead of 2,940: wrapbench's 2d-window on the user's machine.)
+    // A flip chain's buffer in exclusive mode. (Not an offscreen surface, a windowed game's frame,
+    // nor 8-bit ones as their indices: tried in 2.3.0's making, neither was faster than the CPU on
+    // the user's machine.)
     return (caps & DDSCAPS_FLIP) && dst->dd->Exclusive() && (!db->gpu || db->gpu2d) && db->gpu2dReads < Buffer::kGpu2dReads;
 }
 
@@ -126,7 +141,9 @@ GpuSurf* Gpu2dTarget(Gpu& gpu, IDirect3DDevice9* dev, Surface* dst, bool allowPr
         if (!dg && MsaaType(gpu, dev)) return nullptr;  // (never drawn into multisampled: none made)
         dg = EnsureSurf(gpu, dev, db, false);
         if (!dg || !dg->surf || dg->depth) return nullptr;
-        if (!db->gpu2d && !dst->isPrimary) {
+        // (A flip chain's front buffer too: it is the back buffer after the next flip. Not the
+        // primary given a GPU copy only for a blit from a render target.)
+        if (!db->gpu2d && (dst->desc.ddsCaps.dwCaps & DDSCAPS_FLIP) && dst->dd->Exclusive()) {
             db->gpu2d = true;
             static bool logged;  // Gpu lock
             if (!logged) {
@@ -142,6 +159,21 @@ GpuSurf* Gpu2dTarget(Gpu& gpu, IDirect3DDevice9* dev, Surface* dst, bool allowPr
     }
     Resolve(gpu, dev, dg);
     return dg;
+}
+
+// A queue started for `dg`: its image, and the larger one where it holds what Direct3D drew.
+void QueueTarget(Gpu& gpu, IDirect3DDevice9* dev, SpriteBatch& b, GpuSurf* dg) {
+    b.rt = dg->surf;
+    b.rt->AddRef();
+    if (dg->k > 1 && dg->ms && !dg->big && dg->drawn3d) {
+        if (dg->msStale) CopyToMs(gpu, dev, dg);
+        if (!dg->msStale) {
+            b.large = dg->ms;
+            b.large->AddRef();
+            b.k = dg->k;
+        }
+    }
+    gpu.spritesPending = true;
 }
 
 // Ensures the dynamic R32F column and row lookup textures can fit the largest clip in `clips`.
@@ -315,15 +347,13 @@ bool GpuSprite(Surface* dst, const RECT& d, Surface* src, const RECT& s, const s
     }
     if (gpu.spritesPending && (bt.fill || bt.rt != dg->surf || bt.tex != t || bt.keyed != keyed)) FlushSprites(gpu);
     if (!gpu.spritesPending) {
-        bt.rt = dg->surf;
-        bt.rt->AddRef();
+        QueueTarget(gpu, dev, bt, dg);
         bt.tex = t;
         bt.tex->AddRef();
         bt.src = src;
         bt.srcSerial = sb->cpuSerial;
         bt.srcGpuSerial = curGpuSerial;
         bt.keyed = keyed;
-        gpu.spritesPending = true;
     }
     // Pixel centres on texel centres (D3D9's half-pixel offset, as QuadPass::Draw).
     const float iw = 1.0f / float(sb->w), ih = 1.0f / float(sb->h);
@@ -337,7 +367,7 @@ bool GpuSprite(Surface* dst, const RECT& d, Surface* src, const RECT& s, const s
         const uint32_t q[6][6] = {{X0, Y0, Z, W, U0, V0}, {X1, Y0, Z, W, U1, V0}, {X0, Y1, Z, W, U0, V1},
                                   {X0, Y1, Z, W, U0, V1}, {X1, Y0, Z, W, U1, V0}, {X1, Y1, Z, W, U1, V1}};
         bt.v.insert(bt.v.end(), &q[0][0], &q[0][0] + 36);
-        if (dg->ms) dg->MsStale(c);
+        if (dg->ms && !bt.large) dg->MsStale(c);
     }
     db->cpuStale = true;
     dg->serial = ++g_drawSerial;
@@ -370,10 +400,8 @@ bool GpuColorFill(Surface* dst, const std::vector<RECT>& clips, DWORD value) {
     if (!SyncGpuDirty(gpu, dev, dg, clips, false)) return false;
     const D3DCOLOR c = PixelToARGB(f, value & f.ValueMask(), nullptr);
     if (!gpu.spritesPending) {
-        bt.rt = dg->surf;
-        bt.rt->AddRef();
+        QueueTarget(gpu, dev, bt, dg);
         bt.fill = true;
-        gpu.spritesPending = true;
     }
     for (const RECT& r : clips) {
         const float x0 = float(r.left) - 0.5f, y0 = float(r.top) - 0.5f, x1 = float(r.right) - 0.5f,
@@ -382,7 +410,7 @@ bool GpuColorFill(Surface* dst, const std::vector<RECT>& clips, DWORD value) {
         const uint32_t q[6][5] = {{X0, Y0, Z, W, c}, {X1, Y0, Z, W, c}, {X0, Y1, Z, W, c},
                                   {X0, Y1, Z, W, c}, {X1, Y0, Z, W, c}, {X1, Y1, Z, W, c}};
         bt.v.insert(bt.v.end(), &q[0][0], &q[0][0] + 30);
-        if (dg->ms) dg->MsStale(r);
+        if (dg->ms && !bt.large) dg->MsStale(r);
     }
     db->cpuStale = true;
     dg->serial = ++g_drawSerial;

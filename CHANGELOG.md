@@ -3,6 +3,61 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.3.0
+- **`resolution=` draws Direct3D 3–7 at more pixels than the game's mode has.** `2x` to `8x`,
+  `desktop`, or a size to reach (`1920x1080`); `scale` is the same setting. Render targets get
+  a second image so many times as large, Z buffers are made that size, and viewports, clears,
+  depth fills, transformed vertices, points and lines follow. DirectDraw keeps the game's
+  size: blits, fills, `Lock` and `GetDC` read the larger image averaged and write into it
+  only where they changed something, so a HUD doesn't blur the 3D around it, and the
+  presenter shows the larger image. Modes smaller than the desktop are scaled in a borderless
+  window. 8-bit targets stay at the game's size. Tested with `ddtest scale`, on its own, with
+  `antialiasing=4` and without `gpu2d` and `gputl`.
+- **`aspect=` shows a fullscreen game in a shape of your choice** (`4:3` for 320x200,
+  640x400 or 1280x1024, as a CRT did), in borderless and window modes; the mouse follows.
+- **Fixed ~6 ms stalls in games that flip without vsync (DXVK on X11).** Where the Vulkan
+  driver has no immediate mode, presents wait for the refresh though asked not to; two a
+  refresh each waited half of one holding the device, and the game's next draw with it. The
+  presenter notices that and presents once a refresh from there on, on a schedule that each
+  wait felt corrects, so that a frame is always queued ahead of the refresh and none is
+  missed (`src/presentpacer.h`; `tools/san_pixels.sh` runs it against such a queue at 60, 85
+  and 144 Hz: under 1% of refreshes without a new frame, the device held under 3% of the
+  time, 42% before).
+- **Fixed choppy display of games that flip as fast as they can.** Thousands of frames a
+  second drawn on the GPU, few of them shown, filled its queue, and the frame to show waited
+  behind them all (wrapbench's `2d-fill`: 20 ms stalls and about 20 frames a second on the
+  screen at 11,600 fps). A game that doesn't wait for its flips is now held back while the
+  GPU is more than a few milliseconds behind it (`Gpu::KeepUp`): in the same test on a
+  software Direct3D 9, 349 frames shown in 10 s where 2.2.3 showed 40, and stalls of at most
+  90 ms where they reached 860. `losstest stall` checks it.
+- **The lighting vertex shader takes vertex blending, user clip planes and generated or
+  transformed texture coordinates** (`D3DTSS_TCI_CAMERASPACENORMAL`, `POSITION`,
+  `REFLECTIONVECTOR`; `D3DTSS_TEXTURETRANSFORMFLAGS`, projected too): Direct3D 7 draws with
+  more than 8 lights no longer go to the CPU for them, nor ones with table fog to the fixed
+  pipeline. The variants are made from the one shader, with its switches settled for the
+  draw so that they fit `vs_2_0`.
+- **Fixed blended normals with `NORMALIZENORMALS` lit on the CPU.** Each matrix's normal was
+  normalized before the blend; their sum is, as in XP's lighting functions and Direct3D 9
+  (up to 40 of 255 off). `ProcessVertices` too.
+- **Windowed Direct3D games are no longer held to the refresh.** Each frame Blt to the primary
+  waited for the present before it, which waited for the vblank with the device held; nor
+  are fullscreen games without a flip chain. `ddraw.dll` never held them. Presents still come
+  at vblanks. A game that runs too fast now has `fpslimit`. (`losstest stall`: presents held
+  such a game up for 2.9 s of 3 before, 0.03 now.)
+- **Fixed `gpu2d` losing colour fills with alpha 0** on targets with an alpha channel after a
+  colour-keyed blit, **and dropping a flip chain back to the CPU** once its front buffer had
+  been read.
+- **Fixed a crash with a YUV overlay** where the GPU can't make its textures.
+- **Partial updates of 16-bit primaries no longer wait for the GPU** with the device held,
+  and a frame converted on the CPU after ones converted on the GPU is converted whole.
+- **Tests.** `ddtest scale` and `scale aspect`, `losstest stall` with `DFSHIM=fifo`,
+  `ddtest gpu2d` with 8-bit flip chains (their indices, and the screen before and after a
+  palette change), `d3d7test`'s 14 scenes drawn by Direct3D 9 and by the lighting shader,
+  `ddbench compose`. `runtests.sh` prints what Wine and dd2d9 said last when a program wrote
+  no results. Wine's `ddraw1` and `ddraw2` tests build with llvm-mingw (clang 23 has no
+  `offsetof` without `stddef.h`), and their baseline is recorded again: 386 of 423 sub-tests
+  clean, one better than 1.11.3's (`test_compute_sphere_visibility`), none worse.
+
 ## 2.2.3
 - **Fixed blinking HUD / flicker on 8-bit and 16-bit software primaries.** The presenter
   now copies raw 8-bit and 16-bit pixels before taking the GPU device lock (instead of

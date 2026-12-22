@@ -16,6 +16,9 @@
 //                      (a state one sets drawn with by the other); textures made and filled
 //                      on one thread while the other draws with them. Then each again with
 //                      the device lost twice on the way (with dfshim.dll).
+//   losstest stall     a game that flips without vsync, on a Direct3D 9 whose presents wait for
+//                      the refresh all the same (dfshim.dll with DFSHIM=fifo): its frames
+//                      don't wait for them.
 //   losstest cpus N    cpus=N in dd2d9.ini (0: all): the processors the program is told of,
 //                      where its own threads really run, and that the threads of Direct3D,
 //                      of the sound and of dd2d9 itself are left on every processor.
@@ -30,6 +33,7 @@
 #include <mmsystem.h>
 #include <dsound.h>
 
+#include <initializer_list>
 #include <cstdio>
 #include <cstring>
 
@@ -187,7 +191,7 @@ struct Game {
     // A frame: the target cleared to `clear`, a triangle of `color` over its middle, and what
     // the middle of the back buffer then holds; flipped. Lost surfaces are restored first, as
     // a game does. 0xDEAD0000 | error bits where a call failed.
-    DWORD Frame(DWORD clear, DWORD color) {
+    DWORD Frame(DWORD clear, DWORD color, DWORD flip = DDFLIP_WAIT) {
         if (front->IsLost() == DDERR_SURFACELOST) dd->RestoreAllSurfaces();
         DWORD seen = 0xDEAD0000;
         if (dev) {
@@ -215,7 +219,7 @@ struct Game {
             seen = *reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(l.lpSurface) + (h / 2) * l.lPitch + (w / 2) * 4) & 0xFFFFFF;
             back->Unlock(nullptr);
         }
-        front->Flip(nullptr, DDFLIP_WAIT);
+        front->Flip(nullptr, flip);
         return seen;
     }
 };
@@ -552,6 +556,121 @@ int RunThreads() {
     Threads(0);
     if (Shim()) Threads(2);
     else fprintf(g_out, "SKIP threads with the device lost: dfshim.dll isn't the d3d9.dll in use\n");
+    return g_fail;
+}
+
+// ---- losstest stall
+
+// Frames of a cleared target, a triangle and a Lock, flipped with DDFLIP_NOVSYNC for `ms`:
+// how many.
+int RunFrames(Game& g, DWORD ms) {
+    int n = 0;
+    for (const DWORD start = GetTickCount(); GetTickCount() - start < ms; n++) {
+        Pump();
+        g.Frame(0x00202020, kColors[n % 6], DDFLIP_NOVSYNC);
+    }
+    return n;
+}
+
+int RunStall() {
+    void(WINAPI * queued)(LONG*, LONG*) = nullptr;
+    HWND hwnd = MakeWindow();
+    Game g;
+    const HRESULT hr = g.Open(hwnd, 640, 480, true);
+    if (const HMODULE m = GetModuleHandleA("d3d9.dll"))
+        queued = reinterpret_cast<void(WINAPI*)(LONG*, LONG*)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimQueued")));
+    if (FAILED(hr) || !queued) {
+        CHECK(false, "stall: the game opened (0x%08lx), dfshim.dll %s", hr, queued ? "in use" : "isn't the d3d9.dll in use");
+        g.Close();
+        DestroyWindow(hwnd);
+        return g_fail;
+    }
+    RunFrames(g, 2000);  // (dd2d9 notices that the game flips without vsync, and that presents wait)
+    LONG presents = 0, ms = 0;
+    const auto missed = reinterpret_cast<LONG(WINAPI*)()>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("d3d9.dll"), "DfshimMissed")));
+    queued(&presents, &ms);
+    missed();
+    const int frames = RunFrames(g, 3000);
+    queued(&presents, &ms);
+    const LONG again = missed();
+    // (Each present waits inside the lock the game's Direct3D calls take: two a refresh waited
+    // half of one each, about half of the time in all.)
+    CHECK(ms < 300 && presents > 90,
+          "flips without vsync, presents that queue for a 60 Hz refresh: %d frames in 3 s, %ld presents, which waited %ld ms in "
+          "all (under 300); %ld refreshes without a new frame",
+          frames, presents, ms, again);
+    // A 2D game that fills the GPU's queue with frames few of which are shown (as wrapbench's
+    // 2d-fill): the ones shown don't wait behind all of them (about 15 in 3 s when they did, on
+    // a software Direct3D 9; about 100 when not).
+    g.Close();
+    Game flat;
+    const HRESULT hf = flat.Open(hwnd, 640, 480, false);
+    int fills = 0;
+    queued(&presents, &ms);
+    for (const DWORD start = GetTickCount(); SUCCEEDED(hf) && GetTickCount() - start < 3000; fills++) {
+        Pump();
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        flat.back->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        for (int i = 0; i < 500; i++) {
+            RECT r = {(i * 37 + fills) % 570, (i * 53) % 410, 0, 0};
+            r.right = r.left + 64, r.bottom = r.top + 64;
+            fx.dwFillColor = DWORD(i * 0x1357);
+            flat.back->Blt(&r, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        }
+        flat.front->Flip(nullptr, DDFLIP_NOVSYNC);
+    }
+    queued(&presents, &ms);
+    CHECK(presents >= 40, "frames of 501 fills flipped without vsync: %d in 3 s, %ld shown (at least 40)", fills, presents);
+    flat.Close();
+    // A windowed game: a Direct3D frame drawn off the screen, Blt to the primary through a
+    // clipper. DirectDraw doesn't hold it to the refresh.
+    IDirectDraw7* dd = nullptr;
+    IDirectDrawSurface7 *primary = nullptr, *target = nullptr;
+    IDirectDrawClipper* clip = nullptr;
+    IDirect3D7* d3d = nullptr;
+    IDirect3DDevice7* dev = nullptr;
+    HWND window = CreateWindowExA(0, "static", "losstest", WS_POPUP | WS_VISIBLE, 40, 40, 320, 240, nullptr, nullptr, nullptr, nullptr);
+    HRESULT hw = DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr);
+    if (SUCCEEDED(hw)) hw = dd->SetCooperativeLevel(window, DDSCL_NORMAL);
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS;
+    d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    if (SUCCEEDED(hw)) hw = dd->CreateSurface(&d, &primary, nullptr);
+    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+    d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
+    d.dwWidth = 320, d.dwHeight = 240;
+    if (SUCCEEDED(hw)) hw = dd->CreateSurface(&d, &target, nullptr);
+    if (SUCCEEDED(hw)) hw = dd->CreateClipper(0, &clip, nullptr);
+    if (SUCCEEDED(hw)) hw = clip->SetHWnd(0, window);
+    if (SUCCEEDED(hw)) hw = primary->SetClipper(clip);
+    if (SUCCEEDED(hw)) hw = dd->QueryInterface(IID_IDirect3D7, reinterpret_cast<void**>(&d3d));
+    if (SUCCEEDED(hw)) hw = d3d->CreateDevice(IID_IDirect3DHALDevice, target, &dev);
+    int drawn = 0;
+    const auto run = [&](DWORD ms) {
+        for (const DWORD start = GetTickCount(); SUCCEEDED(hw) && GetTickCount() - start < ms; drawn++) {
+            Pump();
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF000000 | DWORD(drawn * 0x010307), 1.0f, 0);
+            RECT to = {40, 40, 360, 280};
+            hw = primary->Blt(&to, target, nullptr, DDBLT_WAIT, nullptr);
+        }
+    };
+    run(1000);
+    drawn = 0;
+    queued(&presents, &ms);
+    run(3000);
+    queued(&presents, &ms);
+    CHECK(SUCCEEDED(hw) && presents >= 90 && ms < 300,
+          "a windowed game's Direct3D frames, Blt to the primary (0x%08lx): %d in 3 s, %ld shown, which waited %ld ms in all "
+          "(under 300)",
+          hw, drawn, presents, ms);
+    for (IUnknown* u : {static_cast<IUnknown*>(dev), static_cast<IUnknown*>(d3d), static_cast<IUnknown*>(target),
+                        static_cast<IUnknown*>(primary), static_cast<IUnknown*>(clip), static_cast<IUnknown*>(dd)})
+        if (u) u->Release();
+    if (window) DestroyWindow(window);
+    DestroyWindow(hwnd);
     return g_fail;
 }
 
@@ -1028,9 +1147,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     if (!strncmp(cmd, "loss", 4)) failed = RunLoss();
     else if (!strncmp(cmd, "threads3d", 9)) failed = RunThreads3d();
     else if (!strncmp(cmd, "threads", 7)) failed = RunThreads();
+    else if (!strncmp(cmd, "stall", 5)) failed = RunStall();
     else if (!strncmp(cmd, "cpus", 4)) failed = RunCpus(atoi(cmd + 4));
     else {
-        fprintf(g_out, "FAIL losstest loss | threads | threads3d | cpus N\n");
+        fprintf(g_out, "FAIL losstest loss | threads | threads3d | stall | cpus N\n");
         failed = 1;
     }
     fclose(g_out);

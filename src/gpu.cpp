@@ -485,9 +485,55 @@ void Gpu::AddOwner(Owner* o) {
     if (std::find(owners_.begin(), owners_.end(), o) == owners_.end()) owners_.push_back(o);
 }
 
+void Gpu::ReleaseFences() {
+    for (int i = 0; i < kFences; i++) {
+        if (fences_[i]) fences_[i]->Release();
+        fences_[i] = nullptr;
+        fenceSent_[i] = false;
+    }
+}
+
+void Gpu::KeepUp() {
+    static LARGE_INTEGER freq;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER start, now;
+    QueryPerformanceCounter(&start);
+    // (One a millisecond at most: each sends the GPU what D3D9 has gathered. Sooner, down to one a
+    // frame, on a GPU that takes much longer for that millisecond's frames.)
+    if (start.QuadPart - InterlockedCompareExchange64(&fencedAt_, 0, 0) < InterlockedCompareExchange64(&fenceEvery_, 0, 0)) return;
+    for (;;) {
+        {
+            GpuGuard l(*this);
+            IDirect3DDevice9* const d = CurrentDevice();
+            if (!d) return;
+            IDirect3DQuery9*& q = fences_[fence_];
+            if (!q && FAILED(d->CreateQuery(D3DQUERYTYPE_EVENT, &q))) {
+                q = nullptr;
+                InterlockedExchange64(&fencedAt_, start.QuadPart + freq.QuadPart);  // (not tried again for a second)
+                return;
+            }
+            QueryPerformanceCounter(&now);
+            // The one sent two times ago: done, or an error (the device lost), or 100 ms.
+            if (!fenceSent_[fence_] || q->GetData(nullptr, 0, D3DGETDATA_FLUSH) != S_FALSE ||
+                now.QuadPart - start.QuadPart > freq.QuadPart / 10) {
+                fenceSent_[fence_] = SUCCEEDED(q->Issue(D3DISSUE_END));
+                fence_ = (fence_ + 1) % kFences;
+                InterlockedExchange64(&fencedAt_, now.QuadPart);
+                const LONG64 most = freq.QuadPart / 1000;
+                InterlockedExchange64(&fenceEvery_, now.QuadPart - start.QuadPart > most ? fenceEvery_ / 2
+                                                                                          : std::min(fenceEvery_ + most / 8, most));
+                return;
+            }
+        }
+        // (The presenter may take the device meanwhile.)
+        SleepUntilQpc(now.QuadPart + freq.QuadPart / 5000);
+    }
+}
+
 void Gpu::RemoveOwner(Owner* o) { owners_.erase(std::remove(owners_.begin(), owners_.end(), o), owners_.end()); }
 
 void Gpu::ReleaseResources() {
+    ReleaseFences();
     DiscardSprites(*this);  // (drawn already, unless the device is lost or going)
     DeviceStateChanged();
     CloseScene();
@@ -520,6 +566,7 @@ void Gpu::Release() {
     owners_.clear();
     for (Owner* o : owners) o->GpuReleased();
     DropSwapChain();
+    ReleaseFences();
     if (dev_) dev_->Release();
     dev_ = nullptr;
     if (creator_) CloseHandle(creator_);

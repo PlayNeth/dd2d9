@@ -92,6 +92,12 @@ run() {
     [ "$code" = 124 ] && note=" (stopped after ${T:-400} seconds)"
     printf '%-19s %4d pass %3d fail %2d skip%s\n' "$name" "$pass" "$fail" "$skip" "$note"
     [ -f "$d/$file" ] && grep '^FAIL' "$d/$file" | cut -c1-240 | sed 's/^/    /'
+    if ! [ -f "$d/$file" ]; then  # (it never came to write one: what Wine said, and dd2d9 last)
+        for f in "$d/out.txt" "$d/dd2d9.log"; do
+            [ -s "$f" ] && { echo "    ${f##*/}:"; tail -n 6 "$f" | cut -c1-240 | sed 's/^/      /'; }
+        done
+        df -h "$d" | tail -n 1 | sed 's/^/    disk: /'
+    fi
     if [ "$fail" != 0 ] || [ "$pass" = 0 ] || [ "$code" = 124 ]; then bad=1; fi
     timeout 30 wineserver -w 2>/dev/null  # (the run's last processes gone before the next)
 }
@@ -121,6 +127,10 @@ run di8mouse-7-com   'log=1'              b   di8mouse.txt di8mouse.exe auto 7 c
 run modes            'log=1'              b   ddtest.txt   ddtest.exe modes
 run modes-classic    'modes=classic'      b   ddtest.txt   ddtest.exe modes classic
 run modes-list       'modes=640x480,1024x768,800x600' b ddtest.txt ddtest.exe modes list
+run scale            'resolution=2x'      b   ddtest.txt   ddtest.exe scale
+run scale-aa         $'resolution=2x\nantialiasing=4' b ddtest.txt ddtest.exe scale
+run scale-cpu        $'resolution=1280x720\ngpu2d=off\ngputl=off' b ddtest.txt ddtest.exe scale
+run aspect           'aspect=4:3'         b   ddtest.txt   ddtest.exe scale aspect
 run dilist           'log=1'              b   di8mouse.txt di8mouse.exe list
 run dilist-7         'log=1'              b   di8mouse.txt di8mouse.exe list 7
 run dilist-7-com     'log=1'              b   di8mouse.txt di8mouse.exe list 7 com
@@ -142,6 +152,8 @@ run threads3d        'log=1'              b   losstest.txt losstest.exe threads3
 run loss-allcpus     'cpus=0'             b   losstest.txt losstest.exe loss
 run threads-allcpus  'cpus=0'             b   losstest.txt losstest.exe threads
 run threads3d-allcpus 'cpus=0'            b   losstest.txt losstest.exe threads3d
+SHIM=fifo
+run stall            $'display=window\nfilter=point' b losstest.txt losstest.exe stall
 SHIM=
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2

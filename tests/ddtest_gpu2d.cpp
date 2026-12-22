@@ -17,8 +17,9 @@ constexpr int kW = 64, kH = 64, kS = 16;
 void Format(DDPIXELFORMAT* pf, int bpp) {
     memset(pf, 0, sizeof(*pf));
     pf->dwSize = sizeof(*pf);
-    pf->dwFlags = DDPF_RGB;
+    pf->dwFlags = DDPF_RGB | (bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
     pf->dwRGBBitCount = DWORD(bpp);
+    if (bpp == 8) return;
     pf->dwRBitMask = bpp == 16 ? 0xF800 : 0xFF0000;
     pf->dwGBitMask = bpp == 16 ? 0x07E0 : 0x00FF00;
     pf->dwBBitMask = bpp == 16 ? 0x001F : 0x0000FF;
@@ -30,6 +31,11 @@ DWORD Pixel(DWORD argb, int bpp) {
     return ((argb >> 8) & 0xF800) | ((argb >> 5) & 0x07E0) | ((argb >> 3) & 0x001F);
 }
 
+DWORD PixelAt(const void* bits, LONG pitch, int x, int y, int bpp) {
+    const BYTE* row = static_cast<const BYTE*>(bits) + y * pitch;
+    return bpp == 8 ? row[x] : bpp == 16 ? reinterpret_cast<const WORD*>(row)[x] : reinterpret_cast<const DWORD*>(row)[x];
+}
+
 struct Img {
     int bpp;
     std::vector<DWORD> px = std::vector<DWORD>(kW * kH);
@@ -37,7 +43,7 @@ struct Img {
 };
 
 DWORD SrcValue(int x, int y, int bpp, DWORD key, int gen) {
-    const DWORD mask = bpp == 16 ? 0xFFFF : 0xFFFFFF;
+    const DWORD mask = bpp == 8 ? 0xFF : bpp == 16 ? 0xFFFF : 0xFFFFFF;
     if ((x + y) % 3 == 0) return key;
     DWORD v = (DWORD(x) * 0x0A0B0Cu + DWORD(y) * 0x010305u + DWORD(gen) * 0x404040u) & mask;
     if (v == key) v ^= 1;
@@ -52,7 +58,8 @@ void Fill(IDirectDrawSurface7* s, int bpp, DWORD key, int gen) {
         for (int x = 0; x < kS; x++) {
             BYTE* row = static_cast<BYTE*>(ld.lpSurface) + y * ld.lPitch;
             const DWORD v = SrcValue(x, y, bpp, key, gen);
-            if (bpp == 16) reinterpret_cast<WORD*>(row)[x] = WORD(v);
+            if (bpp == 8) row[x] = BYTE(v);
+            else if (bpp == 16) reinterpret_cast<WORD*>(row)[x] = WORD(v);
             else reinterpret_cast<DWORD*>(row)[x] = v;
         }
     s->Unlock(nullptr);
@@ -336,18 +343,15 @@ int Compare(IDirectDrawSurface7* s, Frame& m, int* fx, int* fy) {
     if (FAILED(s->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) return -1;
     int wrong = 0;
     // (All 32 bits: the byte no channel has comes clear, as the sources and fills here have it.)
-    const DWORD mask = m.bpp == 16 ? 0xFFFF : 0xFFFFFFFF;
     for (int y = 0; y < kFh; y++)
-        for (int x = 0; x < kFw; x++) {
-            const BYTE* row = static_cast<const BYTE*>(ld.lpSurface) + y * ld.lPitch;
-            const DWORD v = (m.bpp == 16 ? reinterpret_cast<const WORD*>(row)[x] : reinterpret_cast<const DWORD*>(row)[x]) & mask;
-            if (v != (m.at(x, y) & mask) && !wrong++) *fx = x, *fy = y;
-        }
+        for (int x = 0; x < kFw; x++)
+            if (PixelAt(ld.lpSurface, ld.lPitch, x, y, m.bpp) != m.at(x, y) && !wrong++) *fx = x, *fy = y;
     s->Unlock(nullptr);
     return wrong;
 }
 
 void RunFlip(IDirectDraw7* dd, HWND hwnd, int bpp) {
+    const int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);  // (the desktop's)
     dd->SetCooperativeLevel(hwnd, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN);
     HRESULT hr = dd->SetDisplayMode(kFw, kFh, DWORD(bpp), 0, 0);
     Pump();
@@ -371,24 +375,72 @@ void RunFlip(IDirectDraw7* dd, HWND hwnd, int bpp) {
     if (SUCCEEDED(hr)) hr = dd->CreateSurface(&ss, &src, nullptr);
     CHECK(SUCCEEDED(hr), "gpu2d flip %d-bit: a 640x480 mode, a flip chain, a source (0x%08lx)", bpp, hr);
     if (SUCCEEDED(hr)) {
-        const DWORD key = bpp == 16 ? 0xF81F : 0xFF00FF;
+        const DWORD key = bpp == 8 ? 200 : bpp == 16 ? 0xF81F : 0xFF00FF;
         DDCOLORKEY ck = {key, key};
         src->SetColorKey(DDCKEY_SRCBLT, &ck);
         Fill(src, bpp, key, 0);
+        PALETTEENTRY pe[256];
+        IDirectDrawPalette* pal = nullptr;
+        if (bpp == 8) {
+            for (int i = 0; i < 256; i++) pe[i] = {BYTE(i), BYTE(255 - i), BYTE(i * 7), 0};
+            dd->CreatePalette(DDPCAPS_8BIT | DDPCAPS_ALLOW256, pe, &pal, nullptr);
+            if (pal) front->SetPalette(pal);
+        }
         Frame f1{bpp}, f2{bpp}, f3{bpp};
-        DrawFrame(back, src, f1, bpp == 16 ? 0x1234 : 0x123456, key, 1);
+        DrawFrame(back, src, f1, bpp == 8 ? 34 : bpp == 16 ? 0x1234 : 0x123456, key, 1);
         front->Flip(nullptr, DDFLIP_WAIT);
-        DrawFrame(back, src, f2, bpp == 16 ? 0xA5C3 : 0xA5C3E1, key, 2);
+        DrawFrame(back, src, f2, bpp == 8 ? 91 : bpp == 16 ? 0xA5C3 : 0xA5C3E1, key, 2);
         front->Flip(nullptr, DDFLIP_WAIT);
         int x = -1, y = -1;
         const int w2 = Compare(front, f2, &x, &y);
         CHECK(w2 == 0, "gpu2d flip %d-bit: the front buffer after two frames: %d wrong (first at %d,%d)", bpp, w2, x, y);
         const int w1 = Compare(back, f1, &x, &y);
         CHECK(w1 == 0, "gpu2d flip %d-bit: the back buffer (the first frame): %d wrong (first at %d,%d)", bpp, w1, x, y);
-        DrawFrame(back, src, f3, bpp == 16 ? 0x0F0F : 0x0F0F0F, key, 3);
+        DrawFrame(back, src, f3, bpp == 8 ? 15 : bpp == 16 ? 0x0F0F : 0x0F0F0F, key, 3);
         front->Flip(nullptr, DDFLIP_WAIT);
         const int w3 = Compare(front, f3, &x, &y);
         CHECK(w3 == 0, "gpu2d flip %d-bit: a third frame after those reads: %d wrong (first at %d,%d)", bpp, w3, x, y);
+        if (pal) {
+            // What the screen shows of a frame just drawn, before and after a change of the palette
+            // alone (three points of it).
+            Frame f4{bpp};
+            DrawFrame(back, src, f4, 77, key, 4);
+            RECT box = {400, 300, 500, 400};
+            DDBLTFX bfx = {};
+            bfx.dwSize = sizeof(bfx);
+            bfx.dwFillColor = 140;
+            back->Blt(&box, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &bfx);
+            for (int y = box.top; y < box.bottom; y++)
+                for (int x = box.left; x < box.right; x++) f4.at(x, y) = 140;
+            // (The mode's image in the middle of the screen, as large as fits.)
+            const double scale = std::min(double(sw) / kFw, double(sh) / kFh);
+            front->Flip(nullptr, DDFLIP_WAIT);
+            for (int pass = 0; pass < 2; pass++) {
+                if (pass) {
+                    for (int i = 0; i < 256; i++) pe[i] = {BYTE(255 - i), BYTE(i * 3), BYTE(i), 0};
+                    pal->SetEntries(0, 0, 256, pe);
+                }
+                const POINT at[3] = {{20, 470}, {450, 350}, {630, 100}};
+                bool shown = false;
+                COLORREF got[3] = {}, want[3] = {};
+                for (int i = 0; i < 120 && !shown; i++) {
+                    Pump();
+                    Sleep(25);
+                    HDC dc = GetDC(nullptr);
+                    shown = true;
+                    for (int k = 0; k < 3; k++) {
+                        const PALETTEENTRY& e = pe[f4.at(at[k].x, at[k].y)];
+                        want[k] = RGB(e.peRed, e.peGreen, e.peBlue);
+                        got[k] = GetPixel(dc, int(sw / 2 + (at[k].x - kFw / 2) * scale), int(sh / 2 + (at[k].y - kFh / 2) * scale));
+                        shown &= got[k] == want[k];
+                    }
+                    ReleaseDC(nullptr, dc);
+                }
+                CHECK(shown, "gpu2d flip 8-bit: the screen%s: 0x%06lx 0x%06lx 0x%06lx (expected 0x%06lx 0x%06lx 0x%06lx)",
+                      pass ? " after the palette changed" : "", got[0], got[1], got[2], want[0], want[1], want[2]);
+            }
+            pal->Release();
+        }
     }
     if (src) src->Release();
     if (back) back->Release();
@@ -399,7 +451,7 @@ void RunFlip(IDirectDraw7* dd, HWND hwnd, int bpp) {
 
 // A windowed game's frame: composed in an offscreen surface in video memory (a fill and
 // sprites, kept on the GPU by gpu2d), blitted onto the primary through a clipper on the
-// window, the primary's part read back; twice, the second frame after the first's read.
+// window, the primary's part read back; four times, each frame after the last one's read.
 void RunWindowed(IDirectDraw7* dd, HWND hwnd) {
     dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
     DDSURFACEDESC2 pd = {};
@@ -440,10 +492,10 @@ void RunWindowed(IDirectDraw7* dd, HWND hwnd) {
         Fill(src, bpp, key, 0);
         POINT o = {0, 0};
         ClientToScreen(hwnd, &o);
-        for (int n = 0; n < 2; n++) {
+        for (int n = 0; n < 4; n++) {
             DDBLTFX bfx = {};
             bfx.dwSize = sizeof(bfx);
-            bfx.dwFillColor = bpp == 16 ? (n ? 0x0F0F : 0x1234) : (n ? 0x0F0F0F : 0x123456);
+            bfx.dwFillColor = bpp == 16 ? (n & 1 ? 0x0F0F : 0x1234) : (n & 1 ? 0x0F0F0F : 0x123456);
             frame->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &bfx);
             std::vector<DWORD> m(160 * 120, bfx.dwFillColor);
             for (int i = 0; i < 12; i++) {
@@ -686,7 +738,7 @@ int RunGpu2d() {
     RunGpuSourceAndOptVb(dd);
     dd->Release();
     // (a DirectDraw object of its own for exclusive mode)
-    for (int bpp : {16, 32}) {
+    for (int bpp : {8, 16, 32}) {
         if (FAILED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) return 1;
         RunFlip(dd, hwnd, bpp);
         dd->Release();

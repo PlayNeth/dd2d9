@@ -2,6 +2,7 @@
 // software blitter (blitcore.cpp), and FourCC codecs (fourcc.cpp). Exercises tight/odd widths,
 // unaligned pitches, overlapping self-blits, colour keys/ranges, stretching, mirroring, 1/2/4/8/16/24/32-bit
 // formats, and all DXT1-5 / YUY2 / UYVY / YV12 / I420 paths so ASan catches any byte-offset overrun.
+#include "presentpacer.h"
 #include "blitint.h"
 #include "convert.h"
 #include "fourcc.h"
@@ -515,6 +516,51 @@ static void TestFourCCParity(uint32_t& seed) {
     }
 }
 
+// PresentPacer against a queue that takes one frame a refresh and makes a present wait while
+// `depth` are in it: how many refreshes had no new frame, and how long the presents waited.
+// With the clock's idea of the refresh a little off, work of uneven length before each present
+// and now and then a long one, and a GPU that takes `gpu` microseconds of each in any case.
+static void TestPresentPacer(uint32_t& seed) {
+    const auto between = [&seed](int64_t lo, int64_t hi) {
+        seed = seed * 1664525u + 1013904223u;
+        return lo + int64_t((uint64_t(seed) * uint64_t(hi - lo)) >> 32);
+    };
+    for (const int64_t period : {16667, 11765, 6944})  // (60, 85 and 144 Hz, in microseconds)
+        for (const int offBy : {-2, 0, 2})             // thousandths
+            for (const int depth : {1, 2})
+                for (const int64_t gpu : {0, 2000}) {
+                    const int64_t told = period + period * offBy / 1000;
+                    PresentPacer pacer;
+                    int64_t t = 0, shown = 0, last = 0, waited = 0, missed = 0, from = 0;
+                    int noticed = -1;
+                    for (int i = 0; i < 20000; i++) {
+                        t = std::max(t, pacer.Waits() ? pacer.Next(t, told) : last + told / 2);
+                        t += between(300, 1500) + (i % 200 == 199 ? between(5000, 20000) : 0);
+                        const int64_t start = t;
+                        t += gpu;
+                        const int64_t late = t > shown + period ? (t - shown - 1) / period : 0;
+                        shown += period * (late + 1);
+                        t = std::max(t, shown - depth * period);
+                        if (noticed < 0 && pacer.Presented(start, t, told)) noticed = i, from = t;
+                        else if (noticed >= 0) {
+                            pacer.Presented(start, t, told);
+                            missed += late;
+                            waited += t - start - gpu;
+                        }
+                        last = t;
+                    }
+                    const int64_t refreshes = (t - from) / period;
+                    if (noticed < 0 || noticed > 100 || missed * 100 > refreshes || waited * 100 > (t - from) * 3) {
+                        fprintf(stderr, "PresentPacer: period %d, %d thousandths off, depth %d, gpu %d: noticed at %d, %d of %d "
+                                "refreshes without a new frame, waited %d%% of the time\n",
+                                int(period), offBy, depth, int(gpu), noticed, int(missed), int(refreshes),
+                                int(waited * 100 / (t - from)));
+                        abort();
+                    }
+                    g_checks++;
+                }
+}
+
 }  // namespace dd2d9
 
 int main() {
@@ -524,6 +570,7 @@ int main() {
     dd2d9::TestFourCC(seed);
     dd2d9::TestPaletteSearch(seed);
     dd2d9::TestFourCCParity(seed);
+    dd2d9::TestPresentPacer(seed);
     printf("dd2d9 native ASan + UBSan pixel/blit/FourCC suite: %d checks passed\n", dd2d9::g_checks);
     return 0;
 }

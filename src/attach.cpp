@@ -326,7 +326,7 @@ HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ver
 
 HRESULT Surface::Flip(Surface* target, DWORD flags, bool own) {
     uint64_t seq = 0;
-    bool wait = false;
+    bool wait = false, ahead = false;  // ahead: a frame drawn on the GPU, not waited for (Gpu::KeepUp)
     {
         Guard l;
         // Checks in ddraw.dll's order (spec: re/spec/surface-flip-key-palette.md, section 1).
@@ -399,6 +399,7 @@ HRESULT Surface::Flip(Surface* target, DWORD flags, bool own) {
             // (A buffer Direct3D draws into, which has a GPU copy: only its frames wait for the
             // presents, on the device they share. A 2D game's flips never do.)
             const Buffer* shown = chain[0]->buf;
+            ahead = !wait && !own && shown && shown->gpu && shown->cpuStale;
             if (g_config.vsync == kVSyncAuto && !own) dd->CountFlip(!wait && shown && shown->gpu);
             seq = p ? p->ConvertSeq() : 0;
             dd->MarkDirty();
@@ -411,6 +412,7 @@ HRESULT Surface::Flip(Surface* target, DWORD flags, bool own) {
         dd->PaceFlip();
         for (int i = 1; i < intervals; i++) dd->PaceFlip();
     }
+    if (ahead) RunWhenUnlocked([](void* g) { static_cast<Gpu*>(g)->KeepUp(); }, &dd->GetGpu());
     if (isPrimary && !own) RunWhenUnlocked([](void*) { LimitFrame(); }, nullptr);  // not under a game's thread lock
     return DD_OK;
 }

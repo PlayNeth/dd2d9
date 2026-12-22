@@ -18,6 +18,7 @@
 
 struct IDirect3D9;
 struct IDirect3DDevice9;
+struct IDirect3DQuery9;
 struct IDirect3DSwapChain9;
 struct IDirect3DBaseTexture9;
 struct IDirect3DSurface9;
@@ -131,6 +132,12 @@ public:
         --lockDepth_;
         LeaveCriticalSection(&lock_);
     }
+    // After a frame given to the screen without waiting for it: the game held back while the GPU
+    // is more than a few milliseconds of drawing behind it. A game that flips as fast as it can
+    // (thousands of frames a second, few of them shown) otherwise fills the GPU's queue, and the
+    // frame the presenter then puts on the screen waits behind them all (wrapbench's 2d-fill:
+    // presents of 20 ms, about 20 a second). No lock held.
+    void KeepUp();
     // gpu2d's queued sprites (gpusurf.cpp's SpriteBatch). Lock held.
     void* sprites = nullptr;
     bool spritesPending = false;
@@ -198,6 +205,8 @@ public:
     // Antialiasing turned off on this device (MultisamplingOff): no multisampled surface made
     // from then on. Lock held.
     bool msaaOff = false;
+    // resolution=: the times Direct3D's targets are drawn larger (GpuTargetSize). Lock held.
+    int drawScale = 1;
 
     void AddOwner(Owner* o);     // Lock held (may throw std::bad_alloc: nothing is added)
     void RemoveOwner(Owner* o);  // Lock held
@@ -249,6 +258,14 @@ private:
     DWORD presenterId_ = 0;    // (PresenterThreadHere)
     bool resetWaiting_ = false;
     DWORD resetWaitingSince_ = 0;
+    // KeepUp's: queries the GPU answers once it has done what came before them, used in turn.
+    static constexpr int kFences = 2;
+    IDirect3DQuery9* fences_[kFences] = {};
+    bool fenceSent_[kFences] = {};
+    int fence_ = 0;
+    volatile LONG64 fencedAt_ = 0;  // when the last one was sent (QueryPerformanceCounter)
+    volatile LONG64 fenceEvery_ = 0;  // how long until the next
+    void ReleaseFences();
     static constexpr DWORD kResetWaitMs = 200;
 };
 

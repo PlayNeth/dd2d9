@@ -34,12 +34,13 @@ static bool ZTargets(IDirect3DDevice9* d, GpuSurf* g) {
 constexpr int kZTile = 64;
 
 // The colour target bound with the Z buffer to fill or write it: `zrt`, or a multisampled
-// Z buffer's own (D3D9 binds them together only with the same multisampling: X8R8G8B8, the
+// (or larger, resolution=) Z buffer's own (D3D9 binds them together only with the same multisampling: X8R8G8B8, the
 // format every GPU multisamples, as MsaaType checked). Gpu lock held.
 static IDirect3DSurface9* DepthColorTarget(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
-    if (!g->msDepth) return g->zrt;
-    const Buffer* b = g->buf;
-    if (!g->zrtMs && FAILED(d->CreateRenderTarget(b->w, b->h, D3DFMT_X8R8G8B8, MsaaType(gpu, d), 0, FALSE, &g->zrtMs, nullptr)))
+    if (!g->msDepth && g->k == 1) return g->zrt;
+    const UINT w = UINT(g->buf->w * g->k), h = UINT(g->buf->h * g->k);
+    if (!g->zrtMs && FAILED(d->CreateRenderTarget(w, h, D3DFMT_X8R8G8B8, g->msDepth ? MsaaType(gpu, d) : D3DMULTISAMPLE_NONE, 0,
+                                                  FALSE, &g->zrtMs, nullptr)))
         g->zrtMs = nullptr;
     return g->zrtMs;
 }
@@ -107,7 +108,7 @@ bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part) 
             if (!ct) return false;
             pass.Target(ct, g->surf);
             for (const GpuSurf::Fill& f : g->fills) {
-                const D3DRECT rect = {f.r.left, f.r.top, f.r.right, f.r.bottom};
+                const D3DRECT rect = {f.r.left * g->k, f.r.top * g->k, f.r.right * g->k, f.r.bottom * g->k};
                 d->Clear(1, &rect, D3DCLEAR_ZBUFFER | (HasStencil(g->fmt) ? D3DCLEAR_STENCIL : 0), 0, f.z, 0);
             }
             g->fills.clear();
@@ -246,7 +247,8 @@ void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
         pass.State(D3DRS_ZENABLE, TRUE);  // (written whatever is there: ZFUNC ALWAYS)
         pass.State(D3DRS_ZWRITEENABLE, TRUE);
         pass.State(D3DRS_COLORWRITEENABLE, 0);
-        drawn = pass.Draw(rc, rc, b->w, b->h);
+        const int k = g->k;
+        drawn = pass.Draw(RECT{rc.left * k, rc.top * k, rc.right * k, rc.bottom * k}, rc, b->w, b->h);
     }
     if (drawn) b->gpuStale = false;
 }

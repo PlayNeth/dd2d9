@@ -251,6 +251,7 @@ void Presenter::ReleaseGpuResources() {
     palIdxSerial_ = 0;
     palLutValid_ = false;
     palLutGammaVer_ = 0;
+    pacer_.Reset();  // (another device: found out again)
     shownKind_ = PresentKind::kNone;
     conv16Support_[0] = conv16Support_[1] = -1;
     pal8Failed_ = false;
@@ -314,11 +315,15 @@ bool Presenter::EnsureStaging(IDirect3DDevice9* d, UINT w, UINT h) {
     return true;
 }
 
-RECT Presenter::FitRect(UINT sw, UINT sh, UINT bw, UINT bh) const {
-    if (g_config.stretch == 1 || (sw == bw && sh == bh)) return RECT{0, 0, LONG(bw), LONG(bh)};
-    double scale = std::fmin(double(bw) / sw, double(bh) / sh);
+RECT Presenter::FitRect(UINT sw, UINT sh, UINT bw, UINT bh, bool mode) {
+    const bool shaped = mode && AspectDiffers(sw, sh);
+    if (g_config.stretch == 1 || (sw == bw && sh == bh && !shaped)) return RECT{0, 0, LONG(bw), LONG(bh)};
+    // (aspect=: the width the mode's height has in that shape; stretch=integer counts whole
+    // rows, the columns as they come.)
+    const double iw = shaped ? double(sh) * g_config.aspectW / g_config.aspectH : double(sw);
+    double scale = std::fmin(double(bw) / iw, double(bh) / sh);
     if (g_config.stretch == 2 && scale >= 1.0) scale = std::floor(scale);
-    LONG w = LONG(sw * scale + 0.5), h = LONG(sh * scale + 0.5);
+    LONG w = LONG(iw * scale + 0.5), h = LONG(sh * scale + 0.5);
     if (w < 1) w = 1;
     if (h < 1) h = 1;
     LONG x = (LONG(bw) - w) / 2, y = (LONG(bh) - h) / 2;
@@ -428,13 +433,31 @@ void Presenter::Loop() {
         // newest frame shown, not every one of thousands, which took the converting and the
         // upload from its own drawing: 2D tests at under half their rate with vsync=off).
         // (Half: a game that flips, a period apart, is never held back by it.)
+        int64_t pacedPeriod = 0;  // the refresh's, while no present is to wait long for it (pacer_)
         if (lastPresent_) {
             int64_t vblank, period;
             if (Gpu::CompositorClock(&vblank, &period)) {
                 SleepUntilQpc(lastPresent_ + period / 2);
             } else if (g_config.vsync == kVSyncOff || dd_->FlipsWithoutVsync()) {
                 dd_->VBlankClock(&vblank, &period);  // (the refresh rate's period without the compositor)
-                SleepUntilQpc(lastPresent_ + period / 2);
+                pacedPeriod = period;
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                SleepUntilQpc(pacer_.Waits() ? pacer_.Next(now.QuadPart, period) : lastPresent_ + period / 2);
+            } else if (blitted_) {
+                // A game that only blits to its primary (in a window, or fullscreen without a flip
+                // chain) waits for no present, as with ddraw.dll. They still come at vblanks, but
+                // on the pacer's schedule: waited for with the device held, each held up the
+                // game's next drawing on the GPU, a frame a refresh for good.
+                dd_->VBlankClock(&vblank, &period);
+                pacedPeriod = period;
+                if (pacer_.Waits()) {
+                    LARGE_INTEGER now;
+                    QueryPerformanceCounter(&now);
+                    SleepUntilQpc(pacer_.Next(now.QuadPart, period));
+                }
+            } else {
+                pacer_.Reset();
             }
         }
 
@@ -446,6 +469,7 @@ void Presenter::Loop() {
         RECT target = {};  // where the image goes in the back buffer (client coordinates)
         bool havePrimary;
         bool superseded;
+        bool modeSource = false;  // the image is the game's display mode (exclusive mode): aspect='s shape
         {
             Guard l;
             // In the background (focus lost) nothing is shown, and no device may be
@@ -460,6 +484,8 @@ void Presenter::Loop() {
             if (havePrimary) hwnd = dd_->PresentWindow();
             if (hwnd) src = dd_->PresentSource(hwnd);
             if (hwnd) target = dd_->PresentTarget(hwnd);
+            modeSource = dd_->ShowsMode() && dd_->Exclusive();
+            blitted_ = havePrimary && (!dd_->Exclusive() || !dd_->primary->chainNext);
         }
         if (!havePrimary || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
             if (superseded) LeaveGpu();  // the window belongs to the other object's device
@@ -603,7 +629,10 @@ void Presenter::Loop() {
                     GpuCpuAccess(p, false);
                     area = src;
                 }
-                if (!IsRectEmpty(&area) && p->buf->gpu && p->buf->cpuStale) {
+                // (resolution=: also one Direct3D drew larger that the CPU wrote over since, its
+                // writes sent up into it, for the pixels Direct3D drew there to be shown.)
+                const bool larger = g_config.scale != 1 && inside && !cpuOverlays && !gammaCpu && !colorCpu;
+                if (!IsRectEmpty(&area) && p->buf->gpu && (p->buf->cpuStale || (larger && GpuSyncLarge(p)))) {
                     gpuFrame = true;
                     area = src;
                     stagingStale_ = true;
@@ -643,7 +672,10 @@ void Presenter::Loop() {
                                  !pal8Failed_ && !pal8Fail_.Is(sw, sh);
         const bool wantGpu16 = snap.buf && !gpuFrame && inside && !cpuOverlays && !colorCpu && n16Idx >= 0 &&
                                !gammaCpu && conv16Support_[n16Idx] != 0;
-        if (snap.buf && !gpuFrame && !wantGpuPal8 && !wantGpu16 && gammaChanged) {
+        // Converted on the CPU after frames converted on the GPU: frame_ and the staging surface
+        // hold an older frame, so all of it, as when the gamma ramp changes.
+        if (snap.buf && !gpuFrame && !wantGpuPal8 && !wantGpu16 &&
+            (gammaChanged || shownKind_ != PresentKind::kStaging32)) {
             area = src;
             needAll = true;
         }
@@ -747,13 +779,14 @@ void Presenter::Loop() {
         bool handled = false;
         if (gpuFrame && snap.buf) {
             shownKind_ = PresentKind::kNone;
-            if (IDirect3DSurface9* rt = GpuNewestSurface(snap.buf)) {
+            int times = 1;  // (resolution=: the image so many times its surface's size)
+            if (IDirect3DSurface9* rt = GpuNewestSurface(snap.buf, &times)) {
                 rt->AddRef();  // snap.buf may hold the last reference to it: released after Present
                 heldRt = rt;
                 source = rt;
-                sourceRect = src;
+                sourceRect = {src.left * times, src.top * times, src.right * times, src.bottom * times};
                 keySrc = rt;
-                keyRect = src;
+                keyRect = sourceRect;
                 keyGammaOn = false;  // (before ApplyGammaGpu)
                 if (snap.fmt.pal8) {
                     if (IDirect3DSurface9* q = PaletteFrameGpu(gpu, palFrame_, rt, src, snap.pal)) {
@@ -766,7 +799,7 @@ void Presenter::Loop() {
                 if (gammaOn) {
                     if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
                         source = g;
-                        sourceRect = {0, 0, src.right - src.left, src.bottom - src.top};
+                        sourceRect = {0, 0, sourceRect.right - sourceRect.left, sourceRect.bottom - sourceRect.top};
                     } else if (GammaOnCpu(sw, sh)) {
                         MarkDirty();  // (the CPU applies it from the next frame on)
                     }
@@ -887,14 +920,15 @@ void Presenter::Loop() {
             RECT tg;
             const RECT whole = {0, 0, LONG(bw), LONG(bh)};
             if (!IntersectRect(&tg, &target, &whole)) tg = whole;
-            RECT dst = FitRect(sw, sh, UINT(tg.right - tg.left), UINT(tg.bottom - tg.top));
+            RECT dst = FitRect(sw, sh, UINT(tg.right - tg.left), UINT(tg.bottom - tg.top), modeSource);
             OffsetRect(&dst, tg.left, tg.top);
             // ColorFill rather than Clear: Clear works on the device's render target, which the
             // back buffer needn't be. Only the frame's part (the device's back buffer is larger).
             if (dst.left > 0 || dst.top > 0 || dst.right < LONG(bw) || dst.bottom < LONG(bh))
                 d->ColorFill(bb, &whole, D3DCOLOR_XRGB(0, 0, 0));
             const UINT dw = UINT(dst.right - dst.left), dh = UINT(dst.bottom - dst.top);
-            const bool same = dw == sw && dh == sh;
+            const UINT iw = UINT(sourceRect.right - sourceRect.left), ih = UINT(sourceRect.bottom - sourceRect.top);
+            const bool same = dw == iw && dh == ih;
             IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
             if (same || g_config.filter == 0) {
                 if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_POINT)) &&
@@ -903,11 +937,11 @@ void Presenter::Loop() {
                     const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
                     d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_POINT);
                 }
-            } else if (g_config.filter == 2 && dw > sw && dh > sh && DrawSharp(d, source, sourceRect, bb, dst)) {
+            } else if (g_config.filter == 2 && dw > iw && dh > ih && DrawSharp(d, source, sourceRect, bb, dst)) {
                 // Sharp bilinear: drawn.
-            } else if (g_config.filter == 2 && dw > sw && dh > sh &&
-                       EnsurePrescaled(d, sw * ((std::max(dw, dh * sw / sh) + sw - 1) / sw),
-                                       sh * ((std::max(dw, dh * sw / sh) + sw - 1) / sw))) {
+            } else if (g_config.filter == 2 && dw > iw && dh > ih &&
+                       EnsurePrescaled(d, iw * ((std::max(dw, dh * iw / ih) + iw - 1) / iw),
+                                       ih * ((std::max(dw, dh * iw / ih) + iw - 1) / iw))) {
                 // Without pixel shaders: enlarged with point sampling by the whole factor at
                 // or above the scale (sharp pixels), then linear down to the size: only the
                 // pixel edges blend, as near as StretchRect gets to the shader.
@@ -928,6 +962,8 @@ void Presenter::Loop() {
             bb->Release();
         }
         if (!gpu.DrewSincePresent()) DrawCall(gpu, d);
+        LARGE_INTEGER presentAt;
+        QueryPerformanceCounter(&presentAt);
         const HRESULT hr = gpu.PresentTarget();
         if (heldRt) heldRt->Release();
         gpu.Unlock();
@@ -935,6 +971,8 @@ void Presenter::Loop() {
             LARGE_INTEGER now;
             QueryPerformanceCounter(&now);
             lastPresent_ = now.QuadPart;
+            if (pacedPeriod && pacer_.Presented(presentAt.QuadPart, now.QuadPart, pacedPeriod))
+                DD2D9_LOG("presenter: presents wait for the refresh: one a refresh from here on, paced not to hold the game up");
         }
         active_ = SUCCEEDED(hr);
         if (FAILED(hr)) DD2D9_LOG("Present failed: 0x%08lx", hr);

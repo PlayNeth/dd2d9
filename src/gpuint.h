@@ -115,11 +115,18 @@ struct GpuSurf final : Gpu::Owner {
                                            // a Z buffer's is multisampled; a render target's is the resolved image)
     // antialiasing=N, render targets: the multisampled surface Direct3D draws into, resolved
     // into `surf` before anything reads that; and the CPU's changes on their way into it.
+    // resolution=: `ms` is `k` times as wide and tall as `surf` too (multisampled or not; made by
+    // EnsureLarge once Direct3D draws there), and a Z buffer's `surf` as its targets' `ms`.
+    // Multisampled and larger: `big`, `ms` resolved at its own size (what is shown).
     IDirect3DSurface9* ms = nullptr;
+    IDirect3DSurface9* big = nullptr;
     IDirect3DTexture9* msCopy = nullptr;
+    int k = 1;
     bool msNewer = false;  // `ms` has drawing `surf` lacks
     bool msStale = false;  // `surf` has the CPU's changes `ms` lacks, in msDirty
-    RECT msDirty = {};
+    bool bigStale = false;  // `big` lacks what `ms` has
+    bool drawn3d = false;  // larger: Direct3D's drawing is in the image (not all of it the CPU's since)
+    std::vector<RECT> msDirty;
     IDirect3DSurface9* sysmem = nullptr;   // read-back staging
     // gpureadback=on: a 16-bit target drawn in 32 bits converted to its own
     // layout by the GPU (StretchRect) before it is read back; rb16Failed: it can't be.
@@ -190,10 +197,14 @@ struct GpuSurf final : Gpu::Owner {
     }
     // `surf` got what `ms` lacks over `r` (the CPU's changes, a GPU blit, a 2D draw): copied
     // into `ms` before Direct3D next draws there (CopyToMs).
+    // (In parts where `ms` is larger: only those take `surf`'s pixels, blown up.)
     void MsStale(const RECT& r) {
-        if (!msStale) msDirty = r;
-        else UnionRect(&msDirty, &msDirty, &r);
+        if (!msStale) msDirty.clear();
         msStale = true;
+        for (const RECT& e : msDirty)
+            if (r.left >= e.left && r.top >= e.top && r.right <= e.right && r.bottom <= e.bottom) return;
+        if (!msDirty.empty() && (k == 1 || msDirty.size() >= 1024)) UnionRect(&msDirty.back(), &msDirty.back(), &r);
+        else msDirty.push_back(r);
     }
     void SetPalette(const Surface* s) {
         if (!buf->fmt.pal8) return;
@@ -215,9 +226,12 @@ struct GpuSurf final : Gpu::Owner {
         }
         uploadNext = 0;
         if (ms) ms->Release();
+        if (big) big->Release();
         if (msCopy) msCopy->Release();
-        surf = sysmem = ms = nullptr;
+        surf = sysmem = ms = big = nullptr;
         msCopy = nullptr;
+        k = 1;
+        bigStale = drawn3d = false;
         for (IUnknown** u : {reinterpret_cast<IUnknown**>(&ztex), reinterpret_cast<IUnknown**>(&zres),
                              reinterpret_cast<IUnknown**>(&zrtMs), reinterpret_cast<IUnknown**>(&zrt),
                              reinterpret_cast<IUnknown**>(&zsys), reinterpret_cast<IUnknown**>(&zup),
@@ -272,7 +286,9 @@ D3DMULTISAMPLE_TYPE MsaaType(const Gpu& gpu, IDirect3DDevice9* d);
 D3DFORMAT ReadableDepth(IDirect3DDevice9* d, const Format& z);  // D3DFMT_UNKNOWN: none
 bool ResolvableDepth(IDirect3DDevice9* d);
 void MultisamplingOff(Gpu& gpu, IDirect3DDevice9* d);
-GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth);
+// `k`: a Z buffer's size, as its target's (resolution=); one made at another is made again.
+GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth, int k = 1);
+bool EnsureLarge(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
 void CopyToMs(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
 void Resolve(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
 void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g);
@@ -529,7 +545,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     // state. psSerial moves with each texture stage state and the render states it reads.
     unsigned psSerial = 1, psSerialSeen = 0;
     uint8_t psTexSeen[8] = {};  // each stage's texture's kind (PsKey::Stage::texType's, 2 for any bound)
-    bool psOurVsSeen = false, psDepthSeen = false;
+    bool psOurVsSeen = false, psDepthSeen = false, psOwnSeen = false;
     int psFogWSeen = -2;
     PsKey psLastKey = {};
     IDirect3DPixelShader9* psLast = nullptr;
@@ -538,7 +554,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     // constants; `ourVs` dd2d9's vertex shader draws (texture coordinates as TCI names them,
     // t7 free for the depth where `depthT7`). Returns whether the shader does table fog (the
     // vertex shader is then to write t7).
-    bool UsePs(bool ourVs, bool depthT7);
+    bool UsePs(bool ourVs, bool depthT7, bool ownCoords = false);  // ownCoords: stage s's in t#s
     void ReleasePs();
     // gpups' 8-bit textures (BindTextures): the stages drawn from indices and a palette,
     // their sizes; the palettes D3D9 has at samplers 8 + stage while palEpoch holds.
@@ -592,6 +608,13 @@ struct GpuContext::Impl final : Gpu::Owner {
     // What keeps the game's mapping with the viewport D3D9 has: clip x' = fold[0] x +
     // fold[1] w, clip y' = fold[2] y + fold[3] w. Identity unless the viewport was cut.
     float fold[4] = {1.0f, 0.0f, 1.0f, 0.0f};
+    int k = 1;  // resolution=: the bound target's GpuSurf::k
+    // What moves everything drawn, in pixels of the game's: alternatepixelcenter's half, up and
+    // left; and drawn larger, half of a pixel of the larger image's. The edges of a rectangle on
+    // whole pixels (a HUD, a menu) are then the larger pixels' edges, for multisampling too: it
+    // covers the k x k of each pixel it covered, and samples a texture drawn 1:1 k times evenly
+    // across each texel.
+    float PixelShift() const { return (g_config.pixelCenter ? -0.5f : 0.0f) - (k > 1 ? 0.5f / float(k) : 0.0f); }
     std::unordered_map<DWORD, IDirect3DVertexDeclaration9*> decls;
     DWORD lastFvf = 0xFFFFFFFF;  // Decl's last answer (most draws use the FVF of the one before)
     IDirect3DVertexDeclaration9* lastDecl = nullptr;
@@ -627,6 +650,10 @@ struct GpuContext::Impl final : Gpu::Owner {
         if (litVs) litVs->Release();
         if (tlVs) tlVs->Release();
         litVs = tlVs = nullptr;
+        for (auto& e : litVariants)
+            if (e.second) e.second->Release();  // a failed one is cached as nullptr
+        litVariants.clear();
+        planesSent = 0;
         if (dynIb) dynIb->Release();
         dynIb = nullptr;
         ibCap = ibPos = 0;
@@ -636,6 +663,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     // pos4: transformed vertices' position as POSITION (for tlVs).
     IDirect3DVertexDeclaration9* Decl(DWORD fvf, bool pos4 = false);
     bool BindTargets(bool overwriteColor, bool overwriteZ);
+    void SetViewport9();  // vpSent, in the bound target's pixels (k)
     void SendViewport();  // vp as D3D9 takes it, for the bound target
     void BindTextures();
     // The address modes ClampCutouts sets for these vertices (each stage's U and V).
@@ -646,11 +674,20 @@ struct GpuContext::Impl final : Gpu::Owner {
     bool OverlayPass(bool zEnabled) const;
     void DepthStates(bool zEnabled);
     void Drawn(bool zEnabled, bool flat2d, const RECT& flatRect);
+    void ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const uint8_t* verts, UINT stride, UINT vertexCount,
+                    const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled);
     void IssueDraw(DWORD primType, const void* verts, UINT stride, UINT vertexCount, const WORD* indices,
                    UINT indexCount, UINT primCount, const VbRef* vb);
     // dd2d9's vertex shaders (gpulit.cpp), released with the device.
     IDirect3DVertexShader9* litVs = nullptr;
     IDirect3DVertexShader9* tlVs = nullptr;
+    std::unordered_map<std::string, IDirect3DVertexShader9*> litVariants;  // by LitKey (gpulitx.cpp)
+    IDirect3DVertexShader9* LitVariant(const LitKey& key);  // null: can't be (kept so)
+    // User clip planes: the game's (world space, for the fixed pipeline), and which of D3D9's
+    // hold DrawLit's instead (clip space).
+    float planes[6][4] = {};
+    DWORD planesSent = 0;
+    void GamePlanes();  // the game's again
     void SetVs(const DWORD* code, IDirect3DVertexShader9** vs);
     // The vertex shader bound and its constants, set only where they differ from what this
     // device was last given (gpulit.cpp: only dd2d9's draws set them; QuadPass's passes put

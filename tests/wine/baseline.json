@@ -810,7 +810,7 @@
    "crash": false
   },
   "ddraw4:test_compute_sphere_visibility": {
-   "nfail": 2,
+   "nfail": 0,
    "crash": false
   },
   "ddraw4:test_coop_level_activateapp": {

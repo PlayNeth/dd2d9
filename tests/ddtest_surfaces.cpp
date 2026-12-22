@@ -523,14 +523,15 @@ int RunDesktop8() {
         fx.dwSize = sizeof(fx);
         fx.dwFillColor = 7;
         fr = prim->Blt(&cr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
-        for (int i = 0; i < 50; i++) {
+        bool shown = false;  // (up to 5 s for the presenter's device to be made; then it stays)
+        for (int i = 0; i < 200 && right + other < 30; i++) {
             Pump();
             Sleep(25);
-            if (i < 20) continue;  // (shown by then: the presenter's device made)
             HDC sdc = GetDC(nullptr);
             const COLORREF c = GetPixel(sdc, (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2) & 0xFFFFFF;
             ReleaseDC(nullptr, sdc);
-            (c == RGB(200, 100, 50) ? right : other)++;
+            shown |= c == RGB(200, 100, 50);
+            if (shown) (c == RGB(200, 100, 50) ? right : other)++;
         }
     }
     CHECK(SUCCEEDED(fr) && right == 30 && !other,

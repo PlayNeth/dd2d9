@@ -40,7 +40,7 @@ void GpuContext::Impl::ReleasePs() {
     psLast = nullptr;
 }
 
-bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7) {
+bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
     const auto known = [this] {
         if (psEpoch == g_deviceStateEpoch) return;
         psEpoch = g_deviceStateEpoch;
@@ -59,12 +59,13 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7) {
     // Nothing it reads changed since the last draw: the same shader, constants, FOGENABLE
     // (most draws; d3d7-states' 3000 a frame change only textures and blend states).
     // (An 8-bit texture's filter and size: sampler states and the texture, not in psSerial.)
-    const bool same = !anyPal && psSerialSeen == psSerial && psOurVsSeen == ourVs && psDepthSeen == depthT7 && psFogWSeen == fogWSet &&
+    const bool same = !anyPal && psSerialSeen == psSerial && psOurVsSeen == ourVs && psDepthSeen == depthT7 &&
+                      psOwnSeen == ownCoords && psFogWSeen == fogWSet &&
                       !memcmp(psTexSeen, kinds, sizeof kinds) && psBound == psLast && fogOffSent == psLastFog;
     if (same) return psLastFog;
     const bool constsStale = psSerialSeen != psSerial || anyPal;
     psSerialSeen = psSerial;
-    psOurVsSeen = ourVs, psDepthSeen = depthT7, psFogWSeen = fogWSet;
+    psOurVsSeen = ourVs, psDepthSeen = depthT7, psOwnSeen = ownCoords, psFogWSeen = fogWSet;
     memcpy(psTexSeen, kinds, sizeof kinds);
     IDirect3DPixelShader9* ps = nullptr;
     bool fogHere = false;
@@ -93,9 +94,9 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7) {
             st.alphaOp = uint8_t(aop), st.alphaArg1 = uint8_t(aa1), st.alphaArg2 = uint8_t(aa2);
             if (hasTex && st.UsesTexture()) {
                 st.texType = kinds[s];  // (Direct3D 7 has no volume textures)
-                // The coordinates: dd2d9's vertex shaders as TEXCOORDINDEX names them (lit.vsa
-                // only with each stage its own); the fixed pipeline's into the stage's own t#.
-                st.coord = uint8_t(ourVs ? (t[D3DTSS_TEXCOORDINDEX] & 7) : s);
+                // The coordinates: dd2d9's vertex shaders as TEXCOORDINDEX names them (a
+                // variant of lit.vsa: each stage its own); the fixed pipeline's into the stage's own t#.
+                st.coord = uint8_t(ourVs && !ownCoords ? (t[D3DTSS_TEXCOORDINDEX] & 7) : s);
                 if (palStage[s]) {  // the game's filtering (texfilter=linear's too, as BindTextures would)
                     const auto smooth = [](DWORD f) { return f == D3DTEXF_LINEAR || f == D3DTEXF_ANISOTROPIC; };
                     const bool linear = smooth(minFilter[s]) || smooth(magFilter[s]) || (g_config.texLinear && !cutoutStage[s]);

@@ -4,8 +4,35 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 
 namespace dd2d9 {
+
+// The desktop's size, the one it has without the game's mode; false: not known.
+static bool DesktopSize(DWORD* w, DWORD* h) {
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_REGISTRY_SETTINGS, &dm)) return false;
+    *w = dm.dmPelsWidth, *h = dm.dmPelsHeight;
+    return true;
+}
+
+bool DesktopIs(DWORD w, DWORD h) {
+    DWORD dw, dh;
+    return DesktopSize(&dw, &dh) && dw == w && dh == h;
+}
+
+int DrawScaleOf(DWORD w, DWORD h) {
+    if (g_config.scale > 0 || !w || !h) return std::max(g_config.scale, 1);
+    double tw = g_config.scaleW, th = g_config.scaleH;
+    if (!g_config.scaleW) {
+        DWORD dw, dh;
+        if (!DesktopSize(&dw, &dh)) return 1;
+        tw = dw, th = dh;
+    }
+    const double times = std::min(tw / w, th / h);
+    return std::clamp(int(std::ceil(times - 0.01)), 1, kMaxScale);
+}
 
 HWND DDraw::PresentWindow() const {
     if (deviceWnd_ && IsWindowVisible(deviceWnd_)) return deviceWnd_;  // (see UpdateDeviceWindow)
@@ -55,7 +82,7 @@ bool DDraw::ImageOnScreen(RECT* image, SIZE* mode) const {
         !IsWindow(hwnd_) || IsIconic(hwnd_))
         return false;
     const RECT t = PresentTarget(hwnd_);
-    RECT r = presenter_->FitRect(modeW_, modeH_, UINT(t.right - t.left), UINT(t.bottom - t.top));
+    RECT r = Presenter::FitRect(modeW_, modeH_, UINT(t.right - t.left), UINT(t.bottom - t.top), true);
     OffsetRect(&r, t.left, t.top);
     MapWindowPoints(hwnd_, nullptr, reinterpret_cast<POINT*>(&r), 2);
     // 1:1 (the window the mode's size at 0,0: a game sizing it back, before CheckCover covers

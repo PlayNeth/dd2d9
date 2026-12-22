@@ -140,7 +140,7 @@ void GpuContext::SetTransform(DWORD type, const float* m16) {
     if (type == D3DTS_PROJECTION) {
         memcpy(&p_->proj, m16, sizeof(p_->proj));
         p_->psSerial++;  // (table fog's depth: UsePs)
-        p_->projDirty = g_config.pixelCenter || p_->fold[0] != 1.0f || p_->fold[1] != 0.0f || p_->fold[2] != 1.0f ||
+        p_->projDirty = p_->PixelShift() != 0.0f || p_->fold[0] != 1.0f || p_->fold[1] != 0.0f || p_->fold[2] != 1.0f ||
                         p_->fold[3] != 0.0f;
         SetWProj(m16);
     }
@@ -197,7 +197,7 @@ void GpuContext::SetFogProjection(const float* m16) {
 
 void GpuContext::SetViewport(DWORD x, DWORD y, DWORD w, DWORD h, float minZ, float maxZ) {
     p_->vp = {x, y, w, h, minZ, maxZ};
-    if (g_config.pixelCenter) p_->projDirty = true;
+    if (p_->PixelShift() != 0.0f) p_->projDirty = true;
     p_->vpDirty = true;  // sent with the targets (BindTargets), which it is checked against
 }
 
@@ -214,6 +214,9 @@ void GpuContext::LightEnable(DWORD i, bool on) {
 }
 
 void GpuContext::SetClipPlane(DWORD i, const float* plane) {
+    if (i >= 6) return;
+    memcpy(p_->planes[i], plane, sizeof p_->planes[i]);
+    p_->planesSent &= ~(1u << i);
     if (p_->dev) p_->dev->SetClipPlane(i, plane);
 }
 
@@ -240,6 +243,12 @@ bool GpuContext::Impl::CoversTarget() const {
 // mapping and the target's edges cut what fell outside. So D3D9 gets the part within the
 // target, and the projection (Draw) maps onto it as the game's viewport would: the same
 // pixels. The Z range is only clamped.
+void GpuContext::Impl::SetViewport9() {
+    const DWORD n = DWORD(k);
+    const D3DVIEWPORT9 v = {vpSent.X * n, vpSent.Y * n, vpSent.Width * n, vpSent.Height * n, vpSent.MinZ, vpSent.MaxZ};
+    dev->SetViewport(&v);
+}
+
 void GpuContext::Impl::SendViewport() {
     const int64_t w = rt->buf->w, h = rt->buf->h;
     const int64_t x0 = std::min<int64_t>(vp.X, w - 1), y0 = std::min<int64_t>(vp.Y, h - 1);
@@ -266,7 +275,7 @@ void GpuContext::Impl::SendViewport() {
         memcpy(fold, f, sizeof(f));
         projDirty = true;
     }
-    dev->SetViewport(&vpSent);
+    SetViewport9();
     vpDirty = false;
 }
 
@@ -278,6 +287,7 @@ bool GpuContext::Impl::BindTargets(bool overwriteColor, bool overwriteZ) {
     if (!r) return false;
     rt->buf->softDrawn = software;
     rt->buf->gpu2d = false;  // (Direct3D's from here: its unused bits as a device leaves them)
+    if (g_config.scale != 1 && !EnsureLarge(gpu, dev, r)) return false;
     r->SetPalette(rt);
     if (rt->buf->gpuStale) {
         if (overwriteColor) rt->buf->gpuStale = false;
@@ -296,9 +306,19 @@ bool GpuContext::Impl::BindTargets(bool overwriteColor, bool overwriteZ) {
         dev->SetRenderTarget(0, target);
         boundRt = target;
         vpDirty = true;  // D3D9 resets it to the whole target; Direct3D 7 keeps its own
+        if (g_config.scale != 1) {  // (a point: the pixel it was)
+            const float size = float(r->k);
+            DWORD bits;
+            memcpy(&bits, &size, 4);
+            dev->SetRenderState(D3DRS_POINTSIZE, bits);
+        }
+    }
+    if (k != r->k) {
+        k = r->k;
+        vpDirty = projDirty = true;
     }
     if (vpDirty) SendViewport();
-    GpuSurf* zs = z ? EnsureSurf(gpu, dev, z->buf, true) : nullptr;
+    GpuSurf* zs = z ? EnsureSurf(gpu, dev, z->buf, true, k) : nullptr;
     if (zs && z->buf->gpuStale) {  // DirectDraw wrote into a writable Z buffer
         if (overwriteZ) z->buf->gpuStale = false;
         else UploadSurf(gpu, dev, zs);
@@ -313,19 +333,18 @@ bool GpuContext::Impl::BindTargets(bool overwriteColor, bool overwriteZ) {
     if (zs && !single && !zs->fills.empty()) {  // (with `surf`: at the next 3D draw)
         if (!overwriteZ) {
             // Clear works inside the viewport only: the whole surface's for the fills.
-            D3DVIEWPORT9 whole = {0, 0, DWORD(z->buf->w), DWORD(z->buf->h), 0.0f, 1.0f};
-            if (DWORD(rt->buf->w) < whole.Width) whole.Width = rt->buf->w;
-            if (DWORD(rt->buf->h) < whole.Height) whole.Height = rt->buf->h;
+            const LONG w = std::min(rt->buf->w, z->buf->w), h = std::min(rt->buf->h, z->buf->h);
+            const D3DVIEWPORT9 whole = {0, 0, DWORD(w * k), DWORD(h * k), 0.0f, 1.0f};
             dev->SetViewport(&whole);
             for (const GpuSurf::Fill& f : zs->fills) {
-                D3DRECT rect = {f.r.left, f.r.top, f.r.right, f.r.bottom};
+                D3DRECT rect = {f.r.left * k, f.r.top * k, f.r.right * k, f.r.bottom * k};
                 // (A fill of the whole buffer starts emulated W buffering's scale again, as Clear: a new
                 // Z buffer's first one here, the game's in GpuDepthFill too.)
-                if (f.r.left <= 0 && f.r.top <= 0 && f.r.right >= LONG(whole.Width) && f.r.bottom >= LONG(whole.Height))
+                if (f.r.left <= 0 && f.r.top <= 0 && f.r.right >= w && f.r.bottom >= h)
                     zs->WStart();
                 dev->Clear(1, &rect, D3DCLEAR_ZBUFFER | ((zs->fmt == D3DFMT_D24S8 || zs->fmt == kIntz) ? D3DCLEAR_STENCIL : 0), 0, f.z, 0);
             }
-            dev->SetViewport(&vpSent);
+            SetViewport9();
         }
         zs->fills.clear();
     }
@@ -615,7 +634,15 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
                 if (IntersectRect(&r, n ? &rects[i] : &view, &all)) p.z->buf->MaskFill(r, keep, bits);
         }
     }
-    p.dev->Clear(n, reinterpret_cast<const D3DRECT*>(rects), flags, color, z, stencil);
+    if (p.k > 1 && n) {
+        std::vector<D3DRECT> larger;
+        larger.reserve(n);
+        for (DWORD i = 0; i < n; i++)
+            larger.push_back({rects[i].left * p.k, rects[i].top * p.k, rects[i].right * p.k, rects[i].bottom * p.k});
+        p.dev->Clear(n, larger.data(), flags, color, z, stencil);
+    } else {
+        p.dev->Clear(n, reinterpret_cast<const D3DRECT*>(rects), flags, color, z, stencil);
+    }
     // Emulated W buffering's scale starts again with each whole depth clear (a frame): one
     // stray near vertex shrinks it for that frame only, not for good.
     if ((flags & D3DCLEAR_ZBUFFER) && whole && p.z && p.z->buf->gpu) p.z->buf->gpu->WStart();
@@ -623,6 +650,7 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
     if (flags & D3DCLEAR_TARGET) {
         p.rt->buf->cpuStale = true;
         p.rt->buf->gpu->msNewer = p.rt->buf->gpu->ms != nullptr;
+        p.rt->buf->gpu->drawn3d = p.k > 1;
         p.rt->buf->gpu->serial = ++g_drawSerial;
         p.rt->buf->gpuStale = false;
     }

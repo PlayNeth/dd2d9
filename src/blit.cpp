@@ -192,6 +192,7 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     const DWORD kPlain = DDBLT_WAIT | DDBLT_ASYNC | DDBLT_DONOTWAIT | DDBLT_ROP;
     if (sb && src != this && sb != buf && !(flags & ~kPlain) && GpuBlt(this, d, src, s, clips)) {
         MarkClipsDirty(this, clips);
+        if (isPrimary) RunWhenUnlocked([](void* g) { static_cast<Gpu*>(g)->KeepUp(); }, &dd->GetGpu());
         return DD_OK;
     }
     // A plain or source-keyed copy onto a render target whose newest pixels are on the GPU

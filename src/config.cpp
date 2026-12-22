@@ -205,6 +205,41 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         else if (v == "fill" || v == "1") g_config.stretch = 1;
         else if (v == "integer" || v == "2") g_config.stretch = 2;
         else ok = false;
+    } else if (key == "aspect") {
+        // game (square pixels), or a shape as 4:3 (or 4/3), from 1:4 to 4:1.
+        if (int off; v == "game" || v == "auto" || (ParseBool(v, &off) && !off)) {
+            g_config.aspectW = g_config.aspectH = 0;
+        } else {
+            char* end = nullptr;
+            const long w = strtol(v.c_str(), &end, 10);
+            long h = 0;
+            if (end != v.c_str() && (*end == ':' || *end == '/')) {
+                const char* const hs = end + 1;
+                h = strtol(hs, &end, 10);
+                if (end == hs || *end) h = 0;
+            }
+            if (w < 1 || h < 1 || w > 10000 || h > 10000 || w > 4 * h || h > 4 * w) ok = false;
+            else g_config.aspectW = int(w), g_config.aspectH = int(h);
+        }
+    } else if (key == "resolution" || key == "scale") {
+        // game, desktop, a factor (2, 2x) or a size to reach (1920x1080).
+        char* end = nullptr;
+        const long n = strtol(v.c_str(), &end, 10);
+        if (int off; v == "game" || (key == "resolution" && ParseBool(v, &off) && !off)) {
+            g_config.scale = 1;
+        } else if (v == "desktop") {
+            g_config.scale = -1, g_config.scaleW = g_config.scaleH = 0;
+        } else if (end == v.c_str()) {
+            ok = false;
+        } else if (!*end || !strcmp(end, "x")) {
+            if (n >= 1 && n <= kMaxScale) g_config.scale = int(n);
+            else ok = false;
+        } else {
+            const char* const hs = end + 1;
+            const long h = *end == 'x' || *end == '*' ? strtol(hs, &end, 10) : 0;
+            if (h < 1 || *end || n < 1 || n > 16384 || h > 16384) ok = false;
+            else g_config.scale = -1, g_config.scaleW = int(n), g_config.scaleH = int(h);
+        }
     } else if (key == "filter") {
         if (v == "point" || v == "nearest" || v == "0") g_config.filter = 0;
         else if (v == "linear" || v == "bilinear" || v == "1") g_config.filter = 1;

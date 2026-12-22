@@ -362,11 +362,9 @@ struct Lighter {
         const Color ms = source(D3DRENDERSTATE_SPECULARMATERIALSOURCE, m.dcvSpecular);
         const Color me = source(D3DRENDERSTATE_EMISSIVEMATERIALSOURCE, m.dcvEmissive);
         // Blended: the matrices' normals weighted, the sum as it comes (test_lighting: weights
-        // 0.2 and 0.8 of normals at right angles light 0.8).
-        auto xn = [&](const D3DMATRIX& nm) {
-            const Vec3 t = XformDir({n[0], n[1], n[2]}, nm);
-            return normalize ? Norm(t) : t;
-        };
+        // 0.2 and 0.8 of normals at right angles light 0.8), normalized as one normal is (each
+        // light's function does it, V §9; D3D9 too).
+        auto xn = [&](const D3DMATRIX& nm) { return XformDir({n[0], n[1], n[2]}, nm); };
         Vec3 N = {0, 0, 0};
         if (n && !blend) {
             N = xn(nms[0]);
@@ -379,6 +377,7 @@ struct Lighter {
                 N = {N.x + t.x * w, N.y + t.y * w, N.z + t.z * w};
             }
         }
+        if (n && normalize) N = Norm(N);
         Color d = {ambient.r * ma.r + me.r, ambient.g * ma.g + me.g, ambient.b * ma.b + me.b, md.a};
         Color s = {0, 0, 0, 0};
         for (const L& l : lights) {
@@ -506,20 +505,35 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
 
 // gpulights=on: a draw of a device with more lights enabled than D3D9 lights at once, lit
 // by the lighting vertex shader (gpulit.cpp) with Lighter's model, every enabled light; and
-// with gpups, any untransformed draw with table fog (lit or not). Only
-// where the shader does all D3D9's fixed pipeline would have: no vertex blending, no user
-// clip planes, texture coordinates passed through (each stage in use its own set, no
-// generated or transformed ones).
+// with gpups, any untransformed draw with table fog (lit or not). Vertex blending, and
+// texture coordinates generated or transformed, by a variant of the shader (gpulitx.cpp).
+// False: more lights or instructions than the shader takes, or stages the fixed pixel
+// pipeline can't be given coordinates for; drawn the usual way.
 bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
                        UINT prims, const GpuContext::VbRef* vbRef) {
-    if (blendSent_ || rs_[D3DRENDERSTATE_CLIPPLANEENABLE]) return false;
     // (The stages up to the first disabled one: those D3D9 draws with. Direct3D 7's default
     // index is 0 at every stage; with gpups the shader routes each stage to its set.)
+    LitKey key;
+    memset(&key, 0, sizeof key);  // (compared as bytes)
+    float texture[32][4];
+    bool made = false, transformed = false;
+    const DWORD sets = std::min<DWORD>((fvf >> 8) & 0xF, 8);
     for (DWORD s = 0; s < 8 && tss_[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
-        const DWORD tci = tss_[s][D3DTSS_TEXCOORDINDEX];
-        if ((tci & ~7u) != 0 || tss_[s][D3DTSS_TEXTURETRANSFORMFLAGS] != D3DTTFF_DISABLE) return false;
+        const DWORD tci = tss_[s][D3DTSS_TEXCOORDINDEX], set = tci & 7, gen = tci >> 16;
         if (tci != s && !g_config.gpuPs) return false;
+        key.stages = uint8_t(s + 1);
+        if (gen > 3) return false;  // (past D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR)
+        key.source[s] = uint8_t(gen ? LitKey::kNormal + gen - 1 : set);
+        static const uint8_t kSize[4] = {2, 3, 4, 1};  // (D3DFVF_TEXCOORDSIZEn)
+        key.size[s] = !gen && set < sets ? kSize[(fvf >> (16 + 2 * set)) & 3] : 4;
+        key.transform[s] = (tss_[s][D3DTSS_TEXTURETRANSFORMFLAGS] & 0xFF) != D3DTTFF_DISABLE;
+        memcpy(texture[s * 4], &texm_[s]._11, sizeof(D3DMATRIX));
+        transformed |= key.transform[s] != 0;
+        made |= gen || key.transform[s];
     }
+    key.blend = uint8_t(blendSent_);
+    key.normalize = rs_[D3DRENDERSTATE_NORMALIZENORMALS] == TRUE;
+    const bool variant = made || key.blend;
     const Layout in(fvf);
     D3DMATRIX wv, wvp;
     MatMul(&wv, world_, view_);
@@ -528,11 +542,31 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     GpuContext::LitParams lp = {};
     memcpy(lp.toClip, &wvp._11, sizeof lp.toClip);
     lp.rectFromVp = true;
+    float worlds[16][4], normals[12][4];
+    if (variant) {
+        lp.variant = &key;
+        if (transformed) lp.texture = texture;
+    }
+    if (key.blend) {  // (the blended point is the world's: the view and projection only)
+        D3DMATRIX vp, m;
+        MatMul(&vp, view_, proj_);
+        memcpy(lp.toClip, &vp._11, sizeof lp.toClip);
+        const D3DMATRIX* const w[4] = {&world_, &world1_, &world2_, &world3_};
+        for (DWORD k = 0; k <= key.blend; k++) {
+            memcpy(worlds[k * 4], &w[k]->_11, sizeof(D3DMATRIX));
+            MatMul(&m, *w[k], view_);
+            m = NormalMatrix(m);
+            memcpy(normals[k * 3], &m._11, sizeof(float) * 12);
+        }
+        lp.worlds = worlds, lp.normals = normals;
+    }
+    lp.planes = rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F;
+    if (lp.planes && !ClipSpacePlanes(lp.plane)) return false;
     auto set = [&](int reg, float a, float b, float c, float e) {
         float* f = lp.c[reg - 4];
         f[0] = a, f[1] = b, f[2] = c, f[3] = e;
     };
-    const float(*Wv)[4] = reinterpret_cast<const float(*)[4]>(&wv._11);
+    const float(*Wv)[4] = reinterpret_cast<const float(*)[4]>(key.blend ? &view_._11 : &wv._11);
     const float(*Nm)[4] = reinterpret_cast<const float(*)[4]>(&nmat._11);
     for (int r = 0; r < 4; r++) set(4 + r, Wv[r][0], Wv[r][1], Wv[r][2], Wv[r][3]);
     for (int r = 0; r < 3; r++) set(8 + r, Nm[r][0], Nm[r][1], Nm[r][2], 0);
@@ -568,7 +602,7 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     const bool fog = rs_[28] == TRUE && rs_[35] == D3DFOG_NONE && mode != D3DFOG_NONE && mode != 0xFFFFFFFF;
     BOOL* b = lp.b;
     b[0] = rs_[D3DRENDERSTATE_LIGHTING] == TRUE, b[1] = rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE, b[2] = FALSE;
-    b[3] = rs_[D3DRENDERSTATE_NORMALIZENORMALS] == TRUE, b[4] = rs_[D3DRENDERSTATE_LOCALVIEWER] == TRUE;
+    b[3] = key.normalize, b[4] = rs_[D3DRENDERSTATE_LOCALVIEWER] == TRUE;
     b[5] = fog, b[6] = mode == D3DFOG_LINEAR, b[7] = mode == D3DFOG_EXP, b[8] = mode == D3DFOG_EXP2;
     b[9] = rs_[D3DRENDERSTATE_RANGEFOGENABLE] == TRUE, b[10] = in.diffuse >= 0, b[11] = in.specular >= 0;
     b[12] = TRUE, b[13] = FALSE;  // (specular alpha: the material's, Lighter; b13 any spot light, below)
@@ -576,7 +610,7 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     UINT nl = 0;
     for (const Light& s : lights_) {
         if (!s.set || !s.enabled) continue;
-        if (nl == kLitMaxLights) return false;
+        if (nl == (variant ? kLitVariantLights : kLitMaxLights)) return false;
         const D3DLIGHT7& l = s.l;
         const Vec3 pos = XformPoint({l.dvPosition.x, l.dvPosition.y, l.dvPosition.z}, view_);
         const Vec3 dir = Norm(XformDir({l.dvDirection.x, l.dvDirection.y, l.dvDirection.z}, view_));

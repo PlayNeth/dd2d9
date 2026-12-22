@@ -195,7 +195,13 @@ void LogInit() {
         for (int i = 0; g_config.modes == 2 && i < g_config.modeCount; i++)
             modes += (i ? "," : "") + std::to_string(g_config.modeList[i][0]) + "x" + std::to_string(g_config.modeList[i][1]);
         static const char* const kInput[] = {"off", "all", "controllers", "keyboardmouse"};
-        Log(1, "settings: modes=%s inputdevices=%s", modes.c_str(), kInput[g_config.inputDevices + 1]);
+        const std::string aspect =
+            g_config.aspectW ? std::to_string(g_config.aspectW) + ":" + std::to_string(g_config.aspectH) : "game";
+        const std::string res = g_config.scale > 0 ? (g_config.scale == 1 ? "game" : std::to_string(g_config.scale) + "x")
+                                : g_config.scaleW ? std::to_string(g_config.scaleW) + "x" + std::to_string(g_config.scaleH)
+                                                  : "desktop";
+        Log(1, "settings: modes=%s inputdevices=%s aspect=%s resolution=%s", modes.c_str(), kInput[g_config.inputDevices + 1],
+            aspect.c_str(), res.c_str());
     }
     if (g_config.drawTrace) Log(1, "settings: drawtrace=on (a frame's Direct3D draws logged every 600 scenes: a large log)");
     if (LoadedBehindWrapper()) Log(1, "loaded behind a wrapper (as %s)", Utf8(BaseName(g_dllPath)).c_str());

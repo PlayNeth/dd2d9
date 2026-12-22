@@ -749,7 +749,16 @@ void DDraw::ApplyWindow() {
     const bool mayChange = !(coop_ & DDSCL_NOWINDOWCHANGES);
     // Saved before the mode switch, which may move or clamp the window.
     if (mayChange || display == kDisplayBorderless) SaveWindow();
-    if (modeSet_ && display == kDisplaySwitch && !SwitchMode()) {
+    // aspect=: a mode of another shape is dd2d9's to scale; switched to, the monitor or the
+    // driver would show it in a shape of theirs.
+    // (resolution= too: the monitor has to have more pixels than the mode to show them.)
+    const bool shaped = AspectDiffers(modeW_, modeH_), larger = DrawScaleOf(modeW_, modeH_) > 1 && !DesktopIs(modeW_, modeH_);
+    if (modeSet_ && display == kDisplaySwitch && (shaped || larger)) {
+        DD2D9_LOG("display mode %lux%lu not switched to (%s=): a borderless scaled window", modeW_, modeH_,
+                  shaped ? "aspect" : "resolution");
+        display = kDisplayBorderless;
+        if (!mayChange) SaveWindow();
+    } else if (modeSet_ && display == kDisplaySwitch && !SwitchMode()) {
         DD2D9_LOG("display mode %lux%lu not available, using a borderless scaled window", modeW_, modeH_);
         display = kDisplayBorderless;
         if (!mayChange) SaveWindow();  // (borderless covers it after all)
@@ -785,16 +794,23 @@ void DDraw::ApplyWindow() {
         RECT frame = {0, 0, 0, 0};
         AdjustWindowRectForDpi(&frame, DWORD(style), menu, DWORD(exStyle), dpi);
         double scale = dpi / 96.0;
+        // (aspect=: the mode's size made that shape, the side it falls short on longer.)
+        double baseW = modeW_, baseH = modeH_;
+        if (AspectDiffers(modeW_, modeH_)) {
+            const double shape = double(g_config.aspectW) / g_config.aspectH;
+            if (baseH * shape > baseW) baseW = baseH * shape;
+            else baseH = baseW / shape;
+        }
         if (scale > 1.0) {
-            const double fitW = double(wa.right - wa.left - (frame.right - frame.left)) / modeW_;
-            const double fitH = double(wa.bottom - wa.top - (frame.bottom - frame.top)) / modeH_;
+            const double fitW = double(wa.right - wa.left - (frame.right - frame.left)) / baseW;
+            const double fitH = double(wa.bottom - wa.top - (frame.bottom - frame.top)) / baseH;
             scale = std::max(1.0, std::min(scale, std::min(fitW, fitH)));
         }
-        RECT r = {0, 0, LONG(modeW_ * scale + 0.5), LONG(modeH_ * scale + 0.5)};
+        RECT r = {0, 0, LONG(baseW * scale + 0.5), LONG(baseH * scale + 0.5)};
         AdjustWindowRectForDpi(&r, DWORD(style), menu, DWORD(exStyle), dpi);
         if (scale != 1.0)
-            DD2D9_LOG("window mode at %u DPI: the client area %ldx%ld (%d%%)", dpi, LONG(modeW_ * scale + 0.5),
-                      LONG(modeH_ * scale + 0.5), int(scale * 100 + 0.5));
+            DD2D9_LOG("window mode at %u DPI: the client area %ldx%ld (%d%%)", dpi, LONG(baseW * scale + 0.5),
+                      LONG(baseH * scale + 0.5), int(scale * 100 + 0.5));
         int w = r.right - r.left, h = r.bottom - r.top;
         int x = std::max<int>(wa.left, wa.left + ((wa.right - wa.left) - w) / 2);
         int y = std::max<int>(wa.top, wa.top + ((wa.bottom - wa.top) - h) / 2);

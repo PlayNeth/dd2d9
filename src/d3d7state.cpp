@@ -25,6 +25,7 @@ Device7::Device7(Direct3D7* d3d, DevKind kind, Surface* rt, Surface* z, Palette*
     : d3d_(d3d), dd_(d3d->dd_), kind_(kind), rt_(rt), z_(z), pal_(pal), ctx_(d3d->dd_->GetGpu()) {
     caps_ = kind == kRGB ? RgbDesc() : HalDesc(kind == kTnLHAL);
     ctx_.SetSoftware(kind == kRGB);
+    GpuTargetSize(dd_->GetGpu(), rt->W(), rt->H());
     // References (D §Reference counting): the render target's v7 interface, the Z buffer's v1,
     // the palette, the DirectDraw interface.
     rt_->AddRef(Surface::kRefV7);

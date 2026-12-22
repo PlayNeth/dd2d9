@@ -6,6 +6,9 @@
 //   ddbench window [seconds]
 //                           windowed primary: small Blts to the primary (a cursor / HUD
 //                           pattern), to see how much the presenter converts
+//   ddbench compose <w> <h> [seconds]
+//                           a windowed game's loop: a frame composed in an offscreen surface
+//                           (background, 500 colour-keyed sprites), Blt to the window
 //   ddbench hud <w> <h> <bpp> [seconds]
 //                           a Direct3D 7 game's frame in a flip chain (clear, a triangle)
 //                           with colour-keyed BltFast sprites over it, as a HUD or cursor
@@ -386,6 +389,61 @@ static int RunWindow(double seconds) {
     return 0;
 }
 
+static int RunCompose(int w, int h, double seconds) {
+    HWND hwnd = MakeWindow(false, w + 40, h + 60);
+    IDirectDraw7* dd = nullptr;
+    if (FAILED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) return 1;
+    dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS;
+    d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    IDirectDrawSurface7* primary = nullptr;
+    if (FAILED(dd->CreateSurface(&d, &primary, nullptr))) return 1;
+    IDirectDrawClipper* clip = nullptr;
+    dd->CreateClipper(0, &clip, nullptr);
+    clip->SetHWnd(0, hwnd);
+    primary->SetClipper(clip);
+    IDirectDrawSurface7* frame = Offscreen(dd, w, h, 0);
+    IDirectDrawSurface7* bg = Offscreen(dd, w, h, 0);
+    IDirectDrawSurface7* sheet = Offscreen(dd, 256, 256, 0);
+    Paint(bg, false);
+    Paint(sheet, true);
+    SetKey0(sheet);
+    std::vector<double> frames;
+    const double start = Now();
+    for (int f = 0; Now() - start < seconds; f++) {
+        Pump();
+        const double t0 = Now();
+        frame->BltFast(0, 0, bg, nullptr, DDBLTFAST_NOCOLORKEY | DDBLTFAST_WAIT);
+        for (int i = 0; i < 500; i++) {
+            const int cell = (i + f) % 64;
+            RECT r = {LONG(cell % 8 * 32), LONG(cell / 8 * 32), LONG(cell % 8 * 32 + 32), LONG(cell / 8 * 32 + 32)};
+            frame->BltFast(DWORD((i * 37 + f * 3) % (w - 32)), DWORD((i * 53 + f) % (h - 32)), sheet, &r,
+                           DDBLTFAST_SRCCOLORKEY | DDBLTFAST_WAIT);
+        }
+        POINT o = {0, 0};
+        ClientToScreen(hwnd, &o);
+        RECT to = {o.x, o.y, o.x + w, o.y + h};
+        primary->Blt(&to, frame, nullptr, DDBLT_WAIT, nullptr);
+        frames.push_back(Now() - t0);
+    }
+    if (frames.empty()) return 1;
+    const double total = Now() - start;
+    std::sort(frames.begin(), frames.end());
+    fprintf(g_out, "compose %dx%d in a window, 500 sprites: %.1f fps, frame p50 %.2f ms p99 %.2f ms\n", w, h, frames.size() / total,
+            frames[frames.size() / 2] * 1e3, frames[frames.size() * 99 / 100] * 1e3);
+    fflush(g_out);
+    sheet->Release();
+    bg->Release();
+    frame->Release();
+    clip->Release();
+    primary->Release();
+    dd->Release();
+    DestroyWindow(hwnd);
+    return 0;
+}
+
 static int RunZLock(int w, int h) {
     IDirectDraw7* dd = nullptr;
     if (FAILED(DirectDrawCreateEx(nullptr, reinterpret_cast<void**>(&dd), IID_IDirectDraw7, nullptr))) return 1;
@@ -569,6 +627,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
         sscanf(cmd, "%*s %lf", &seconds);
         fprintf(g_out, "== ddbench window\n");
         r = RunWindow(seconds);
+    } else if (!strcmp(mode, "compose")) {
+        sscanf(cmd, "%*s %d %d %lf", &w, &h, &seconds);
+        fprintf(g_out, "== ddbench compose\n");
+        r = RunCompose(w, h, seconds);
     } else if (!strcmp(mode, "hud")) {
         sscanf(cmd, "%*s %d %d %d %lf", &w, &h, &bpp, &seconds);
         fprintf(g_out, "== ddbench hud\n");

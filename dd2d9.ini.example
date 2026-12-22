@@ -40,6 +40,23 @@ dpiaware=on
 ;   aspect (default), fill, integer
 stretch=aspect
 
+; The shape a fullscreen game's screen is shown in:
+;   game (default) - as its mode's size has it, with square pixels
+;   4:3, 16:10 ... - that shape whatever the mode: 320x200, 640x400 and 1280x1024 filled a
+;                    4:3 monitor. Modes of another shape aren't switched to but scaled in a
+;                    borderless window. stretch=fill still fills the screen.
+aspect=game
+
+; Direct3D 3-7 drawn at more pixels than the game's resolution has:
+;   game (default)
+;   2x, 3x ... 8x  - so many times as wide and tall
+;   1920x1080 ...  - the fewest whole times that reach this size
+;   desktop        - the fewest that reach the desktop's
+; The game doesn't notice: it sets its own modes, and its 2D, text and locks keep their
+; places and sizes in the larger picture. Its modes aren't switched to but scaled in a
+; borderless window. Costs video memory and fill rate; antialiasing works on top of it.
+resolution=game
+
 ; Scaling filter:
 ;   sharp  - (default, also bilinear-sharp) each pixel a flat block, blended with its
 ;            neighbour only over one screen pixel at the edge; crisp and even at any scale
@@ -231,7 +248,7 @@ inputdevices=all
 ;               textures looked up from their palette (a palette change sends 1 KB)
 ;   gpu2d       DirectDraw's Blts and colour fills drawn on the GPU: over a 3D frame (no read
 ;               back of it), and into flip chains kept there unless the game keeps reading
-;               them back
+;               them back.
 ; Turn one off if a game looks or runs wrong with it.
 gpumesh=on
 gpuexec=on

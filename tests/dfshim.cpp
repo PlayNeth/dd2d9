@@ -12,7 +12,9 @@
 // D3DRS_CLIPPING says, as DXVK does on most Vulkan drivers (Wine's own Direct3D, and DXVK on
 // Mesa's lavapipe, clamp it): a draw of transformed vertices (POSITIONT) with a depth outside
 // that range isn't drawn at all here, a cruder cut than the GPU's that no check can miss.
-// dfshim.txt says how many.
+// dfshim.txt says how many; "fifo", presents that queue for the refresh (60 a second, one
+// waiting its turn at most) whatever the interval asked for, as DXVK's do on a display whose
+// Vulkan driver has no immediate mode.
 //
 // It also loses devices, as Windows does at a mode change or Alt+Tab and Wine never does:
 // DfshimLose(1) makes every device lost (TestCooperativeLevel and Present answer
@@ -42,7 +44,7 @@ constexpr int kDeviceGetDeviceCaps = 7, kCreatePixelShader = 106;
 constexpr int kDrawPrimitiveUP = 83, kDrawIndexedPrimitiveUP = 84, kSetVertexDeclaration = 87;
 constexpr int kRelease = 2, kTestCooperativeLevel = 3, kCreateAdditionalSwapChain = 13, kReset = 16, kPresent = 17;
 constexpr int kSwapChainPresent = 3;
-bool g_noDepth, g_noShaders, g_clip;  // DFSHIM
+bool g_noDepth, g_noShaders, g_clip, g_fifo;  // DFSHIM
 
 using CheckFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT);
 using CreateDeviceFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*,
@@ -175,11 +177,36 @@ HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
     return hr;
 }
 
+// fifo: each present takes the next refresh, and returns once only one is left waiting.
+LONG g_queued, g_queuedUs;  // presents, and what they waited (DfshimQueued)
+LONG g_missed;              // refreshes that had no new frame to show, between two presents (DfshimMissed)
+void Queue() {
+    if (!g_fifo) return;
+    static LONGLONG next;  // (dd2d9 presents under its device lock: one at a time)
+    LARGE_INTEGER now, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    const LONGLONG period = freq.QuadPart / 60;
+    if (!next) next = now.QuadPart;
+    const LONGLONG late = now.QuadPart > next + period ? (now.QuadPart - next - 1) / period : 0;
+    if (late) InterlockedExchangeAdd(&g_missed, LONG(late));
+    next += period * (late + 1);
+    const LONGLONG from = now.QuadPart;
+    while (now.QuadPart < next - period) {
+        Sleep(1);
+        QueryPerformanceCounter(&now);
+    }
+    InterlockedIncrement(&g_queued);
+    InterlockedExchangeAdd(&g_queuedUs, LONG((now.QuadPart - from) * 1000000 / freq.QuadPart));
+}
+
 HRESULT WINAPI Present(IDirect3DDevice9* d, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty) {
+    Queue();
     return StateOf(d) ? D3DERR_DEVICELOST : g_present(d, src, dst, h, dirty);
 }
 
 HRESULT WINAPI SwapPresent(IDirect3DSwapChain9* s, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty, DWORD flags) {
+    Queue();
     IDirect3DDevice9* d = nullptr;
     int state = 0;
     if (SUCCEEDED(s->GetDevice(&d)) && d) {
@@ -314,13 +341,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         g_noDepth = strstr(mode, "nodepth") != nullptr;
         g_noShaders = strstr(mode, "nops") != nullptr;
         g_clip = strstr(mode, "clip") != nullptr;
+        g_fifo = strstr(mode, "fifo") != nullptr;
         // (Said at once that it is in use: the line at the end isn't written by a process
         // that ends inside another DLL's detach before this one's turn, as some do under
         // Wine with the game's threads on several processors.)
         char path[MAX_PATH + 16];
         snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);
         if (FILE* f = fopen(path, "a")) {
-            fprintf(f, "dfshim.dll loaded%s%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "", g_clip ? " (clip)" : "");
+            fprintf(f, "dfshim.dll loaded%s%s%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "",
+                    g_clip ? " (clip)" : "", g_fifo ? " (fifo)" : "");
             fclose(f);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
@@ -329,6 +358,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         if (FILE* f = fopen(path, "a")) {
             fprintf(f, "depth textures made as INTZ: %ld DF24, %ld DF16%s%s\n", g_made24, g_made16,
                     g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "");
+            if (g_fifo) fprintf(f, "refreshes that showed the frame before again: %ld (presents: %ld)\n", g_missed, g_queued);
             if (g_clip) fprintf(f, "draws not drawn for a transformed depth outside 0 to 1 (clip): %ld\n", g_clipped);
             fclose(f);
         }
@@ -350,6 +380,17 @@ extern "C" __declspec(dllexport) void WINAPI DfshimLose(int stage) {
             if (e.dev) e.state = stage;
     }
     LeaveCriticalSection(&g_cs);
+}
+
+// fifo: the presents since the last call, and the milliseconds they waited in all.
+extern "C" __declspec(dllexport) void WINAPI DfshimQueued(LONG* presents, LONG* ms) {
+    *presents = InterlockedExchange(&g_queued, 0);
+    *ms = InterlockedExchange(&g_queuedUs, 0) / 1000;
+}
+
+// fifo: the refreshes since the last call that showed the frame before again.
+extern "C" __declspec(dllexport) LONG WINAPI DfshimMissed() {
+    return InterlockedExchange(&g_missed, 0);
 }
 
 extern "C" __declspec(dllexport) void WINAPI DfshimCounts(void* out) {

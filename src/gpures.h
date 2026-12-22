@@ -57,7 +57,13 @@ bool GpuFourCC(Surface* dst, const RECT& d, Surface* src, const RECT& s, const s
                DWORD keyLo, DWORD keyHi, bool mirrorX, bool mirrorY);
 // The buffer's render target when its GPU copy is the newest (Direct3D drew there since
 // the CPU copy was last read back), for presenting it as it is; null otherwise. Gpu lock held.
-IDirect3DSurface9* GpuNewestSurface(Buffer* b);
+// *scale: how many times its size the surface given is (resolution=).
+IDirect3DSurface9* GpuNewestSurface(Buffer* b, int* scale);
+// resolution=: a Direct3D device's target is w x h: the scale its drawing gets from here on.
+void GpuTargetSize(Gpu& gpu, int w, int h);
+// resolution=: what the CPU wrote over a frame Direct3D drew larger sent up into it, the rest
+// staying as it was drawn; true: the frame can be shown from there. g_lock held.
+bool GpuSyncLarge(Surface* s);
 // A palettized primary's frame from its render target (rt, Direct3D drew there), on the GPU:
 // the part `r` through the palette pass (gputex.cpp), each colour made the palette entry
 // ReadBack would make it and shown in that entry's colour, as the CPU copy read back would be
@@ -105,6 +111,21 @@ GpuCaps GpuGetCaps();  // cached after the first call; any thread
 // The Direct3D 9 side of one Direct3D 7 device. Every call with g_lock and the Gpu lock
 // held. Values are Direct3D 9's (render states, stage and sampler states, transform types).
 constexpr UINT kLitMaxLights = 29;  // (vs_2_0's 256 constants: 24, then 8 a light)
+// The shader's variants (LitKey, gpulitx.cpp) keep constants above fewer lights: each stage's
+// texture matrix (4 rows), the world matrices blended (4) and their normals' (3).
+constexpr UINT kLitVariantLights = 21, kLitTexture = 196, kLitWorlds = 228, kLitNormals = 244;
+struct LitKey {
+    enum { kNormal = 8, kPosition = 9, kReflection = 10 };  // (camera space)
+    uint8_t blend;         // the weights the vertices have: that many world matrices and one more
+    uint8_t normalize;     // NORMALIZENORMALS (what texture coordinates are made from)
+    uint8_t stages;        // the texture stages given coordinates of their own
+    uint8_t source[8];     // below 8: that set of the vertex's
+    uint8_t size[8];       // ...how many coordinates it has
+    uint8_t transform[8];  // through the stage's texture matrix
+    uint16_t on;           // LitParams::b's first 14, a bit each (DrawLit's to fill in)
+};
+// The variant's code from lit.vsa's; false: more than vs_2_0 takes.
+bool BuildLitVariant(const DWORD* lit, const LitKey& key, std::vector<DWORD>* out);
 class GpuContext {
 public:
     explicit GpuContext(Gpu& gpu);
@@ -175,6 +196,15 @@ public:
         BOOL b[16];
         const float (*lights)[4];
         UINT nLights;
+        // A variant of the shader (null: lit.vsa as it is), its texture matrices, 4 rows a stage, and
+        // its world matrices (4 rows each) and normal matrices (3 each).
+        LitKey* variant = nullptr;
+        const float (*texture)[4] = nullptr;
+        const float (*worlds)[4] = nullptr;
+        const float (*normals)[4] = nullptr;
+        // User clip planes, in the clip space toClip goes to: a bit each.
+        DWORD planes = 0;
+        float plane[6][4];
     };
     bool DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
                  const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const VbRef* vb = nullptr);

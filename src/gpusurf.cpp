@@ -98,16 +98,25 @@ D3DFORMAT ReadableDepth(IDirect3DDevice9* d, const Format& z) {
 bool ResolvableDepth(IDirect3DDevice9* d) { return DepthTexturesOf(d).resz; }
 
 // The buffer's render-target (or Z) surface, made if needed. Gpu lock held, device usable.
-GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth) {
+GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth, int k) {
     if (b->gpu && b->gpu->gpu != &gpu) return nullptr;  // another object's device (not expected)
     if (!b->gpu) b->gpu = NewOwner<GpuSurf>(gpu, b, depth);
     GpuSurf* g = b->gpu;
     g->TakeLoss();
+    if (g->surf && depth && g->k != k) {  // (resolution=: another target's scale now)
+        if (g->Readable() && b->cpuStale) ReadBack(gpu, d, g);
+        const std::vector<GpuSurf::Fill> fills = std::move(g->fills);
+        g->ReleaseGpuResources();
+        g->TakeLoss();
+        g->fills = fills;
+    }
     if (g->surf) return g;
     if (g->failedGen == gpu.Generation() + 1) return nullptr;  // failed on this device already
     HRESULT hr;
     const D3DMULTISAMPLE_TYPE msaa = MsaaType(gpu, d);
     if (depth) {
+        const UINT w = UINT(b->w * k), h = UINT(b->h * k);
+        g->k = k;
         g->fmt = DepthFormat(b->fmt);
         // Multisampled: 24 bits, with stencil where the Z buffer has it or will be resolved
         // into INTZ (RESZ resolves D24S8 into it; Wine's doesn't resolve D24X8).
@@ -115,22 +124,22 @@ GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth) {
         hr = E_FAIL;
         const D3DFORMAT readable = ReadableDepth(d, b->fmt);
         if (!msaa && readable != D3DFMT_UNKNOWN &&
-            SUCCEEDED(d->CreateTexture(b->w, b->h, 1, D3DUSAGE_DEPTHSTENCIL, readable, D3DPOOL_DEFAULT, &g->ztex, nullptr))) {
+            SUCCEEDED(d->CreateTexture(w, h, 1, D3DUSAGE_DEPTHSTENCIL, readable, D3DPOOL_DEFAULT, &g->ztex, nullptr))) {
             hr = g->ztex->GetSurfaceLevel(0, &g->surf);
             if (SUCCEEDED(hr)) g->fmt = readable;
             else g->ztex->Release(), g->ztex = nullptr;
         }
-        if (FAILED(hr)) hr = d->CreateDepthStencilSurface(b->w, b->h, g->fmt, msaa, 0, FALSE, &g->surf, nullptr);
+        if (FAILED(hr)) hr = d->CreateDepthStencilSurface(w, h, g->fmt, msaa, 0, FALSE, &g->surf, nullptr);
         if (FAILED(hr) && g->fmt != D3DFMT_D16 && !msaa) {
             g->fmt = D3DFMT_D16;
-            hr = d->CreateDepthStencilSurface(b->w, b->h, g->fmt, D3DMULTISAMPLE_NONE, 0, FALSE, &g->surf, nullptr);
+            hr = d->CreateDepthStencilSurface(w, h, g->fmt, D3DMULTISAMPLE_NONE, 0, FALSE, &g->surf, nullptr);
         }
         g->msDepth = SUCCEEDED(hr) && msaa;
         // Multisampled: read through an INTZ texture of its own it is resolved into (RESZ),
         // where the GPU can; else antialiasing goes off once DirectDraw reads or writes it
         // (GpuCpuAccess).
         if (g->msDepth && ResolvableDepth(d) &&
-            FAILED(d->CreateTexture(b->w, b->h, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &g->zres, nullptr)))
+            FAILED(d->CreateTexture(w, h, 1, D3DUSAGE_DEPTHSTENCIL, kIntz, D3DPOOL_DEFAULT, &g->zres, nullptr)))
             g->zres = nullptr;
         b->gpuStale = false;  // nothing to upload: a Z buffer starts cleared by the game
         if (SUCCEEDED(hr) && g->Readable()) {
@@ -150,7 +159,7 @@ GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth) {
         g->convert = !IsRenderTargetFormat(native);
         // render32=on: a 16-bit render target drawn in 32 bits (blending, fog and gradients
         // without 16-bit banding), converted when the CPU reads it.
-        if ((g_config.render32 || msaa) && b->fmt.bpp == 16 && !b->fmt.pal8) g->convert = true;
+        if ((g_config.render32 || msaa || g_config.scale != 1) && b->fmt.bpp == 16 && !b->fmt.pal8) g->convert = true;
         g->fmt = g->convert ? (b->fmt.a && !b->fmt.pal8 ? D3DFMT_A8R8G8B8 : D3DFMT_X8R8G8B8) : native;
         hr = d->CreateRenderTarget(b->w, b->h, g->fmt, D3DMULTISAMPLE_NONE, 0, FALSE, &g->surf, nullptr);
         if (FAILED(hr) && !g->convert) {
@@ -166,6 +175,7 @@ GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth) {
             g->surf = g->ms = nullptr;
             hr = E_FAIL;
         }
+        g->k = 1;
         DD2D9_TRACE("Direct3D: render target %dx%d, %d-bit, as D3D9 format %d", b->w, b->h, int(b->fmt.bpp), int(g->fmt));
     }
     if (FAILED(hr)) {
@@ -178,19 +188,81 @@ GpuSurf* EnsureSurf(Gpu& gpu, IDirect3DDevice9* d, Buffer* b, bool depth) {
     return g;
 }
 
-// antialiasing: the CPU's changes (in `surf`) into the multisampled surface, drawn as a
-// quad from a texture copy of `surf` (StretchRect can't write a multisampled surface), over
-// the part changed (msDirty) only. The device state it sets is put back after
-// (SavedDeviceState): it happens in the middle of the game's drawing. Gpu lock held.
+// resolution=: the image a render target is drawn into made gpu.drawScale times its size, from
+// `surf` as it is (whole: msDirty). A palettized one stays at its size (its colours come back
+// through the palette: blended ones wouldn't). False: no image to draw into. Gpu lock held.
+bool EnsureLarge(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
+    const Buffer* b = g->buf;
+    const int want = b->fmt.pal8 ? 1 : gpu.drawScale;
+    if (g->k == want) return true;
+    Resolve(gpu, d, g);
+    const D3DMULTISAMPLE_TYPE msaa = MsaaType(gpu, d);
+    IDirect3DSurface9 *ms = nullptr, *big = nullptr;
+    const UINT w = UINT(b->w * want), h = UINT(b->h * want);
+    HRESULT hr = D3D_OK;
+    if (want > 1 || msaa) hr = d->CreateRenderTarget(w, h, g->fmt, msaa, 0, FALSE, &ms, nullptr);
+    if (SUCCEEDED(hr) && want > 1 && msaa) hr = d->CreateRenderTarget(w, h, g->fmt, D3DMULTISAMPLE_NONE, 0, FALSE, &big, nullptr);
+    if (FAILED(hr)) {
+        if (ms && !big) ms->Release();
+        DD2D9_LOG("resolution=: a %ux%u render target failed (0x%08lx): the game's own resolution from here on", w, h, hr);
+        gpu.drawScale = 1;
+        return g->k == 1 || EnsureLarge(gpu, d, g);
+    }
+    if (g->ms) g->ms->Release();
+    if (g->big) g->big->Release();
+    g->ms = ms;
+    g->big = big;
+    g->k = want;
+    g->msNewer = g->msStale = g->drawn3d = false;
+    g->bigStale = big != nullptr;
+    if (ms) g->MsStale(RECT{0, 0, b->w, b->h});
+    static bool logged;  // Gpu lock
+    if (!logged && want > 1) {
+        logged = true;
+        DD2D9_LOG("resolution=: Direct3D's %dx%d drawn at %ux%u", b->w, b->h, w, h);
+    }
+    return true;
+}
+
+void GpuTargetSize(Gpu& gpu, int w, int h) {
+    if (g_config.scale == 1 || w <= 0 || h <= 0) return;
+    GpuGuard l(gpu);
+    int k = DrawScaleOf(DWORD(w), DWORD(h));
+    if (IDirect3DDevice9* d = gpu.Ensure()) {
+        D3DCAPS9 caps = {};
+        if (SUCCEEDED(d->GetDeviceCaps(&caps)) && caps.MaxTextureWidth && caps.MaxTextureHeight)
+            k = std::min({k, int(caps.MaxTextureWidth) / w, int(caps.MaxTextureHeight) / h});
+    }
+    gpu.drawScale = std::max(k, 1);
+}
+
+// antialiasing, resolution=: the CPU's changes (in `surf`) into the image Direct3D draws into,
+// drawn as quads from a texture copy of `surf` (StretchRect can't write a multisampled
+// surface), over the parts changed (msDirty) only, each pixel made k x k of them. The device
+// state it sets is put back after (SavedDeviceState): it happens in the middle of the game's
+// drawing. Gpu lock held.
 void CopyToMs(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     const Buffer* b = g->buf;
     const RECT bounds = {0, 0, b->w, b->h};
-    RECT rc;
-    if (!IntersectRect(&rc, &g->msDirty, &bounds)) {
+    RECT all = {};
+    std::vector<float> v;  // (x, y, z, rhw, u, v: two triangles a part)
+    const float iw = 1.0f / float(b->w), ih = 1.0f / float(b->h), k = float(g->k);
+    for (const RECT& part : g->msDirty) {
+        RECT rc;
+        if (!IntersectRect(&rc, &part, &bounds)) continue;
+        UnionRect(&all, &all, &rc);
+        const float x0 = float(rc.left) * k - 0.5f, y0 = float(rc.top) * k - 0.5f, x1 = float(rc.right) * k - 0.5f,
+                    y1 = float(rc.bottom) * k - 0.5f;
+        const float u0 = float(rc.left) * iw, v0 = float(rc.top) * ih, u1 = float(rc.right) * iw, v1 = float(rc.bottom) * ih;
+        const float q[6][6] = {{x0, y0, 0, 1, u0, v0}, {x1, y0, 0, 1, u1, v0}, {x0, y1, 0, 1, u0, v1},
+                               {x0, y1, 0, 1, u0, v1}, {x1, y0, 0, 1, u1, v0}, {x1, y1, 0, 1, u1, v1}};
+        v.insert(v.end(), &q[0][0], &q[0][0] + 36);
+    }
+    if (v.empty()) {
         g->msStale = false;
         return;
     }
-    if (TracingFrame()) DD2D9_LOG("drawtrace: copy to the multisampled image %ld,%ld-%ld,%ld", rc.left, rc.top, rc.right, rc.bottom);
+    if (TracingFrame()) DD2D9_LOG("drawtrace: copy to the image drawn into %ld,%ld-%ld,%ld", all.left, all.top, all.right, all.bottom);
     if (!g->msCopy && FAILED(d->CreateTexture(b->w, b->h, 1, D3DUSAGE_RENDERTARGET, g->fmt, D3DPOOL_DEFAULT, &g->msCopy, nullptr))) {
         g->msCopy = nullptr;
         return;
@@ -198,22 +270,32 @@ void CopyToMs(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     IDirect3DSurface9* level = nullptr;
     if (FAILED(g->msCopy->GetSurfaceLevel(0, &level))) return;
     gpu.CloseScene();
-    const HRESULT hr = d->StretchRect(g->surf, &rc, level, &rc, D3DTEXF_NONE);
+    const HRESULT hr = d->StretchRect(g->surf, &all, level, &all, D3DTEXF_NONE);
     level->Release();
     if (FAILED(hr)) return;
     QuadPass pass(gpu, d, nullptr);
     pass.Target(g->ms);
     pass.Texture(0, g->msCopy);
-    // The dirty rectangle only, texel for pixel.
-    if (pass.Draw(rc, rc, b->w, b->h)) g->msStale = false;  // (else tried again)
+    if (pass.DrawUP(D3DPT_TRIANGLELIST, UINT(v.size() / 18), v.data(), 24)) g->msStale = false;  // (else tried again)
+    g->bigStale = g->big != nullptr;
 }
 
-// antialiasing: what Direct3D drew, into the resolved image (before it is read).
+// `ms` as it is shown, at its own size (`big` resolved from it where it is multisampled).
+static IDirect3DSurface9* LargeImage(IDirect3DDevice9* d, GpuSurf* g) {
+    if (!g->big) return g->ms;
+    if (g->bigStale || g->msNewer) d->StretchRect(g->ms, nullptr, g->big, nullptr, D3DTEXF_NONE);
+    g->bigStale = false;
+    return g->big;
+}
+
+// antialiasing, resolution=: what Direct3D drew, into the image at the game's size (before it
+// is read).
 void Resolve(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     if (!g->ms || !g->msNewer || !g->surf) return;
     if (TracingFrame()) DD2D9_LOG("drawtrace: resolve%s", g->msStale ? " (the resolved image had newer parts: lost)" : "");
     gpu.CloseScene();
-    d->StretchRect(g->ms, nullptr, g->surf, nullptr, D3DTEXF_NONE);
+    if (g->k > 1) d->StretchRect(LargeImage(d, g), nullptr, g->surf, nullptr, D3DTEXF_LINEAR);
+    else d->StretchRect(g->ms, nullptr, g->surf, nullptr, D3DTEXF_NONE);
     g->msNewer = false;
 }
 
@@ -260,8 +342,6 @@ static IDirect3DSurface9* LockUpload(IDirect3DDevice9* d, GpuSurf* g, const RECT
     return g->upload[i];
 }
 
-// The CPU copy into a render target: the part written since (Buffer::gpuDirty). gpuStale
-// stays set until the copy is made (tried again at the next use).
 // A CPU copy's row from x0 to x1 as RowFromGpu made it from `sys` (unconverted: the bits no
 // channel has as it sets them), unchanged since: true.
 static bool RowAsReadBack(const Buffer* b, const uint8_t* sys, const uint8_t* cpu, LONG x0, LONG x1) {
@@ -314,6 +394,8 @@ static LONG ChangedPixel(const Buffer* b, const uint8_t* sys, const uint8_t* cpu
     return -1;
 }
 
+// The CPU copy into a render target: the part written since (Buffer::gpuDirty). gpuStale
+// stays set until the copy is made (tried again at the next use).
 void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     Buffer* b = g->buf;
     if (g->depth) {  // only DDBLT_DEPTHFILL reaches one that can't be written (GpuSurf::fills)
@@ -327,6 +409,7 @@ void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
         b->gpuStale = false;
         return;
     }
+    std::vector<RECT> parts;  // (what changed in it, where known: see below)
     // Read back since the GPU copy last changed: only the rows the CPU changed go up, the
     // first and last found from either end (a game's HUD written over its 3D through a Lock of
     // the whole back buffer: a band, not the frame). The rest of the GPU copy is as it was
@@ -348,6 +431,22 @@ void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
                 if (l >= 0) left = l;
                 const LONG r = right < rc.right ? ChangedPixel(b, sys, b->Row(y), right, rc.right, false) : -1;
                 if (r >= 0) right = r + 1;
+            }
+            // Drawn larger: the changed pixels in tiles, so that only those of the larger image
+            // take the CPU's (a HUD in two corners leaves the frame between them as it is).
+            if (g->ms && g->k > 1) {
+                for (LONG y = rc.top; y < rc.bottom; y += 8) {
+                    const LONG yEnd = std::min(y + 8, rc.bottom);
+                    for (LONG x = left; x < right; x += 16) {
+                        const LONG xEnd = std::min(x + 16, right);
+                        bool kept = true;
+                        for (LONG row = y; row < yEnd && kept; row++)
+                            kept = RowAsReadBack(b, m + size_t(row) * ml.Pitch, b->Row(row), x, xEnd);
+                        if (kept) continue;
+                        if (!parts.empty() && parts.back().top == y && parts.back().right == x) parts.back().right = xEnd;
+                        else parts.push_back(RECT{x, y, xEnd, yEnd});
+                    }
+                }
             }
             g->mirror->UnlockRect();
             if (rc.top == rc.bottom) {
@@ -375,7 +474,12 @@ void UploadSurf(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     if (FAILED(d->StretchRect(up, &rc, g->surf, &rc, D3DTEXF_NONE))) return;
     b->gpuStale = false;
     g->serial = ++g_drawSerial;
-    if (g->ms) g->MsStale(rc);  // copied on into the multisampled one when drawn into
+    if (!g->ms) return;
+    for (const RECT& r : parts) g->MsStale(r);  // copied on into the image drawn into, when it is next
+    if (parts.empty()) {
+        g->MsStale(rc);
+        if (EqualRect(&rc, &bounds)) g->drawn3d = false;
+    }
 }
 
 bool SyncGpuDirty(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const std::vector<RECT>& clips, bool forceUpload) {
@@ -411,7 +515,10 @@ bool GpuBlt(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std:
     Buffer* db = dst->buf;
     GpuSurf* sg = sb->gpu;
     // The source: a render target whose newest pixels Direct3D drew (the CPU copy behind).
-    if (!sg || !sg->gpu || sg->depth || !sg->surf || !sb->cpuStale || sb->gpuStale) return false;
+    if (!sg || !sg->gpu || sg->depth || !sg->surf) return false;
+    // (Or drawn larger, the CPU's changes over it sent up: a HUD written through Lock.)
+    const bool synced = !sb->cpuStale && GpuSyncLarge(src);
+    if ((!sb->cpuStale && !synced) || sb->gpuStale) return false;
     if (sb->fmt.pal8 || db->fmt.pal8 || !(sb->fmt == db->fmt) || clips.empty()) return false;
     // The destination: a render target too, or the primary (given a GPU copy: the presenter
     // then shows it from there, as when Direct3D draws into it).
@@ -428,7 +535,7 @@ bool GpuBlt(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std:
     IDirect3DDevice9* dev = gpu.Ensure();
     if (!dev) return false;
     sg->TakeLoss();
-    if (!sg->surf || !sb->cpuStale) return false;  // (the device was reset: the CPU copy is all there is)
+    if (!sg->surf || (!sb->cpuStale && !synced)) return false;  // (the device was reset: the CPU copy is all there is)
     // A primary's GPU copy made here is never drawn into multisampled: none made (the
     // antialiasing setting would make one).
     if (!db->gpu && MsaaType(gpu, dev)) return false;
@@ -437,6 +544,13 @@ bool GpuBlt(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std:
     Resolve(gpu, dev, sg);
     Resolve(gpu, dev, dg);  // (what Direct3D drew there, in `surf` before it is written)
     if (!SyncGpuDirty(gpu, dev, dg, clips, false)) return false;
+    // resolution=: the larger images too, so that what is shown keeps the source's drawing.
+    IDirect3DSurface9* large = nullptr;
+    if (sg->k > 1 && sg->drawn3d && !MsaaType(gpu, dev) && EnsureLarge(gpu, dev, dg) && dg->k == sg->k) {
+        if (sg->msStale) CopyToMs(gpu, dev, sg);
+        if (dg->msStale) CopyToMs(gpu, dev, dg);
+        if (!sg->msStale && !dg->msStale) large = sg->ms;
+    }
     gpu.CloseScene();
     for (const RECT& c : clips) {
         const RECT sr = stretched ? s : RECT{s.left + (c.left - d.left), s.top + (c.top - d.top),
@@ -446,7 +560,14 @@ bool GpuBlt(Surface* dst, const RECT& d, Surface* src, const RECT& s, const std:
             ReadBack(gpu, dev, dg);
             return false;
         }
-        if (dg->ms) dg->MsStale(c);  // the multisampled image lacks it now
+        if (!large) {
+            if (dg->ms) dg->MsStale(c);  // the image drawn into lacks it now
+            continue;
+        }
+        const auto times = [n = sg->k](const RECT& r) { return RECT{r.left * n, r.top * n, r.right * n, r.bottom * n}; };
+        const RECT ls = times(sr), ld = times(c);
+        if (FAILED(dev->StretchRect(large, &ls, dg->ms, &ld, D3DTEXF_POINT))) dg->MsStale(c);
+        else dg->drawn3d = true;
     }
     db->cpuStale = true;
     dg->serial = ++g_drawSerial;
@@ -602,19 +723,46 @@ void GpuSurf::MultisamplingOff(IDirect3DDevice9* d) {
     } else if (ms) {
         Resolve(*gpu, d, this);
         ms->Release();
-        ms = nullptr;
+        ms = big;  // (resolution=: the larger image goes on without them)
+        big = nullptr;
         if (msCopy) msCopy->Release();
         msCopy = nullptr;
-        msNewer = msStale = false;
+        msNewer = bigStale = false;
+        if (!ms) msStale = false;
     }
 }
 
-IDirect3DSurface9* GpuNewestSurface(Buffer* b) {
+IDirect3DSurface9* GpuNewestSurface(Buffer* b, int* scale) {
+    *scale = 1;
     GpuSurf* g = b->gpu;
-    if (!g || !g->gpu || g->depth || !g->surf || !b->cpuStale) return nullptr;
-    if (IDirect3DDevice9* d = g->gpu->CurrentDevice()) Resolve(*g->gpu, d, g);
+    if (!g || !g->gpu || g->depth || !g->surf || g->lost) return nullptr;
+    const bool large = g->ms && g->k > 1 && g->drawn3d;
+    if (!b->cpuStale && !large) return nullptr;
+    IDirect3DDevice9* d = g->gpu->CurrentDevice();
+    if (large && d) {
+        if (g->msStale) CopyToMs(*g->gpu, d, g);
+        if (!g->msStale) {
+            g->gpu->CloseScene();
+            *scale = g->k;
+            return LargeImage(d, g);
+        }
+    }
+    if (d) Resolve(*g->gpu, d, g);
     g->gpu->CloseScene();
     return g->surf;
+}
+
+bool GpuSyncLarge(Surface* s) {
+    Buffer* b = s->buf;
+    GpuSurf* g = b->gpu;
+    if (!g || !g->gpu || g->depth || g->k == 1 || !g->drawn3d || s->lockCount || s->dcOut) return false;
+    Gpu& gpu = *g->gpu;
+    GpuGuard l(gpu);
+    IDirect3DDevice9* d = gpu.Ensure();
+    g->TakeLoss();
+    if (!d || !g->surf) return false;
+    if (b->gpuStale) UploadSurf(gpu, d, g);
+    return !b->gpuStale && g->drawn3d;
 }
 
 void GpuBufferGone(Buffer* b) {

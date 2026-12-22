@@ -1,6 +1,7 @@
 // The presenter: a DirectDraw object's thread showing its primary surface (presenter.cpp; its
 // GPU passes in presentpass.cpp, its conversion in presentconv.cpp).
 #pragma once
+#include "presentpacer.h"
 #include "common.h"
 #include "gpu.h"
 
@@ -48,7 +49,8 @@ public:
     void SetGamma(const DDGAMMARAMP& ramp);
     void SetColor(const ColorTransform* t);  // the primary's colour controls (null: none)
     // Where an sw x sh image goes in a bw x bh area, as the stretch setting says.
-    RECT FitRect(UINT sw, UINT sh, UINT bw, UINT bh) const;
+    // `mode`: sw x sh is an exclusive-mode game's display mode, shown in aspect='s shape.
+    static RECT FitRect(UINT sw, UINT sh, UINT bw, UINT bh, bool mode);
 
 private:
     static DWORD WINAPI ThreadProc(void* self);
@@ -92,6 +94,8 @@ private:
     HANDLE dirtyEvent_ = nullptr;
     volatile bool running_ = false;
     volatile bool active_ = false;
+    PresentPacer pacer_;       // presents without vsync that wait for the refresh all the same
+    bool blitted_ = false;     // the primary is blitted to, not flipped (as of the last look)
     int64_t lastPresent_ = 0;  // QueryPerformanceCounter at the last present (the presenter's thread)
 
     bool usingGpu_ = false;            // presenting through the shared device (an owner of it)

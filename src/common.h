@@ -32,6 +32,14 @@ struct Config {
     int display = kDisplaySwitch;  // exclusive-mode games: real mode switch / centered window / borderless scaled
     int minimize = kMinimizeAuto;  // the fullscreen window minimized on focus loss: auto (not under i3, sway), on, off
     int stretch = 0;               // window & borderless scaling: 0 aspect, 1 fill, 2 integer
+    // aspect=: the shape an exclusive-mode game's screen is shown in, whatever its mode's size (4:3:
+    // 320x200 and 1280x1024 as a CRT showed them); 0: square pixels (Presenter::FitRect).
+    int aspectW = 0, aspectH = 0;
+    // resolution=: Direct3D 3-7 drawn at more pixels than the game's mode has (gpusurf.cpp). scale: N
+    // times as wide and tall (1: the game's); -1: the fewest whole times that reach scaleW x scaleH,
+    // or with those 0 the desktop's size.
+    int scale = 1;
+    int scaleW = 0, scaleH = 0;
     int filter = 2;                // 0 point, 1 linear, 2 sharp (integer point prescale, then linear; default)
     int vsync = kVSyncAuto;        // auto: Flip() follows the game's flags (DDFLIP_NOVSYNC); on / off: forced
     int d3d = kD3DAuto;            // dd2d9's Direct3D (3-7): auto / on = offered, off = none (2D only)
@@ -91,7 +99,17 @@ struct Config {
     std::wstring logFile;          // empty: dd2d9.log next to the game's executable
 };
 extern Config g_config;
+// aspect=: a w x h display mode isn't that shape with square pixels (1% aside: 848x480 is 16:9).
+inline bool AspectDiffers(DWORD w, DWORD h) {
+    if (!g_config.aspectW || !w || !h) return false;
+    const double a = double(w) * g_config.aspectH, b = double(h) * g_config.aspectW;
+    return a > b * 1.01 || b > a * 1.01;
+}
 void LoadConfig(HMODULE self);
+// resolution=: how many times as wide and tall Direct3D draws a w x h target (1 to kMaxScale).
+constexpr int kMaxScale = 8;
+int DrawScaleOf(DWORD w, DWORD h);
+bool DesktopIs(DWORD w, DWORD h);  // (without the game's mode)
 // The window manager, if it is i3 or sway, which don't minimize windows: its name (config.cpp).
 extern const char* g_tilingWm;
 // minimize= as it applies: auto minimizes, except under i3 or sway.

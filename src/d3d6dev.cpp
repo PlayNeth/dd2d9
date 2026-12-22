@@ -23,6 +23,7 @@ Device::Device(D3D* d3d, DevKind kind, const GUID& guid, int version, Surface* r
     ext[0] = std::max(ext[0], float(rt->W()));
     ext[1] = std::max(ext[1], float(rt->H()));
     ctx.SetSoftware(kind != kHAL);
+    GpuTargetSize(dd->GetGpu(), rt->W(), rt->H());
     g_liveDevices.push_back(this);
     if (kind == kHAL) {
         HalHalDesc(&hal);

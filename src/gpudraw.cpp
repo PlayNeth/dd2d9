@@ -375,6 +375,45 @@ struct Cutter {
 
 }  // namespace zsplit
 
+// resolution=: lines of transformed vertices, a pixel of the larger image wide by themselves, as
+// wide as the game's: each a quad over the pixels it had there (from its first to short of its
+// last, a pixel high or, steeper, wide). Not culled nor in wireframe, as lines aren't.
+void GpuContext::Impl::ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const uint8_t* verts, UINT stride, UINT vertexCount,
+                                  const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled) {
+    std::vector<uint8_t> quads;
+    const UINT count = indices ? indexCount : vertexCount;
+    for (UINT i = 0; i < primCount; i++) {
+        const UINT a = strip ? i : 2 * i, b = a + 1;
+        if (b >= count) break;
+        const UINT ia = indices ? indices[a] : a, ib = indices ? indices[b] : b;
+        if (ia >= vertexCount || ib >= vertexCount) continue;
+        const uint8_t *va = verts + size_t(ia) * stride, *vb = verts + size_t(ib) * stride;
+        float pa[2], pb[2];
+        memcpy(pa, va, 8);
+        memcpy(pb, vb, 8);
+        const int along = std::fabs(pb[0] - pa[0]) >= std::fabs(pb[1] - pa[1]) ? 0 : 1, across = 1 - along;
+        if (pb[along] < pa[along]) pa[along] += 1.0f, pb[along] += 1.0f;  // (the last pixel's far side)
+        const size_t at = quads.size();
+        quads.resize(at + size_t(stride) * 6);
+        const uint8_t* const from[6] = {va, vb, va, va, vb, vb};
+        static const float kOut[6] = {0, 0, 1, 1, 0, 1};
+        for (int c = 0; c < 6; c++) {
+            uint8_t* const o = quads.data() + at + size_t(c) * stride;
+            memcpy(o, from[c], stride);
+            float q[2] = {from[c] == va ? pa[0] : pb[0], from[c] == va ? pa[1] : pb[1]};
+            q[across] += kOut[c];
+            memcpy(o, q, 8);
+        }
+    }
+    const UINT n = UINT(quads.size() / stride);
+    if (!n) return;
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    ctx.Draw(D3DPT_TRIANGLELIST, fvf, quads.data(), stride, n, nullptr, 0, n / 3, zEnabled);
+    dev->SetRenderState(D3DRS_CULLMODE, rsMirror[D3DRS_CULLMODE]);
+    dev->SetRenderState(D3DRS_FILLMODE, rsMirror[D3DRS_FILLMODE]);
+}
+
 void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
                       const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs,
                       UINT segCount, const VbRef* vb) {
@@ -410,6 +449,12 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     RECT flatRect = {};
     p.flat2d = false;
     const bool tl = (fvf & 0x0E) == 0x04 && stride >= 16;
+    const bool lines = primType == D3DPT_LINELIST || primType == D3DPT_LINESTRIP;
+    if (tl && lines && p.gpu.drawScale > 1 && p.rt && !p.rt->buf->fmt.pal8) {
+        if (segs) return drawEach();
+        return p.ThickLines(*this, primType == D3DPT_LINESTRIP, fvf, static_cast<const uint8_t*>(verts), stride, vertexCount,
+                            indices, indexCount, primCount, zEnabled);
+    }
     // Emulated W buffering: untransformed vertices take their depth from the projection
     // matrix, and once the game has drawn some, so do its transformed ones (their w put
     // through the same projection: one order for both, as in a W buffer). A game that only
@@ -510,7 +555,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     }
     const bool depthNeither = !zEnabled || !p.z || (p.rsMirror[D3DRS_ZFUNC] == D3DCMP_ALWAYS && !p.zWrite);
     const bool flatTest = !g_config.aa2d && tl && depthNeither && p.rsMirror[D3DRS_STENCILENABLE] != TRUE && p.rt &&
-                          p.rt->buf->gpu && p.rt->buf->gpu->ms;  // (no depth-stencil with `surf`)
+                          p.rt->buf->gpu && p.rt->buf->gpu->ms && p.rt->buf->gpu->k == 1;  // (no depth-stencil with `surf`)
     // Several draws: each one's own scan, for what's decided from it below.
     static std::vector<TlScan> segScan;  // (every caller holds g_lock)
     if (segs) {
@@ -622,11 +667,13 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         p.dev->SetRenderState(D3DRS_CLIPPING, clipping);
         p.clippingSet = clipping;
     }
-    const bool shift = g_config.pixelCenter;
+    // (alternatepixelcenter, resolution=: see PixelShift.)
+    const float shift = p.PixelShift() + (tl && p.k > 1 && primType == D3DPT_POINTLIST ? 0.5f : 0.0f);  // (a point's middle)
     if ((fvf & 0x0E) != 0x04 && p.projDirty) {
         D3DMATRIX m = p.proj;
-        if (shift) {
-            const float kx = -1.0f / float(std::max<DWORD>(p.vp.Width, 1)), ky = 1.0f / float(std::max<DWORD>(p.vp.Height, 1));
+        if (shift != 0.0f) {
+            const float kx = float(2.0 * shift / std::max<DWORD>(p.vp.Width, 1)),
+                        ky = float(-2.0 * shift / std::max<DWORD>(p.vp.Height, 1));
             for (int r = 0; r < 4; r++) {  // clip x += kx * w, clip y += ky * w
                 m.m[r][0] += m.m[r][3] * kx;
                 m.m[r][1] += m.m[r][3] * ky;
@@ -694,21 +741,21 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         }
         const int fogDepth = p.TableFogDepth();
         const bool psFog = g_config.gpuPs && fogDepth >= 0;
-        if ((clampZ || badRhw || shift || wz || fogDepth == 1 || psFog) && g_config.gpuTl && !cutting &&
+        if ((clampZ || badRhw || shift != 0.0f || wz || fogDepth == 1 || psFog) && g_config.gpuTl && !cutting &&
             !(wz && scan.badRhw) && (fogDepth != 0 || psFog) && p.TlVs()) {
             useTlVs = true;
             const double sw = std::max<DWORD>(p.vpSent.Width, 1), sh = std::max<DWORD>(p.vpSent.Height, 1);
             tlC[0][0] = float(2.0 / sw);
             tlC[0][1] = float(-2.0 / sh);
-            tlC[0][2] = float(-1.0 - 2.0 * p.vpSent.X / sw - (shift ? 1.0 / sw : 0.0));
-            tlC[0][3] = float(1.0 + 2.0 * p.vpSent.Y / sh + (shift ? 1.0 / sh : 0.0));
+            tlC[0][2] = float(-1.0 - 2.0 * p.vpSent.X / sw + 2.0 * shift / sw);
+            tlC[0][3] = float(1.0 + 2.0 * p.vpSent.Y / sh - 2.0 * shift / sh);
             tlC[1][0] = minRhw;
             tlC[1][1] = wRange ? p.wDepthFar : 1.0f;
             tlC[1][2] = wRange ? p.wDepthPerRhw : wNearEnd ? -p.wNear : -wScale;
             tlC[1][3] = kWNearest;
             tlB[0] = clampZ, tlB[1] = flatRhw, tlB[2] = badRhw && !flatRhw, tlB[3] = wz, tlB[4] = wz && wScaled;
             tlB[5] = (fvf & 0x40) != 0, tlB[6] = (fvf & 0x80) != 0;
-        } else if (clampZ || badRhw || shift || wz) {
+        } else if (clampZ || badRhw || shift != 0.0f || wz) {
             p.scratch.assign(src, src + size_t(vertexCount) * stride);
             for (UINT i = 0; i < vertexCount; i++) {
                 float* v = reinterpret_cast<float*>(p.scratch.data() + size_t(i) * stride);
@@ -729,9 +776,9 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
                 }
                 if (flatRhw) v[3] = 1.0f;
                 else if (badRhw && (!(v[3] >= FLT_MIN) || !std::isfinite(v[3]))) v[3] = minRhw;
-                if (shift) {
-                    v[0] -= 0.5f;
-                    v[1] -= 0.5f;
+                if (shift != 0.0f) {
+                    v[0] = (v[0] + shift) * float(p.k);
+                    v[1] = (v[1] + shift) * float(p.k);
                 }
             }
             verts = p.scratch.data();
@@ -827,6 +874,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
             DD2D9_LOG("Direct3D: transformed vertices' fix-ups made by a vertex shader (gputl)");
         }
     }
+    if (p.planesSent) p.GamePlanes();
     if (!useTlVs) p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
     p.IssueDraw(primType, verts, stride, vertexCount, indices, indexCount, primCount,
                 (!segs && verts == gameVerts) ? vb : nullptr);
@@ -914,6 +962,7 @@ void GpuContext::Impl::Drawn(bool zEnabled, bool flat2d, const RECT& flatRect) {
         g->msNewer = false;
     } else {
         g->msNewer = g->ms != nullptr;
+        g->drawn3d = k > 1;
     }
     g->serial = ++g_drawSerial;
     gpu.NoteDraw();

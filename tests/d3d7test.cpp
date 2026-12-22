@@ -87,6 +87,219 @@ struct Vertex {
 static bool g_gamma = false;
 static bool g_hud = true;
 
+// Draws dd2d9's lighting vertex shader takes in place of D3D9's own pipeline (more lights than
+// the GPU lights at once, table fog) look as D3D9's: each scene drawn by D3D9 (three lights;
+// or no fog), then with seven black lights more (or fog that starts beyond everything), with
+// texture coordinates generated or transformed, vertex blending and a user clip plane.
+static void LitVariants(IDirectDraw7* dd, IDirect3DDevice7* dev, IDirectDrawSurface7* back, int bpp) {
+    const int kSize = 160;
+    struct BV {
+        float x, y, z, b[3], nx, ny, nz, u, v;
+    };
+    struct PV {
+        float x, y, z, nx, ny, nz, u, v;
+    };
+    static BV blended[17 * 17];
+    static PV plain[17 * 17];
+    static WORD idx[16 * 16 * 6];
+    for (int j = 0, k = 0; j < 17; j++) {
+        for (int i = 0; i < 17; i++, k++) {
+            const float x = float(i) / 8 - 1, y = 1 - float(j) / 8, z = 0.4f * (x * x + y * y);
+            const float len = sqrtf(0.64f * x * x + 0.64f * y * y + 1);
+            plain[k] = {x, y, z, 0.8f * x / len, 0.8f * y / len, -1 / len, float(i) / 16, float(j) / 16};
+            blended[k] = {x, y, z, {0.5f + x * 0.4f, 0.25f - x * 0.2f, 0.1f}, plain[k].nx, plain[k].ny, plain[k].nz,
+                          plain[k].u, plain[k].v};
+        }
+    }
+    int ni = 0;
+    for (int j = 0; j < 16; j++)
+        for (int i = 0; i < 16; i++) {
+            const WORD a = WORD(j * 17 + i), q[6] = {a, WORD(a + 1), WORD(a + 17), WORD(a + 17), WORD(a + 1), WORD(a + 18)};
+            for (WORD v : q) idx[ni++] = v;
+        }
+    DDSURFACEDESC2 td = {};
+    td.dwSize = sizeof(td);
+    td.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+    td.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
+    td.dwWidth = td.dwHeight = 32;
+    td.ddpfPixelFormat.dwSize = sizeof(td.ddpfPixelFormat);
+    td.ddpfPixelFormat.dwFlags = DDPF_RGB;
+    td.ddpfPixelFormat.dwRGBBitCount = 32;
+    td.ddpfPixelFormat.dwRBitMask = 0xFF0000;
+    td.ddpfPixelFormat.dwGBitMask = 0x00FF00;
+    td.ddpfPixelFormat.dwBBitMask = 0x0000FF;
+    IDirectDrawSurface7* tex = nullptr;
+    dd->CreateSurface(&td, &tex, nullptr);
+    DWORD block = 0;
+    if (!tex || FAILED(dev->CreateStateBlock(D3DSBT_ALL, &block))) {
+        CHECK(false, "lighting shader's variants: a texture and a state block");
+        return;
+    }
+    DDSURFACEDESC2 l = {};
+    l.dwSize = sizeof(l);
+    if (SUCCEEDED(tex->Lock(nullptr, &l, DDLOCK_WAIT, nullptr))) {
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++)  // (smooth, and wrapping without an edge)
+                reinterpret_cast<DWORD*>(static_cast<BYTE*>(l.lpSurface) + y * l.lPitch)[x] =
+                    DWORD(abs(16 - x) * 15 + 15) << 16 | DWORD(abs(16 - y) * 15 + 15) << 8 | 0x80;
+        tex->Unlock(nullptr);
+    }
+    const auto turned = [](float a, float x, float y, float z, float scale) {
+        D3DMATRIX m = {};
+        m._11 = m._33 = cosf(a) * scale, m._13 = -sinf(a) * scale, m._31 = sinf(a) * scale, m._22 = scale, m._44 = 1;
+        m._41 = x, m._42 = y, m._43 = z;
+        return m;
+    };
+    D3DMATRIX world[4] = {turned(0.3f, 0, 0, 0, 1), turned(-0.5f, 0.3f, 0.1f, 0.2f, 1), turned(0.1f, -0.2f, 0.2f, 0, 0.9f),
+                          turned(0.9f, 0, -0.3f, 0.1f, 1.1f)};
+    D3DMATRIX view = turned(0.1f, 0.05f, -0.05f, 2.5f, 1), proj = {};
+    proj._11 = proj._22 = 1.6f, proj._33 = 1.1f, proj._34 = 1, proj._43 = -1.1f;
+    D3DMATRIX move = {}, project = {};
+    move._11 = 0.8f, move._12 = 0.3f, move._21 = -0.3f, move._22 = 0.8f, move._31 = 0.25f, move._32 = 0.4f, move._33 = 1,
+    move._41 = 0.1f, move._44 = 1;
+    project._11 = 0.5f, project._22 = 0.5f, project._13 = 0.3f, project._31 = 0.5f, project._32 = 0.6f, project._33 = 1.2f, project._44 = 1;
+    static const D3DTRANSFORMSTATETYPE kWorld[4] = {D3DTRANSFORMSTATE_WORLD, D3DTRANSFORMSTATE_WORLD1,
+                                                    D3DTRANSFORMSTATE_WORLD2, D3DTRANSFORMSTATE_WORLD3};
+    struct Case {
+        const char* what;
+        DWORD tci, transform;
+        const D3DMATRIX* m;
+        int blend;
+        bool plane, normalize, unlit;
+    };
+    const Case cases[] = {
+        {"the vertex's texture coordinates moved and turned", 0, D3DTTFF_COUNT2, &move},
+        {"the vertex's texture coordinates projected", 0, D3DTTFF_COUNT3 | D3DTTFF_PROJECTED, &project},
+        {"coordinates from the normal", D3DTSS_TCI_CAMERASPACENORMAL, D3DTTFF_COUNT2, &move, 0, false, true},
+        {"coordinates from the normal as they are", D3DTSS_TCI_CAMERASPACENORMAL, D3DTTFF_DISABLE, &move},
+        {"coordinates from the position", D3DTSS_TCI_CAMERASPACEPOSITION, D3DTTFF_COUNT2, &move},
+        {"coordinates from the position projected", D3DTSS_TCI_CAMERASPACEPOSITION, D3DTTFF_COUNT3 | D3DTTFF_PROJECTED, &project},
+        {"coordinates from the reflection", D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR, D3DTTFF_COUNT2, &move, 0, false, true},
+        {"two matrices blended", 0, D3DTTFF_DISABLE, &move, 1, false, true},
+        {"three matrices blended", 0, D3DTTFF_DISABLE, &move, 2, false, true},
+        {"four matrices blended", 0, D3DTTFF_DISABLE, &move, 3},
+        {"a user clip plane", 0, D3DTTFF_DISABLE, &move, 0, true},
+        {"two matrices, a clip plane, the reflection", D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR, D3DTTFF_COUNT2, &move, 1, true, true},
+        {"unlit in table fog: coordinates from the position", D3DTSS_TCI_CAMERASPACEPOSITION, D3DTTFF_COUNT2, &move, 0, false, false, true},
+        {"unlit in table fog: two matrices, a clip plane, coordinates from the normal", D3DTSS_TCI_CAMERASPACENORMAL,
+         D3DTTFF_COUNT2, &move, 1, true, true, true},
+    };
+    D3DVIEWPORT7 vp = {8, 8, DWORD(kSize), DWORD(kSize), 0.0f, 1.0f};
+    dev->SetViewport(&vp);
+    static const D3DRENDERSTATETYPE kOff[] = {D3DRENDERSTATE_ZENABLE, D3DRENDERSTATE_ALPHABLENDENABLE,
+                                              D3DRENDERSTATE_ALPHATESTENABLE, D3DRENDERSTATE_FOGENABLE,
+                                              D3DRENDERSTATE_COLORKEYENABLE, D3DRENDERSTATE_DITHERENABLE};
+    for (D3DRENDERSTATETYPE s : kOff) dev->SetRenderState(s, FALSE);
+    dev->SetRenderState(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRENDERSTATE_AMBIENT, 0x202020);
+    dev->SetRenderState(D3DRENDERSTATE_SPECULARENABLE, TRUE);
+    dev->SetTransform(D3DTRANSFORMSTATE_VIEW, &view);
+    dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &proj);
+    D3DMATERIAL7 mat = {};
+    mat.diffuse.r = mat.diffuse.g = mat.diffuse.b = mat.diffuse.a = 0.8f;
+    mat.ambient = mat.diffuse;
+    mat.specular.r = mat.specular.g = mat.specular.b = 0.3f;
+    mat.power = 8;
+    dev->SetMaterial(&mat);
+    for (DWORD i = 0; i < 10; i++) {
+        D3DLIGHT7 lt = {};
+        lt.dltType = i ? D3DLIGHT_POINT : D3DLIGHT_DIRECTIONAL;
+        lt.dvDirection.x = 0.4f, lt.dvDirection.z = 1.0f;
+        lt.dvPosition.x = i == 1 ? 1.5f : -1.5f, lt.dvPosition.y = 1, lt.dvPosition.z = -1.5f;
+        lt.dvRange = 100, lt.dvAttenuation1 = 0.5f;
+        if (i < 3) lt.dcvDiffuse.r = 0.5f, lt.dcvDiffuse.g = i == 1 ? 0.2f : 0.5f, lt.dcvDiffuse.b = i == 2 ? 0.2f : 0.5f;
+        lt.dcvSpecular = lt.dcvDiffuse;
+        dev->SetLight(i, &lt);
+        dev->LightEnable(i, FALSE);
+    }
+    dev->SetTexture(0, tex);
+    dev->SetTexture(1, nullptr);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTFG_LINEAR);
+    dev->SetTextureStageState(0, D3DTSS_MINFILTER, D3DTFN_LINEAR);
+    dev->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTFP_NONE);
+    dev->SetTextureStageState(0, D3DTSS_ADDRESS, D3DTADDRESS_WRAP);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    static DWORD shot[2][kSize * kSize];
+    for (const Case& c : cases) {
+        for (int k = 0; k < 4; k++) dev->SetTransform(kWorld[k], &world[k]);
+        dev->SetRenderState(D3DRENDERSTATE_LIGHTING, !c.unlit);
+        dev->SetRenderState(D3DRENDERSTATE_NORMALIZENORMALS, c.normalize);
+        dev->SetRenderState(D3DRENDERSTATE_VERTEXBLEND, DWORD(c.blend));
+        dev->SetTransform(D3DTRANSFORMSTATE_TEXTURE0, const_cast<D3DMATRIX*>(c.m));
+        dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, c.tci);
+        dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, c.transform);
+        float plane[4] = {0.8f, 0.6f, 0.1f, 0.2f};
+        dev->SetClipPlane(1, plane);
+        dev->SetRenderState(D3DRENDERSTATE_CLIPPLANEENABLE, c.plane ? 2 : 0);
+        for (int shader = 0; shader < 2; shader++) {
+            for (DWORD i = 0; i < 10; i++) dev->LightEnable(i, i < 3 || (shader && !c.unlit));
+            const float start = 500, end = 900;
+            DWORD st, en;
+            memcpy(&st, &start, 4);
+            memcpy(&en, &end, 4);
+            dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, c.unlit && shader);
+            dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, c.unlit && shader ? D3DFOG_LINEAR : D3DFOG_NONE);
+            dev->SetRenderState(D3DRENDERSTATE_FOGSTART, st);
+            dev->SetRenderState(D3DRENDERSTATE_FOGEND, en);
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFF203050, 1.0f, 0);
+            dev->BeginScene();
+            if (c.blend) {
+                static const DWORD kPos[4] = {0, D3DFVF_XYZB1, D3DFVF_XYZB2, D3DFVF_XYZB3};
+                // (The weights after the FVF's own: the vertices repacked.)
+                static BYTE packed[17 * 17 * sizeof(BV)];
+                const size_t head = 12 + 4 * size_t(c.blend), stride = head + 20;
+                for (int k = 0; k < 17 * 17; k++) {
+                    memcpy(packed + k * stride, &blended[k], head);
+                    memcpy(packed + k * stride + head, &blended[k].nx, 20);
+                }
+                dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, kPos[c.blend] | D3DFVF_NORMAL | D3DFVF_TEX1, packed, 17 * 17,
+                                          idx, DWORD(ni), 0);
+            } else {
+                dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_TEX1, plain, 17 * 17, idx,
+                                          DWORD(ni), 0);
+            }
+            dev->EndScene();
+            DDSURFACEDESC2 b = {};
+            b.dwSize = sizeof(b);
+            if (FAILED(back->Lock(nullptr, &b, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) continue;
+            for (int y = 0; y < kSize; y++) {
+                const BYTE* row = static_cast<BYTE*>(b.lpSurface) + (y + 8) * b.lPitch;
+                for (int x = 0; x < kSize; x++) {
+                    if (b.ddpfPixelFormat.dwRGBBitCount == 16) {
+                        const DWORD v = reinterpret_cast<const WORD*>(row)[x + 8];
+                        shot[shader][y * kSize + x] = (v >> 11) << 19 | ((v >> 5) & 63) << 10 | (v & 31) << 3;
+                    } else {
+                        shot[shader][y * kSize + x] = reinterpret_cast<const DWORD*>(row)[x + 8] & 0xFFFFFF;
+                    }
+                }
+            }
+            back->Unlock(nullptr);
+        }
+        int off = 0, drawn = 0, worst = 0;
+        const int close = bpp == 16 ? 16 : 10;  // (two steps of 16 bits' red or blue)
+        for (int i = 0; i < kSize * kSize; i++) {
+            int d = 0;
+            for (int s = 0; s < 24; s += 8)
+                d = std::max(d, abs(int((shot[0][i] >> s) & 0xFF) - int((shot[1][i] >> s) & 0xFF)));
+            off += d > close;
+            worst = std::max(worst, d);
+            drawn += shot[0][i] != shot[0][0];
+        }
+        // (A clip plane's and the outline's edge: a pixel's rounding either way.)
+        CHECK(drawn > 2000 && off <= (c.plane ? 24 : 12),
+              "the lighting shader and D3D9 draw the same, %s: %d of %d pixels differ, by up to %d", c.what, off, drawn, worst);
+    }
+    for (DWORD i = 0; i < 10; i++) dev->LightEnable(i, FALSE);
+    dev->ApplyStateBlock(block);
+    dev->DeleteStateBlock(block);
+    dev->SetTexture(0, nullptr);
+    tex->Release();
+}
+
 static int Run(int w, int h, int bpp) {
     WNDCLASSA wc = {};
     wc.lpfnWndProc = WndProc;
@@ -2182,6 +2395,8 @@ static int Run(int w, int h, int bpp) {
             dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &proj);
         }
     }
+
+    LitVariants(dd, dev, back, bpp);
 
     int flipErrors = 0, sceneErrors = 0, gdiErrors = 0;
     const int frames = 150;

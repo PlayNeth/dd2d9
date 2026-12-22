@@ -267,10 +267,11 @@ bool DrawOverlaysGpu(OverlayGpu* g, Gpu& gpu, IDirect3DDevice9* d, const std::ve
     for (size_t i = 0; i < layers.size(); i++) {
         OverlayGpu::Layer& c = g->layers[i];
         if (c.decoded) {
-            if (c.yuv && !g->yuvFailed) {
-                if (!g->texs[i].HoldYuv(d, c.plane, c.w, c.h, c.cw, c.ch, c.decoded)) g->yuvFailed = true;
+            if (c.yuv) {
+                if (!g->yuvFailed && !g->texs[i].HoldYuv(d, c.plane, c.w, c.h, c.cw, c.ch, c.decoded)) g->yuvFailed = true;
                 if (g->yuvFailed) {
-                    // Driver lacks D3DFMT_L8 or YUV shader: fall back cleanly to ARGB decode on next frame.
+                    // No L8 textures, or no shader for them (this layer's or one before it): decoded
+                    // here for this frame, by PrepareOverlays from the next on.
                     c.yuv = false;
                     c.argb.resize(size_t(c.buf->w) * c.buf->h);
                     DecodeFourCC(c.buf, reinterpret_cast<uint8_t*>(c.argb.data()), LONG(c.buf->w) * 4);
