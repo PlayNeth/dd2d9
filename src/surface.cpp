@@ -128,7 +128,7 @@ void* Surface::Iface(int v) {
     }
 }
 
-HRESULT Surface::QueryInterface(REFIID r, void** out, int version) {
+HRESULT Surface::QueryInterface(REFIID r, void** out, int ifaceVer) {
     if (!out) return DDERR_INVALIDPARAMS;
     *out = nullptr;
     if (IsBadReadPtr(&r, sizeof(IID))) return DDERR_INVALIDPARAMS;
@@ -168,7 +168,7 @@ HRESULT Surface::QueryInterface(REFIID r, void** out, int version) {
         return S_OK;
     }
     // Textures and Direct3D 1 devices (DirectDraw 1-4 objects).
-    HRESULT hr = D3DLegacyQuerySurface(this, r, out, version);
+    HRESULT hr = D3DLegacyQuerySurface(this, r, out, ifaceVer);
     if (hr != E_NOINTERFACE) return hr;
     DD2D9_LOG("Surface::QueryInterface(%s): not supported", GuidName(r));
     return E_NOINTERFACE;
@@ -383,10 +383,10 @@ HRESULT Surface::GetColorKey(DWORD flags, DDCOLORKEY* key) {
 // are offered (videooverlay=on); ranges (DDCKEY_COLORSPACE) where the driver compares them:
 // blit keys in video memory, overlay keys (measured on XP: in system memory, the emulation
 // layer's, DDERR_NOCOLORKEYHW).
-HRESULT Surface::SetColorKey(DWORD flags, DDCOLORKEY* key, int version) {
+HRESULT Surface::SetColorKey(DWORD flags, DDCOLORKEY* key, int ifaceVer) {
     if (IsLost()) return DDERR_SURFACELOST;
     if (desc.ddsCaps.dwCaps & DDSCAPS_ZBUFFER) return DDERR_INVALIDSURFACETYPE;
-    if (version == 7 && (desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;
+    if (ifaceVer == 7 && (desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;
     if (flags & ~(kCkTypes | DDCKEY_COLORSPACE)) return DDERR_INVALIDPARAMS;
     const bool overlays = OverlaysOffered(dd);
     // A destination overlay key: on a surface that overlays go on or are (the primary, an overlay).
@@ -456,11 +456,11 @@ HRESULT Surface::GetPalette(IDirectDrawPalette** out) {
 
 // Checks in ddraw.dll's order (spec: re/spec/surface-flip-key-palette.md, section 5). The
 // palette goes to this surface only, not the rest of its flip chain.
-HRESULT Surface::SetPalette(IDirectDrawPalette* p, int version) {
+HRESULT Surface::SetPalette(IDirectDrawPalette* p, int ifaceVer) {
     Palette* np = p ? Palette::From(p) : nullptr;
     if (p && (!np || !LivePalette(np))) return DDERR_INVALIDPARAMS;
     if (desc.ddsCaps.dwCaps & DDSCAPS_ZBUFFER) return DDERR_INVALIDSURFACETYPE;
-    if (version == 7 && (desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;
+    if (ifaceVer == 7 && (desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;
     if (IsLost()) return DDERR_SURFACELOST;
     if (np && (np->caps & DDPCAPS_ALPHA) && !(desc.ddsCaps.dwCaps & DDSCAPS_TEXTURE)) return DDERR_INVALIDSURFACETYPE;
     if (isPrimary && dd->OtherExclusive()) return DDERR_NOEXCLUSIVEMODE;

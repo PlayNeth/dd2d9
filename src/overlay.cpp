@@ -453,8 +453,8 @@ static bool SrcKeyedAt(const OverlayLayer* l, const uint32_t* decoded, LONG x, L
 // The overlay's own weight at its pixel x, y (`argb`, as decoded) where it's shown: edge
 // blending's beside a pixel of the source key (left, right, above or below it; for a bobbed
 // field of an interleaving surface, in the field's lines), else its alpha (the alpha surface's
-// or the pixel's) by the layer's scale and bias.
-float SourceWeight(const OverlayLayer* l, const uint32_t* decoded, LONG x, LONG y, uint32_t argb) {
+// or the pixel's) by the layer's scale and bias. (A row at a time for the GPU path: WeighTexels.)
+static float SourceWeight(const OverlayLayer* l, const uint32_t* decoded, LONG x, LONG y, uint32_t argb) {
     if (l->edgeAlpha >= 0) {
         const LONG step = l->interleaved && l->field >= 0 ? 2 : 1;
         if ((x > 0 && SrcKeyedAt(l, decoded, x - 1, y)) || (x + 1 < l->buf->w && SrcKeyedAt(l, decoded, x + 1, y)) ||

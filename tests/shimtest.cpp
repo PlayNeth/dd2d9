@@ -11,16 +11,11 @@
 #include <cstdio>
 #include <cstring>
 
+#include "testutil.h"
+
 extern "C" __declspec(dllimport) int FakeShimInstalled();
 
-static FILE* g_out;
-static int g_fail;
-
-static void Check(bool ok, const char* what) {
-    fprintf(g_out, "%s %s\n", ok ? "PASS" : "FAIL", what);
-    fflush(g_out);
-    if (!ok) g_fail++;
-}
+static void Check(bool ok, const char* what) { CHECK(ok, "%s", what); }
 
 // An export's address from the DLL's export table (the lookups through GetProcAddress are
 // what is tested).

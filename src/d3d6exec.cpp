@@ -167,16 +167,16 @@ HRESULT Device::F1::Pick(IDirect3DExecuteBuffer* b, IDirect3DViewport* v, DWORD,
     o->pickRecs.clear();
     // What the walk's vertices would leave in the clip status, extents and statistics is
     // put back: a pick isn't a draw.
-    const DWORD status = o->status;
-    float ext[4];
-    memcpy(ext, o->ext, sizeof(ext));
-    const D3DSTATS stats = o->stats;
+    const DWORD keptStatus = o->status;
+    float keptExt[4];
+    memcpy(keptExt, o->ext, sizeof(keptExt));
+    const D3DSTATS keptStats = o->stats;
     o->picking = r;
     o->ExecuteE(eb, VpFrom(v), D3DEXECUTE_CLIPPED);
     o->picking = nullptr;
-    o->status = status;
-    memcpy(o->ext, ext, sizeof(ext));
-    o->stats = stats;
+    o->status = keptStatus;
+    memcpy(o->ext, keptExt, sizeof(keptExt));
+    o->stats = keptStats;
     return D3D_OK;
 }
 
@@ -387,22 +387,22 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
                     const PVert &a0 = tl[t.v1], &a1 = tl[t.v2], &a2 = tl[t.v3];
                     const WORD ca = a0.code & 0x3F, cb = a1.code & 0x3F, cc = a2.code & 0x3F;
                     if (ca & cb & cc) continue;  // wholly outside one plane
-                    float z = 0;
+                    float at = 0;
                     bool found = false;
                     if (!(ca | cb | cc)) {
-                        found = hit(a0, a1, a2, &z);
+                        found = hit(a0, a1, a2, &at);
                     } else {
                         // Clipped in clip space, the pieces projected as drawing does.
                         PVert poly[kMaxPoly] = {a0, a1, a2};
                         const int pn = ClipPoly(poly, 3, ca | cb | cc, 0, true);
                         for (int j = 0; j < pn; j++) Project(map, &poly[j]);
-                        for (int j = 1; j + 1 < pn && !found; j++) found = hit(poly[0], poly[j], poly[j + 1], &z);
+                        for (int j = 1; j + 1 < pn && !found; j++) found = hit(poly[0], poly[j], poly[j + 1], &at);
                     }
                     if (!found) continue;
                     D3DPICKRECORD r = {};
                     r.bOpcode = D3DOP_TRIANGLE;
                     r.dwOffset = DWORD(reinterpret_cast<const uint8_t*>(&t) - (base + ed.dwInstructionOffset));
-                    r.dvZ = z;
+                    r.dvZ = at;
                     pickRecs.push_back(r);
                 }
                 break;

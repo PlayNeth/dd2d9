@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.3.0',
+  version : '2.3.1',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -114,7 +114,7 @@ executable('focustest', 'tests/focustest.cpp',
   install : false)
 
 # Direct3D 7 test: a triangle through dd2d9's Direct3D 7, 2D on top, flipped ("3d", "gamma" args).
-executable('d3d7test', 'tests/d3d7test.cpp',
+executable('d3d7test', 'tests/d3d7test.cpp', 'tests/d3d7test_texture.cpp', 'tests/d3d7test_vertex.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
   link_args : static_link + ['-mwindows'],

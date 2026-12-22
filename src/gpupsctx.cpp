@@ -1,6 +1,10 @@
 // gpups: the pixel shader a draw goes with (see gpups.cpp), from the context's state.
-#include "gpuint.h"
+#include "gpucontextimpl.h"
 #include "gpups.h"
+#include "gputex.h"
+
+#include <cstring>
+#include <vector>
 
 namespace dd2d9 {
 
@@ -30,9 +34,7 @@ bool ReadsTexture(DWORD op, DWORD a1, DWORD a2) {
 }  // namespace
 
 void GpuContext::Impl::ReleasePs() {
-    for (auto& e : psCache)
-        if (e.second) e.second->Release();  // a failed one is cached as nullptr
-    psCache.clear();
+    psCache.Clear();
     psBound = nullptr;
     psEpoch = -1;
     psConstKnown = false;
@@ -41,13 +43,11 @@ void GpuContext::Impl::ReleasePs() {
 }
 
 bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
-    const auto known = [this] {
-        if (psEpoch == g_deviceStateEpoch) return;
+    if (psEpoch != g_deviceStateEpoch) {
         psEpoch = g_deviceStateEpoch;
         psBound = reinterpret_cast<IDirect3DPixelShader9*>(~uintptr_t(0));  // (unknown)
         psConstKnown = false;
-    };
-    known();
+    }
     // The textures by kind (a cube map, any other, none): another texture of the same kind
     // changes nothing here.
     uint8_t kinds[8];
@@ -75,12 +75,12 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
     const bool ffpVertexFog = !ourVs && rsMirror[D3DRS_FOGENABLE] == TRUE && rsMirror[D3DRS_FOGTABLEMODE] == D3DFOG_NONE &&
                               rsMirror[D3DRS_FOGVERTEXMODE] != D3DFOG_NONE;
     if (g_config.gpuPs && !ffpVertexFog) {
-        PsKey k;
-        memset(&k, 0, sizeof k);
+        PsKey key;
+        memset(&key, 0, sizeof key);
         bool coordUsed[8] = {};
         DWORD s = 0;
         for (; s < 8 && tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
-            PsKey::Stage& st = k.st[s];
+            PsKey::Stage& st = key.st[s];
             const DWORD* t = tss[s];
             const bool hasTex = kinds[s] != 0;
             DWORD cop = t[D3DTSS_COLOROP], ca1 = t[D3DTSS_COLORARG1], ca2 = t[D3DTSS_COLORARG2];
@@ -110,36 +110,31 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
         }
         // (Ops past Direct3D 7's: the fixed pipeline, s short of the first DISABLE.)
         if (s == 8 || tss[s][D3DTSS_COLOROP] == D3DTOP_DISABLE) {
-            k.stages = uint8_t(s);
-            k.specular = rsMirror[D3DRS_SPECULARENABLE] == TRUE;
+            key.stages = uint8_t(s);
+            key.specular = rsMirror[D3DRS_SPECULARENABLE] == TRUE;
             const int depth = TableFogDepth();
             if (depth == 1 && fogWSet < 0 && !ProjSaysW(&proj._11)) NoteFogPastZ();  // (Direct3D 7's own projection)
             if (depthT7 && depth >= 0 && !coordUsed[7] && rsMirror[D3DRS_FOGTABLEMODE] <= D3DFOG_LINEAR) {
-                k.fogTable = 1;
-                k.fogMode = uint8_t(rsMirror[D3DRS_FOGTABLEMODE]);
-                k.fogW = uint8_t(depth == 1);
+                key.fogTable = 1;
+                key.fogMode = uint8_t(rsMirror[D3DRS_FOGTABLEMODE]);
+                key.fogW = uint8_t(depth == 1);
             }
-            if (psLast && !memcmp(&k, &psLastKey, sizeof k)) {
-                ps = psLast;  // (another texture of the same kind: the same shader)
+            // (Another texture of the same kind: the same shader, the last looked up.)
+            if (IDirect3DPixelShader9* const* const known = psCache.Find(key)) {
+                ps = *known;
             } else {
-                const std::string key(reinterpret_cast<const char*>(&k), sizeof k);
-                auto it = psCache.find(key);
-                if (it == psCache.end()) {
-                    std::vector<DWORD> code;
-                    IDirect3DPixelShader9* made = nullptr;
-                    if (!BuildPs(k, &code) || FAILED(dev->CreatePixelShader(code.data(), &made))) made = nullptr;
-                    if (!made && !psFailedLogged) {
-                        psFailedLogged = true;
-                        DD2D9_LOG("Direct3D: a pixel shader for %u stages (gpups) %s: those draws by the fixed pipeline",
-                                  unsigned(k.stages), code.empty() ? "is past ps_2_0's limits" : "was refused");
-                    }
-                    if (psCache.empty()) DD2D9_LOG("Direct3D: the texture stages drawn by pixel shaders dd2d9 makes (gpups)");
-                    it = psCache.emplace(key, made).first;
+                std::vector<DWORD> code;
+                IDirect3DPixelShader9* made = nullptr;
+                if (!BuildPs(key, &code) || FAILED(dev->CreatePixelShader(code.data(), &made))) made = nullptr;
+                if (!made && !psFailedLogged) {
+                    psFailedLogged = true;
+                    DD2D9_LOG("Direct3D: a pixel shader for %u stages (gpups) %s: those draws by the fixed pipeline",
+                              unsigned(key.stages), code.empty() ? "is past ps_2_0's limits" : "was refused");
                 }
-                ps = it->second;
-                psLastKey = k;
+                if (psCache.Empty()) DD2D9_LOG("Direct3D: the texture stages drawn by pixel shaders dd2d9 makes (gpups)");
+                ps = psCache.Add(key, made);
             }
-            fogHere = ps && k.fogTable;
+            fogHere = ps && key.fogTable;
             if (ps && (constsStale || !psConstKnown)) {
                 // c0 TFACTOR, c1 fog colour, c2 fog, c6 + s and c14 + s the bump matrices, c22 + s
                 // and c27 + s an 8-bit texture's size
@@ -160,10 +155,10 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
                     c[14 + b][2] = F(tss[b][D3DTSS_BUMPENVLSCALE]);
                     c[14 + b][3] = F(tss[b][D3DTSS_BUMPENVLOFFSET]);
                 }
-                for (DWORD s = 0; s < kMaxTexStages; s++)
-                    if (palStage[s] && palW[s] && palH[s]) {
-                        c[22 + s][0] = float(palW[s]), c[22 + s][1] = float(palH[s]);
-                        c[27 + s][0] = 1.0f / float(palW[s]), c[27 + s][1] = 1.0f / float(palH[s]);
+                for (DWORD i = 0; i < kMaxTexStages; i++)
+                    if (palStage[i] && palW[i] && palH[i]) {
+                        c[22 + i][0] = float(palW[i]), c[22 + i][1] = float(palH[i]);
+                        c[27 + i][0] = 1.0f / float(palW[i]), c[27 + i][1] = 1.0f / float(palH[i]);
                     }
                 if (!psConstKnown || memcmp(c, psConst, sizeof c)) {
                     dev->SetPixelShaderConstantF(0, &c[0][0], 32);

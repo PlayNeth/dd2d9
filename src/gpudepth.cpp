@@ -1,6 +1,6 @@
 // Direct3D's Z buffers that DirectDraw reads and writes (GpuSurf::ztex), and its depth fills
-// (see gpures.h, gpuint.h).
-#include "gpuint.h"
+// (see gpures.h, gpusurf.h).
+#include "gpusurf.h"
 
 #include "quadpass.h"
 

@@ -491,16 +491,51 @@ void Gpu::ReleaseFences() {
         fences_[i] = nullptr;
         fenceSent_[i] = false;
     }
+    for (int i = 0; i < 2; i++) {
+        if (marks_[i]) marks_[i]->Release();
+        marks_[i] = nullptr;
+        markSent_[i] = false;
+    }
+}
+
+void Gpu::MarkPresent(bool after) {
+    IDirect3DDevice9* const d = CurrentDevice();
+    IDirect3DQuery9*& q = marks_[after];
+    markSent_[after] = false;
+    if (!d || (!q && FAILED(d->CreateQuery(D3DQUERYTYPE_EVENT, &q)))) {
+        q = nullptr;
+        return;
+    }
+    markSent_[after] = SUCCEEDED(q->Issue(D3DISSUE_END));
+}
+
+bool Gpu::PresentWaited(int64_t* from, int64_t* to, int64_t giveUp) {
+    for (;;) {
+        int64_t now;
+        {
+            GpuGuard l(*this);
+            if (!markSent_[0] || !markSent_[1]) return false;
+            // (Asked in this order, both each time: one done with the other at the first look
+            // after a long wait for the lock leaves `from` at the look before it.)
+            const bool drawn = marks_[0]->GetData(nullptr, 0, D3DGETDATA_FLUSH) != S_FALSE;
+            const bool through = marks_[1]->GetData(nullptr, 0, D3DGETDATA_FLUSH) != S_FALSE;
+            now = QpcNow();
+            if (through || now >= giveUp) {
+                *to = now;
+                return true;
+            }
+            if (!drawn) *from = now;
+        }
+        SleepUntilQpc(now + QpcFreq() / 4000);  // (the game may take the device meanwhile)
+    }
 }
 
 void Gpu::KeepUp() {
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER start, now;
-    QueryPerformanceCounter(&start);
+    const int64_t freq = QpcFreq(), start = QpcNow();
+    int64_t now = start;
     // (One a millisecond at most: each sends the GPU what D3D9 has gathered. Sooner, down to one a
     // frame, on a GPU that takes much longer for that millisecond's frames.)
-    if (start.QuadPart - InterlockedCompareExchange64(&fencedAt_, 0, 0) < InterlockedCompareExchange64(&fenceEvery_, 0, 0)) return;
+    if (start - InterlockedCompareExchange64(&fencedAt_, 0, 0) < InterlockedCompareExchange64(&fenceEvery_, 0, 0)) return;
     for (;;) {
         {
             GpuGuard l(*this);
@@ -509,24 +544,22 @@ void Gpu::KeepUp() {
             IDirect3DQuery9*& q = fences_[fence_];
             if (!q && FAILED(d->CreateQuery(D3DQUERYTYPE_EVENT, &q))) {
                 q = nullptr;
-                InterlockedExchange64(&fencedAt_, start.QuadPart + freq.QuadPart);  // (not tried again for a second)
+                InterlockedExchange64(&fencedAt_, start + freq);  // (not tried again for a second)
                 return;
             }
-            QueryPerformanceCounter(&now);
+            now = QpcNow();
             // The one sent two times ago: done, or an error (the device lost), or 100 ms.
-            if (!fenceSent_[fence_] || q->GetData(nullptr, 0, D3DGETDATA_FLUSH) != S_FALSE ||
-                now.QuadPart - start.QuadPart > freq.QuadPart / 10) {
+            if (!fenceSent_[fence_] || q->GetData(nullptr, 0, D3DGETDATA_FLUSH) != S_FALSE || now - start > freq / 10) {
                 fenceSent_[fence_] = SUCCEEDED(q->Issue(D3DISSUE_END));
                 fence_ = (fence_ + 1) % kFences;
-                InterlockedExchange64(&fencedAt_, now.QuadPart);
-                const LONG64 most = freq.QuadPart / 1000;
-                InterlockedExchange64(&fenceEvery_, now.QuadPart - start.QuadPart > most ? fenceEvery_ / 2
-                                                                                          : std::min(fenceEvery_ + most / 8, most));
+                InterlockedExchange64(&fencedAt_, now);
+                const LONG64 most = freq / 1000;
+                InterlockedExchange64(&fenceEvery_, now - start > most ? fenceEvery_ / 2 : std::min(fenceEvery_ + most / 8, most));
                 return;
             }
         }
         // (The presenter may take the device meanwhile.)
-        SleepUntilQpc(now.QuadPart + freq.QuadPart / 5000);
+        SleepUntilQpc(now + freq / 5000);
     }
 }
 

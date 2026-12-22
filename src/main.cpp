@@ -82,7 +82,6 @@ public:
     STDMETHOD(LockServer)(WINBOOL) override { return S_OK; }
 
 private:
-    ~ClassFactory() = default;
     LONG ref_ = 1;
     CLSID clsid_;
 };

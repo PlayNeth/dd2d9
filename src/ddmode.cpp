@@ -433,17 +433,15 @@ void DDraw::PollDisplayChange() {
     if (tscPer2ms) {
         if (t - pollTsc_ < tscPer2ms) return;  // another core's counter may be behind: then it polls
     } else {
-        LARGE_INTEGER now, freq;
-        QueryPerformanceCounter(&now);
-        QueryPerformanceFrequency(&freq);
+        const int64_t now = QpcNow(), freq = QpcFreq();
         if (!calQpc) {
-            calQpc = now.QuadPart;
+            calQpc = now;
             calTsc = t;
-        } else if (now.QuadPart - calQpc >= freq.QuadPart / 20 && t > calTsc) {  // 50 ms measured
-            tscPer2ms = (t - calTsc) * uint64_t(freq.QuadPart / 500) / uint64_t(now.QuadPart - calQpc);
+        } else if (now - calQpc >= freq / 20 && t > calTsc) {  // 50 ms measured
+            tscPer2ms = (t - calTsc) * uint64_t(freq / 500) / uint64_t(now - calQpc);
         }
-        if (pollQpc_ && now.QuadPart - pollQpc_ < freq.QuadPart / 500) return;
-        pollQpc_ = now.QuadPart;
+        if (pollQpc_ && now - pollQpc_ < freq / 500) return;
+        pollQpc_ = now;
     }
     pollTsc_ = t;
     const LONG u = LONG(DisplayUniqueness());

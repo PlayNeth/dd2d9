@@ -9,6 +9,9 @@
 #include <ddraw.h>
 #include <cstdio>
 #include <cstring>
+
+#include "testutil.h"
+
 static bool g_paintfg;
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_PAINT && g_paintfg) {
@@ -20,20 +23,11 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcA(h, m, w, l);
 }
-int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    strcpy(strrchr(path, '\\') + 1, "focustest.txt");
-    FILE* out = fopen(path, "w");
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
+    FILE* out = OpenResults("focustest.txt", "w");
     if (!out) return 1;
     g_paintfg = strstr(cmd, "paintfg") != nullptr;
-    WNDCLASSA wc = {};
-    wc.lpfnWndProc = Proc;
-    wc.hInstance = inst;
-    wc.lpszClassName = "game";
-    RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "game", "focus test", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, nullptr, nullptr, inst,
-                                nullptr);
+    HWND hwnd = CreateTestWindow("game", "focus test", Proc, nullptr, WS_POPUP | WS_VISIBLE, 0, 0, 640, 480);
     SetForegroundWindow(hwnd);
     IDirectDraw* dd = nullptr;
     if (FAILED(DirectDrawCreate(nullptr, &dd, nullptr)) ||
@@ -58,7 +52,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     DWORD second = start, frames = 0, restores = 0;
     bool quit = false;
     for (int f = 0; GetTickCount() - start < 60000 && !quit && IsWindow(hwnd); f++) {
-        MSG m;
+        MSG m;  // (not testutil.h's Pump: WM_QUIT ends the run)
         while (PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) quit = true;
             DispatchMessageA(&m);

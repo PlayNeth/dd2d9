@@ -23,10 +23,9 @@ bool DDraw::VBlankClock(int64_t* vblank, int64_t* period) const {
     static SRWLOCK lock = SRWLOCK_INIT;
     static int64_t askedAt, compVblank, compPeriod;  // (askedAt 0: not asked yet)
     static bool compOk;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    const int64_t now = QpcNow();
     AcquireSRWLockShared(&lock);
-    bool fresh = askedAt && now.QuadPart - askedAt < qpcFreq_.QuadPart / 10;
+    bool fresh = askedAt && now - askedAt < QpcFreq() / 10;
     bool ok = compOk;
     *vblank = compVblank;
     *period = compPeriod;
@@ -34,24 +33,23 @@ bool DDraw::VBlankClock(int64_t* vblank, int64_t* period) const {
     if (!fresh) {
         ok = Gpu::CompositorClock(vblank, period);
         AcquireSRWLockExclusive(&lock);
-        askedAt = now.QuadPart | 1;
+        askedAt = now | 1;
         compOk = ok;
         compVblank = *vblank;
         compPeriod = *period;
         ReleaseSRWLockExclusive(&lock);
     }
     if (ok) return true;
-    *vblank = qpcBase_.QuadPart;
-    *period = qpcFreq_.QuadPart / refresh_;
+    *vblank = qpcBase_;
+    *period = QpcFreq() / refresh_;
     return false;
 }
 
 double DDraw::VBlankPhase() const {
     int64_t vblank, period;
     VBlankClock(&vblank, &period);
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    const int64_t off = ((now.QuadPart - vblank) % period + period) % period;
+    const int64_t now = QpcNow();
+    const int64_t off = ((now - vblank) % period + period) % period;
     return double(off) / double(period);
 }
 
@@ -60,8 +58,6 @@ double DDraw::VBlankPhase() const {
 // one, Sleep for all but the last ~1.5 ms. (Spinning the last 2 ms on Sleep(0) cost the game
 // its only core with cpus=1.)
 void SleepUntilQpc(int64_t target) {
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     // A timer for this wait only, made when there is a wait long enough for it. A timer kept
     // per thread (thread_local) was never closed: DllMain turns thread notifications off, and
     // with them the thread-exit callbacks that would have run its destructor.
@@ -73,11 +69,9 @@ void SleepUntilQpc(int64_t target) {
     } waitable;
     bool tried = false;
     for (;;) {
-        LARGE_INTEGER now;
-        QueryPerformanceCounter(&now);
-        const int64_t left = target - now.QuadPart;
+        const int64_t left = target - QpcNow();
         if (left <= 0) return;
-        const double ms = double(left) * 1000.0 / double(freq.QuadPart);
+        const double ms = double(left) * 1000.0 / double(QpcFreq());
         if (!tried && ms > 0.6) {
             tried = true;
             waitable.h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
@@ -99,15 +93,13 @@ void SleepUntilQpc(int64_t target) {
 void DDraw::SleepUntilVBlank(int count) {
     int64_t vblank, period;
     VBlankClock(&vblank, &period);
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    const int64_t off = ((now.QuadPart - vblank) % period + period) % period;  // past the last vblank
-    SleepUntilQpc(now.QuadPart - off + count * period);
+    const int64_t now = QpcNow();
+    const int64_t off = ((now - vblank) % period + period) % period;  // past the last vblank
+    SleepUntilQpc(now - off + count * period);
 }
 
 void DDraw::PaceFlip() {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    int64_t now = QpcNow();
     // Under the desktop compositor Present doesn't wait (see gpu.cpp): frames one refresh
     // period apart, on a schedule as fpslimit's. A frame late by less than a period doesn't
     // move the next one: snapping to the vblank after it instead (DwmFlush, as tried) had
@@ -117,7 +109,7 @@ void DDraw::PaceFlip() {
     int64_t vblank, period;
     if (VBlankClock(&vblank, &period)) {
         int64_t due = paceNext_;
-        if (!due || now.QuadPart > due + period) due = now.QuadPart;  // the first, or a whole period late
+        if (!due || now > due + period) due = now;  // the first, or a whole period late
         int64_t off = ((due - vblank) % period + period) % period;  // due is off past a vblank
         if (off > period / 2) off -= period;                          // or -off before the next
         due -= off / 8;
@@ -129,12 +121,12 @@ void DDraw::PaceFlip() {
     // Fallback for when Present() does not block on vblank (vsync off or not
     // honored by the driver/compositor). 98% of a period leaves room for real
     // vsync jitter, so with working vsync this never sleeps.
-    const int64_t minGap = qpcFreq_.QuadPart * 98 / (100 * int64_t(refresh_));
-    if (lastFlip_ && now.QuadPart < lastFlip_ + minGap) {
+    const int64_t minGap = QpcFreq() * 98 / (100 * int64_t(refresh_));
+    if (lastFlip_ && now < lastFlip_ + minGap) {
         SleepUntilQpc(lastFlip_ + minGap);
-        QueryPerformanceCounter(&now);
+        now = QpcNow();
     }
-    lastFlip_ = now.QuadPart;
+    lastFlip_ = now;
 }
 
 namespace {
@@ -145,10 +137,9 @@ volatile bool g_vblankAsked = false;
 
 bool DDraw::FlipsWithoutVsync() const {
     if (!flipsWithoutVsync_) return false;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
+    const int64_t now = QpcNow();
     const LONG64 last = InterlockedCompareExchange64(const_cast<LONG64*>(&lastCountedFlip_), 0, 0);
-    return now.QuadPart - last < qpcFreq_.QuadPart / 4;
+    return now - last < QpcFreq() / 4;
 }
 
 void DDraw::CountFlip(bool noVsync) {
@@ -157,9 +148,7 @@ void DDraw::CountFlip(bool noVsync) {
     // the hardware, tear-free: its frames stay presented at vblanks. (Judged by the game's
     // calls, not by how fast it flips: while presents wait, they hold its Direct3D frames to
     // the refresh, so it never flips faster than that.)
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    InterlockedExchange64(&lastCountedFlip_, now.QuadPart);
+    InterlockedExchange64(&lastCountedFlip_, QpcNow());
     const bool unsynced = noVsync && !g_vblankAsked;
     g_vblankAsked = false;
     if (unsynced != flipsWithoutVsync_) {
@@ -179,13 +168,10 @@ void LimitFrame() {
     if (g_config.fpsLimit <= 0) return;
     static SRWLOCK lock = SRWLOCK_INIT;
     static int64_t next;
-    static LARGE_INTEGER freq;
     AcquireSRWLockExclusive(&lock);
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    const int64_t period = freq.QuadPart / g_config.fpsLimit;
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    if (!next || now.QuadPart > next + period) next = now.QuadPart;
+    const int64_t period = QpcFreq() / g_config.fpsLimit;
+    const int64_t now = QpcNow();
+    if (!next || now > next + period) next = now;
     SleepUntilQpc(next);
     next += period;
     ReleaseSRWLockExclusive(&lock);

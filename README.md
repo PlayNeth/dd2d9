@@ -341,7 +341,7 @@ Each section of the second part, and each of those calls, runs in a process of i
 
 ### Reverse-engineering notes
 
-`re/` has the vtable map of XP SP3's `ddraw.dll` (5.3.2600.5512), with naming scripts for Ghidra and IDA. `re/spec/` describes, from its decompiled code, what each method checks and in which order, with the differences from dd2d9 that remain. [`CHANGELOG.md`](CHANGELOG.md) explains every change and which game or test showed the need for it.
+`re/` has the vtable map of XP SP3's `ddraw.dll` (5.3.2600.5512), with naming scripts for Ghidra and IDA. `re/spec/` describes, from its decompiled code, what each method checks and in which order, with the differences from dd2d9 that remain. [`CHANGELOG.md`](CHANGELOG.md) explains every change and which game or test showed the need for it (before 2.0.0: [`docs/CHANGELOG-1.x.md`](docs/CHANGELOG-1.x.md)).
 
 ---
 

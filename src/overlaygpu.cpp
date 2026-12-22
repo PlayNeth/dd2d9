@@ -1,6 +1,7 @@
 // Overlays drawn on the GPU (OverlayGpu, PrepareOverlays, DrawOverlaysGpu; see overlay.h).
 #include "overlayint.h"
 
+#include "blitint.h"
 #include "convert.h"
 #include "fourcc.h"
 #include "gpu.h"
@@ -158,6 +159,56 @@ void DeleteOverlayGpu(OverlayGpu* g) { delete g; }
 void ReleaseOverlayGpu(OverlayGpu* g) { g->Release(); }
 bool OverlayGpuUsable(const OverlayGpu* g) { return !g->failed; }
 
+// SourceWeight (overlay.cpp) of each pixel of the overlay's rows `first`, first + step ..., in the
+// alpha of `argb`, its pixels as decoded.
+static void WeighTexels(const OverlayLayer* l, uint32_t* argb, int first, int step) {
+    const Buffer* const b = l->buf;
+    const int w = b->w, h = b->h;
+    // Edge blending: which pixels are the source key's, of the row above, this one and the one
+    // below (none past the surface's edges).
+    const bool edges = l->edgeAlpha >= 0;
+    std::vector<uint8_t> keys(edges ? 3 * (size_t(w) + 2) : 0);
+    uint8_t* keyed[3] = {};
+    BlitKey key;
+    if (edges) {
+        for (int k = 0; k < 3; k++) keyed[k] = keys.data() + size_t(k) * (size_t(w) + 2) + 1;
+        if (b->fmt.fourcc) {  // (compared as the colour they decode to; the keys don't see the alpha)
+            key.on = true;
+            key.mask = 0xFFFFFF;
+            key.lo = key.hi = l->srcKeyArgb & 0xFFFFFF;
+        } else {
+            key = Masked({true, l->srcKey.dwColorSpaceLowValue, l->srcKey.dwColorSpaceHighValue}, b->fmt);
+        }
+    }
+    const auto keyRow = [&](int y, uint8_t* out) {
+        if (y >= h) memset(out, 0, size_t(w));
+        else if (b->fmt.fourcc) KeyRow(key, reinterpret_cast<const uint8_t*>(argb + size_t(y) * w), 4, w, out);
+        else KeyRow(key, b->Row(y), b->fmt.Bytes(), w, out);
+    };
+    if (edges) keyRow(first, keyed[1]);
+    // The alpha surface's row and column for each of the overlay's, its whole area over the
+    // overlay's (AlphaAt); a row of it read once.
+    const Buffer* const a = l->alphaSrcBuf;
+    std::vector<uint32_t> alpha(a ? w : 0), alphaRow(a && a->w != w ? a->w : 0);
+    std::vector<int> columns(alphaRow.empty() ? 0 : w);
+    for (int x = 0; x < int(columns.size()); x++) columns[x] = std::min(int(int64_t(2 * x + 1) * a->w / (2 * w)), a->w - 1);
+    int read = -1;
+    for (int y = first; y < h; y += step) {
+        if (a) {
+            const int ay = std::min(int(int64_t(2 * y + 1) * a->h / (2 * h)), a->h - 1);
+            if (ay != read) {
+                read = ay;
+                AlphaRow(a->fmt, a->Row(ay), columns.empty() ? alpha.data() : alphaRow.data(), a->w);
+                for (size_t x = 0; x < columns.size(); x++) alpha[x] = alphaRow[columns[x]];
+            }
+        }
+        if (edges) keyRow(y + step, keyed[2]);
+        WeightRow(argb + size_t(y) * w, w, a ? alpha.data() : nullptr, l->alphaScale, l->alphaBias, edges ? keyed : nullptr,
+                  l->edgeAlpha);
+        std::rotate(keyed, keyed + 1, keyed + 3);  // (this row is above the next, the one below the next itself)
+    }
+}
+
 void PrepareOverlays(OverlayGpu* g, const std::vector<OverlayLayer*>& layers, const Buffer* keyPrimary, const RECT& area,
                      const OverlayGdi* gdi) {
     if (g->layers.size() < layers.size()) g->layers.resize(layers.size());
@@ -175,11 +226,7 @@ void PrepareOverlays(OverlayGpu* g, const std::vector<OverlayLayer*>& layers, co
             c.destW = a->w;
             c.destH = a->h;
             c.destArgb.resize(size_t(a->w) * a->h);
-            const DWORD bytes = a->fmt.Bytes();
-            for (int y = 0; y < a->h; y++)
-                for (int x = 0; x < a->w; x++)
-                    c.destArgb[size_t(y) * a->w + x] =
-                        PixelToARGB(a->fmt, ReadPixel(a->Row(y) + size_t(x) * bytes, bytes), nullptr) & 0xFF000000u;
+            for (int y = 0; y < a->h; y++) AlphaRow(a->fmt, a->Row(y), c.destArgb.data() + size_t(y) * a->w, a->w);
             c.destDecoded = g->NextDecoding();
         }
         const Buffer* b = l->buf;
@@ -217,15 +264,7 @@ void PrepareOverlays(OverlayGpu* g, const std::vector<OverlayLayer*>& layers, co
                 for (int y = 0; y < b->h; y++) conv.Run(b->Row(y), c.argb.data() + size_t(y) * b->w, b->w);
             }
             // The weights in the texels' alpha (the shader takes them as they are), the field's lines alone.
-            if (l->TexelWeights()) {
-                const uint32_t* const dec = b->fmt.fourcc ? c.argb.data() : nullptr;  // (the keys don't see the alpha)
-                for (int y = std::max(rows, 0); y < b->h; y += rows >= 0 ? 2 : 1)
-                    for (int x = 0; x < b->w; x++) {
-                        uint32_t& p = c.argb[size_t(y) * b->w + x];
-                        const float w = std::clamp(SourceWeight(l, dec, x, y, p), 0.0f, 1.0f);
-                        p = (p & 0xFFFFFFu) | uint32_t(w * 255.0f + 0.5f) << 24;
-                    }
-            }
+            if (l->TexelWeights()) WeighTexels(l, c.argb.data(), std::max(rows, 0), rows >= 0 ? 2 : 1);
             if (rows >= 0) {
                 for (int y = 0; y < h; y++)
                     memmove(c.argb.data() + size_t(y) * b->w, c.argb.data() + size_t(2 * y + rows) * b->w, size_t(b->w) * 4);

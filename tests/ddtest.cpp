@@ -28,10 +28,6 @@ _BadTimeProc@20:
     ret
 )");
 
-FILE* g_out;
-int g_fail;
-
-
 int g_userMsgs, g_screensaverMsgs;
 
 LPARAM g_lastMouseMove = -1;
@@ -112,24 +108,10 @@ void* RealExport(HMODULE m, const char* name) {
 }
 
 HWND MakeWindow(DWORD style, int w, int h) {
-    WNDCLASSA wc = {};
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "ddtest";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "ddtest", "DD2D9 test", style, 0, 0, w, h, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND hwnd = CreateTestWindow("ddtest", "DD2D9 test", WndProc, LoadCursor(nullptr, IDC_ARROW), style, 0, 0, w, h);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     return hwnd;
-}
-
-void Pump() {
-    MSG msg;
-    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
-    }
 }
 
 // This program run again as "ddtest <mode>", a process of its own, and waited for: its exit
@@ -468,10 +450,7 @@ DWORD WINAPI SeesProcessors(void* seen) {
 DWORD WINAPI WaitsForEver(void* h) { return WaitForSingleObject(h, 0xFFFFFFFF); }
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    strcpy(strrchr(path, '\\') + 1, "ddtest.txt");
-    g_out = fopen(path, "a");
+    g_out = OpenResults("ddtest.txt", "a");
     fprintf(g_out, "== ddtest %s\n", cmd);
     int r = 0;
     if (strstr(cmd, "desktop8")) r = RunDesktop8();

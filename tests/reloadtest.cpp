@@ -7,19 +7,16 @@
 #include <ddraw.h>
 #include <cstdio>
 #include <cstring>
+
+#include "testutil.h"
+
 typedef HRESULT (WINAPI *Create)(GUID*, IDirectDraw**, IUnknown*);
 static WNDPROC g_prev;
 static LRESULT CALLBACK Wrapper(HWND h, UINT m, WPARAM w, LPARAM l) { return CallWindowProcA(g_prev, h, m, w, l); }
-static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    strcpy(strrchr(path, '\\') + 1, "reloadtest.txt");
-    FILE* out = fopen(path, "w");
+    FILE* out = OpenResults("reloadtest.txt", "w");
     const char* dll = cmd[0] ? cmd : "ddraw_.dll";
-    WNDCLASSA wc = {}; wc.lpfnWndProc = Proc; wc.hInstance = GetModuleHandleA(nullptr); wc.lpszClassName = "u";
-    RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "u", "u", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, nullptr, nullptr, wc.hInstance, nullptr);
+    HWND hwnd = CreateTestWindow("u", "u", PlainWndProc, nullptr, WS_POPUP | WS_VISIBLE, 0, 0, 640, 480);
     for (int round = 0; round < 2; round++) {
         HMODULE m = LoadLibraryA(dll);
         auto create = m ? reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(m, "DirectDrawCreate"))) : nullptr;

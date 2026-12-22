@@ -13,16 +13,12 @@ static IDirectDrawSurface7* MakeOverlay(IDirectDraw7* dd, int w, int h, DWORD fo
     d.dwHeight = h;
     d.dwBackBufferCount = backs;
     d.ddsCaps.dwCaps = DDSCAPS_OVERLAY | extraCaps;
-    d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
     if (fourCC) {
+        d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
         d.ddpfPixelFormat.dwFlags = DDPF_FOURCC;
         d.ddpfPixelFormat.dwFourCC = fourCC;
     } else {
-        d.ddpfPixelFormat.dwFlags = DDPF_RGB;
-        d.ddpfPixelFormat.dwRGBBitCount = 16;
-        d.ddpfPixelFormat.dwRBitMask = 0xF800;
-        d.ddpfPixelFormat.dwGBitMask = 0x07E0;
-        d.ddpfPixelFormat.dwBBitMask = 0x001F;
+        SetFormat(&d.ddpfPixelFormat, 16);
     }
     IDirectDrawSurface7* s = nullptr;
     HRESULT hr = dd->CreateSurface(&d, &s, nullptr);
@@ -685,13 +681,7 @@ int RunOverlayAlpha() {
     d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
     d.ddsCaps.dwCaps = DDSCAPS_OVERLAY | DDSCAPS_VIDEOMEMORY;
     d.dwWidth = d.dwHeight = 16;
-    d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-    d.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
-    d.ddpfPixelFormat.dwRGBBitCount = 32;
-    d.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-    d.ddpfPixelFormat.dwGBitMask = 0xFF00;
-    d.ddpfPixelFormat.dwBBitMask = 0xFF;
-    d.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
+    SetFormat(&d.ddpfPixelFormat, 32, true);
     IDirectDrawSurface7* ov = nullptr;
     const HRESULT made = dd->CreateSurface(&d, &ov, nullptr);
     CHECK(prim && ov, "overlay alpha: an A8R8G8B8 overlay 0x%08lx", made);

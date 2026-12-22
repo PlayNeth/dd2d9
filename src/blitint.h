@@ -67,6 +67,9 @@ inline bool KeyHits(const BlitKey& k, uint32_t v) {
     return true;
 }
 
+// Which of n pixels of `bytes` (1 to 4) each match the key: 0xFF in `keyed`, or 0 (blitcore.cpp).
+void KeyRow(const BlitKey& k, const uint8_t* src, DWORD bytes, int n, uint8_t* keyed);
+
 // What a blit draws with besides its buffers and rectangles.
 struct BlitParams {
     BlitKey srcKey, dstKey;

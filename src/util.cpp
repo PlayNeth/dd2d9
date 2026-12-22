@@ -3,6 +3,7 @@
 
 #include <winternl.h>
 
+#include <atomic>
 #include <vector>
 
 namespace dd2d9 {
@@ -79,6 +80,25 @@ void RunDeferred() {
         delete t_deferred;
         t_deferred = nullptr;
     }
+}
+
+int64_t QpcNow() {
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return c.QuadPart;
+}
+
+int64_t QpcFreq() {
+    // (Not a static initialized by the call, whose guard may wait for another thread: the hooks ask
+    // from inside the game's locks and timer callbacks. Two threads asking first store the same.)
+    static std::atomic<int64_t> freq{0};
+    int64_t f = freq.load(std::memory_order_relaxed);
+    if (!f) {
+        LARGE_INTEGER q;
+        f = QueryPerformanceFrequency(&q) && q.QuadPart > 0 ? q.QuadPart : 1;
+        freq.store(f, std::memory_order_relaxed);
+    }
+    return f;
 }
 
 void MakeVtblWritable(const void* obj) {

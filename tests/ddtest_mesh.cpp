@@ -16,12 +16,7 @@ int RunMesh() {
     sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
     sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
     sd.dwWidth = sd.dwHeight = 64;
-    sd.ddpfPixelFormat.dwSize = sizeof(sd.ddpfPixelFormat);
-    sd.ddpfPixelFormat.dwFlags = DDPF_RGB;
-    sd.ddpfPixelFormat.dwRGBBitCount = 32;
-    sd.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-    sd.ddpfPixelFormat.dwGBitMask = 0xFF00;
-    sd.ddpfPixelFormat.dwBBitMask = 0xFF;
+    SetFormat(&sd.ddpfPixelFormat, 32);
     IDirectDrawSurface* rt = nullptr;
     IDirect3D2* d3d = nullptr;
     IDirect3DDevice2* dev = nullptr;
@@ -240,12 +235,7 @@ int RunMesh() {
         sd4.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
         sd4.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
         sd4.dwWidth = sd4.dwHeight = 64;
-        sd4.ddpfPixelFormat.dwSize = sizeof(sd4.ddpfPixelFormat);
-        sd4.ddpfPixelFormat.dwFlags = DDPF_RGB;
-        sd4.ddpfPixelFormat.dwRGBBitCount = 32;
-        sd4.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-        sd4.ddpfPixelFormat.dwGBitMask = 0xFF00;
-        sd4.ddpfPixelFormat.dwBBitMask = 0xFF;
+        SetFormat(&sd4.ddpfPixelFormat, 32);
         if (SUCCEEDED(hr3)) hr3 = dd4->CreateSurface(&sd4, &rt4, nullptr);
         if (SUCCEEDED(hr3)) hr3 = d3d3->CreateDevice(IID_IDirect3DHALDevice, rt4, &dev3, nullptr);
         if (SUCCEEDED(hr3)) hr3 = d3d3->CreateViewport(&vp3, nullptr);
@@ -312,12 +302,7 @@ int RunMesh() {
             td.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY;
             td.dwWidth = 2;
             td.dwHeight = 1;
-            td.ddpfPixelFormat.dwSize = sizeof(td.ddpfPixelFormat);
-            td.ddpfPixelFormat.dwFlags = DDPF_RGB;
-            td.ddpfPixelFormat.dwRGBBitCount = 32;
-            td.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-            td.ddpfPixelFormat.dwGBitMask = 0x00FF00;
-            td.ddpfPixelFormat.dwBBitMask = 0x0000FF;
+            SetFormat(&td.ddpfPixelFormat, 32);
             IDirectDrawSurface4* tsurf = nullptr;
             IDirect3DTexture2* tex2 = nullptr;
             if (SUCCEEDED(dd4->CreateSurface(&td, &tsurf, nullptr)) && tsurf &&

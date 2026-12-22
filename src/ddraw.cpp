@@ -45,8 +45,7 @@ DDraw::DDraw() {
             for (int i = 0; i < 256; i++) defaultPalette[i] = {BYTE(i), BYTE(i), BYTE(i), 0};
     }
     UpdateRefreshRate();
-    QueryPerformanceFrequency(&qpcFreq_);
-    QueryPerformanceCounter(&qpcBase_);
+    qpcBase_ = QpcNow();
     timeBeginPeriod(1);  // precise Sleep() for vblank emulation and flip pacing
 }
 

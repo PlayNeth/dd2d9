@@ -41,13 +41,13 @@ static bool FlipCompatible(const Surface* a, const Surface* b) {
 }
 
 // Checks in ddraw.dll's order (spec: re/spec/surface-other.md, AddAttachedSurface).
-// `version` is the interface called, `attacheeVersion` that of the pointer passed (whose
+// `ifaceVer` is the interface called, `attacheeVersion` that of the pointer passed (whose
 // reference the attachment holds).
-HRESULT Surface::AddAttachedSurface(Surface* s, int version, int attacheeVersion) {
+HRESULT Surface::AddAttachedSurface(Surface* s, int ifaceVer, int attacheeVersion) {
     if (!s) return DDERR_INVALIDPARAMS;
     const DWORD tc = desc.ddsCaps.dwCaps, ac = s->desc.ddsCaps.dwCaps;
     // IDirectDrawSurface7 attaches Z buffers only (to anything but a Z buffer, or the other way round).
-    if (version == 7 && !((tc ^ ac) & DDSCAPS_ZBUFFER)) return DDERR_CANNOTATTACHSURFACE;
+    if (ifaceVer == 7 && !((tc ^ ac) & DDSCAPS_ZBUFFER)) return DDERR_CANNOTATTACHSURFACE;
     if ((desc.ddsCaps.dwCaps2 & DDSCAPS2_CUBEMAP) && !(ac & DDSCAPS_ZBUFFER)) return DDERR_CANNOTATTACHSURFACE;
     if ((tc & DDSCAPS_PRIMARYSURFACE) && !dd->Exclusive()) return DDERR_NOEXCLUSIVEMODE;
     if (s == this) return DDERR_CANNOTATTACHSURFACE;
@@ -284,16 +284,16 @@ HRESULT Surface::EnumAttachedSurfaces(int v, void* ctx, void* callback) {
 }
 
 // As ddraw.dll: the newest attachment that has every requested bit (at least one).
-HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int version) {
+HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ifaceVer) {
     if (IsLost()) return DDERR_SURFACELOST;
-    if (version >= 4 && (caps.dwCaps & 0x03000000)) return DDERR_INVALIDCAPS;  // reserved bits
+    if (ifaceVer >= 4 && (caps.dwCaps & 0x03000000)) return DDERR_INVALIDCAPS;  // reserved bits
     if (!(caps.dwCaps | caps.dwCaps2 | caps.dwCaps3 | caps.dwCaps4)) return DDERR_NOTFOUND;
     auto has = [](DWORD have, DWORD want) { return (have & want) == want; };
     for (const AttachEntry& e : AttachList()) {
         const DDSCAPS2& c = e.s->desc.ddsCaps;
         if (has(c.dwCaps, caps.dwCaps) && has(c.dwCaps2, caps.dwCaps2) && has(c.dwCaps3, caps.dwCaps3) &&
             has(c.dwCaps4, caps.dwCaps4)) {
-            e.s->AddRef(SlotFor(version));
+            e.s->AddRef(SlotFor(ifaceVer));
             *out = e.s;
             return DD_OK;
         }
@@ -316,7 +316,7 @@ HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ver
                           static_cast<unsigned long>(caps.dwCaps), static_cast<unsigned long>(caps.dwCaps2),
                           static_cast<unsigned long>(caps.dwCaps3), static_cast<unsigned long>(caps.dwCaps4));
             }
-            e.s->AddRef(SlotFor(version));
+            e.s->AddRef(SlotFor(ifaceVer));
             *out = e.s;
             return DD_OK;
         }

@@ -330,36 +330,10 @@ RECT Presenter::FitRect(UINT sw, UINT sh, UINT bw, UINT bh, bool mode) {
     return RECT{x, y, x + w, y + h};
 }
 
-static double Seconds() {
-    static const double period = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return 1.0 / double(f.QuadPart);
-    }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return double(c.QuadPart) * period;
-}
+// QueryPerformanceCounter's units, in seconds.
+static double SecondsOf(int64_t ticks) { return double(ticks) / double(QpcFreq()); }
 
-// lockSeconds: time g_lock was held (the game's Blt / Flip / Lock wait for it);
-// convertSeconds: time spent converting pixels; fraction: share of the frame converted.
-void Presenter::CountPresent(double lockSeconds, double convertSeconds, double fraction) {
-    const double now = Seconds();
-    if (statsPresents_ == 0) statsStart_ = now;
-    statsPresents_++;
-    statsLock_ += lockSeconds;
-    statsLockMax_ = std::max(statsLockMax_, lockSeconds);
-    statsConvert_ += convertSeconds;
-    statsFraction_ += fraction;
-    if (now - statsStart_ < 10.0) return;
-    const double n = statsPresents_;
-    DD2D9_LOG("presenter: %u presents in %.1f s; converted %.1f%% of the frame, in %.2f ms; game lock held "
-              "%.2f ms on average, %.2f ms at most",
-              statsPresents_, now - statsStart_, statsFraction_ / n * 100.0, statsConvert_ / n * 1e3,
-              statsLock_ / n * 1e3, statsLockMax_ * 1e3);
-    statsPresents_ = 0;
-    statsLock_ = statsLockMax_ = statsConvert_ = statsFraction_ = 0;
-}
+static double Seconds() { return SecondsOf(QpcNow()); }
 
 // ---------------------------------------------------------------- render loop
 
@@ -419,6 +393,86 @@ bool Presenter::CaptureGdi(HWND hwnd, LONG w, LONG h) {
     return true;
 }
 
+// One turn of the loop: what is shown, from where, and what of it changed.
+struct Presenter::Frame {
+    HWND hwnd = nullptr;
+    RECT src = {};
+    RECT target = {};         // where the image goes in the back buffer (client coordinates)
+    bool modeSource = false;  // the image is the game's display mode (exclusive mode): aspect='s shape
+    UINT bw = 0, bh = 0, sw = 0, sh = 0;  // the window's client area; the image
+    Snapshot snap;
+    std::vector<OverlayLayer*> overlays;  // shown over the primary (overlay.cpp)
+    Buffer* keyPrimary = nullptr;  // the primary's pixels, for windowed destination keys (GPU path)
+    bool windowed = false;         // overlays' destination keys also see what GDI drew (CaptureGdi)
+    bool cpuOverlays = false;      // overlays laid over the frame on the CPU (no pixel shaders)
+    bool gpuFrame = false;         // snap.buf's render target is the newest copy: presented from it
+    // The primary's colour controls, and whether the CPU applies them (see TakeFrame).
+    bool colorOn = false, colorCpu = false;
+    ColorTransform color;
+    uint8_t gamma[3][256];
+    bool gammaOn = false, gammaCpu = false, gammaChanged = false;
+    DWORD gammaVersion = 0;
+    bool inside = false;       // src lies within the primary
+    bool needAll = false;      // converted whole
+    RECT area = {0, 0, 0, 0};  // what to convert, in primary surface coordinates
+    uint64_t seq = 0;
+    double lockTime = 0;     // g_lock held (the game's Blt, Flip and Lock wait for it)
+    double convertTime = 0;  // converting pixels
+    double deviceTime = 0, heldTime = 0;  // waiting for the device; holding it
+    double waitTime = -1;  // its present waited for the screen (-1: not timed)
+    bool wantGpuPal8 = false, wantGpu16 = false;  // converted on the GPU
+    OverlayGdi ovGdi = {};
+    // ChooseSource's: the image to show, and what overlays' destination keys are compared with.
+    IDirect3DSurface9* source = nullptr;
+    RECT sourceRect = {};
+    IDirect3DSurface9* heldRt = nullptr;  // (a reference to source, released after Present)
+    IDirect3DSurface9* keySrc = nullptr;
+    RECT keyRect = {};
+    uint8_t keyGamma[3][256];
+    bool keyGammaOn = false;
+
+    Frame() = default;
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+    ~Frame() {
+        DropOverlays(&overlays);
+        if (keyPrimary) keyPrimary->Release();
+    }
+};
+
+// What the presenter's log line says every 10 s.
+void Presenter::CountPresent(const Frame& f) {
+    const double now = Seconds();
+    if (statsPresents_ == 0) statsStart_ = now;
+    statsPresents_++;
+    const auto add = [](double* sum, double* most, double v) {
+        *sum += v;
+        *most = std::max(*most, v);
+    };
+    add(&statsLock_, &statsLockMax_, f.lockTime);
+    add(&statsDevice_, &statsDeviceMax_, f.deviceTime);
+    add(&statsHeld_, &statsHeldMax_, f.heldTime);
+    if (f.waitTime >= 0) {
+        add(&statsWait_, &statsWaitMax_, f.waitTime);
+        statsWaits_++;
+    }
+    statsConvert_ += f.convertTime;
+    statsFraction_ += double(f.area.right - f.area.left) * (f.area.bottom - f.area.top) / (double(f.sw) * f.sh);
+    if (now - statsStart_ < 10.0) return;
+    const double n = statsPresents_;
+    DD2D9_LOG("presenter: %u presents in %.1f s; converted %.1f%% of the frame, in %.2f ms; game lock held "
+              "%.2f ms on average, %.2f ms at most; device waited for %.2f ms, %.2f at most, held %.2f ms, %.2f at most",
+              statsPresents_, now - statsStart_, statsFraction_ / n * 100.0, statsConvert_ / n * 1e3,
+              statsLock_ / n * 1e3, statsLockMax_ * 1e3, statsDevice_ / n * 1e3, statsDeviceMax_ * 1e3,
+              statsHeld_ / n * 1e3, statsHeldMax_ * 1e3);
+    if (statsWaits_)
+        DD2D9_LOG("presenter: %u of them timed: %.2f ms waiting for the screen on average, %.2f ms at most", statsWaits_,
+                  statsWait_ / statsWaits_ * 1e3, statsWaitMax_ * 1e3);
+    statsPresents_ = statsWaits_ = 0;
+    statsLock_ = statsLockMax_ = statsConvert_ = statsFraction_ = 0;
+    statsDevice_ = statsDeviceMax_ = statsHeld_ = statsHeldMax_ = statsWait_ = statsWaitMax_ = 0;
+}
+
 void Presenter::Loop() {
     while (running_) {
         // Also refresh periodically (window exposed, moved...). D3D9 may create
@@ -427,561 +481,575 @@ void Presenter::Loop() {
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!running_) break;
-        // Under the compositor Present doesn't wait (see gpu.cpp), nor with vsync=off or for a
-        // Direct3D game flipping without vsync (Gpu::PrepareTarget): presents at least half a
-        // refresh apart, for a game that blits to its primary or flips as fast as it can (its
-        // newest frame shown, not every one of thousands, which took the converting and the
-        // upload from its own drawing: 2D tests at under half their rate with vsync=off).
-        // (Half: a game that flips, a period apart, is never held back by it.)
-        int64_t pacedPeriod = 0;  // the refresh's, while no present is to wait long for it (pacer_)
-        if (lastPresent_) {
-            int64_t vblank, period;
-            if (Gpu::CompositorClock(&vblank, &period)) {
-                SleepUntilQpc(lastPresent_ + period / 2);
-            } else if (g_config.vsync == kVSyncOff || dd_->FlipsWithoutVsync()) {
-                dd_->VBlankClock(&vblank, &period);  // (the refresh rate's period without the compositor)
-                pacedPeriod = period;
-                LARGE_INTEGER now;
-                QueryPerformanceCounter(&now);
-                SleepUntilQpc(pacer_.Waits() ? pacer_.Next(now.QuadPart, period) : lastPresent_ + period / 2);
-            } else if (blitted_) {
-                // A game that only blits to its primary (in a window, or fullscreen without a flip
-                // chain) waits for no present, as with ddraw.dll. They still come at vblanks, but
-                // on the pacer's schedule: waited for with the device held, each held up the
-                // game's next drawing on the GPU, a frame a refresh for good.
-                dd_->VBlankClock(&vblank, &period);
-                pacedPeriod = period;
-                if (pacer_.Waits()) {
-                    LARGE_INTEGER now;
-                    QueryPerformanceCounter(&now);
-                    SleepUntilQpc(pacer_.Next(now.QuadPart, period));
-                }
-            } else {
-                pacer_.Reset();
-            }
-        }
-
-        // When there is nothing to show (no primary, no window, minimized), mark the
-        // presenter inactive so Flip() doesn't wait for presents that won't come.
-        // Only those paths clear it: Flip() checks it right after waking us.
-        HWND hwnd = nullptr;
-        RECT src = {};
-        RECT target = {};  // where the image goes in the back buffer (client coordinates)
-        bool havePrimary;
-        bool superseded;
-        bool modeSource = false;  // the image is the game's display mode (exclusive mode): aspect='s shape
-        {
-            Guard l;
-            // In the background (focus lost) nothing is shown, and no device may be
-            // created: the window is about to be minimized.
-            // A game that made a new DirectDraw object without releasing this one
-            // shows that one's primary: two presenters would fight over the window.
-            // A lost primary (the display mode changed, or the game left exclusive mode
-            // and went on with another DirectDraw object) holds nothing current until
-            // the game restores it: showing it would cover what the game draws now.
-            superseded = dd_->Superseded();
-            havePrimary = dd_->primary != nullptr && !dd_->primary->IsLost() && !dd_->Suspended() && !superseded;
-            if (havePrimary) hwnd = dd_->PresentWindow();
-            if (hwnd) src = dd_->PresentSource(hwnd);
-            if (hwnd) target = dd_->PresentTarget(hwnd);
-            modeSource = dd_->ShowsMode() && dd_->Exclusive();
-            blitted_ = havePrimary && (!dd_->Exclusive() || !dd_->primary->chainNext);
-        }
-        if (!havePrimary || !hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
-            if (superseded) LeaveGpu();  // the window belongs to the other object's device
-            ReleaseWindows(this);  // showing nothing: the others' frames refresh again
-            active_ = false;
-            stagingStale_ = true;  // the device may go meanwhile: start over with a full frame
-            continue;
-        }
-        RECT cr;
-        GetClientRect(hwnd, &cr);
-        const UINT bw = UINT(std::max<LONG>(cr.right, 1)), bh = UINT(std::max<LONG>(cr.bottom, 1));
-        const UINT sw = UINT(src.right - src.left), sh = UINT(src.bottom - src.top);
-        if (int(sw) <= 0 || int(sh) <= 0) {
-            active_ = false;
-            continue;
-        }
-        // The shared device, presenting into the window (see Gpu::PrepareTarget).
-        bool ready;
-        {
-            Gpu& gpu = dd_->GetGpu();
-            GpuGuard g(gpu);
-            if (!usingGpu_) {
-                gpu.AddOwner(this);
-                usingGpu_ = true;
-                stagingStale_ = true;
-            }
-            gpu.SetWindowHint(hwnd);
-            gpu.PresenterThreadHere();
-            IDirect3DDevice9* d = gpu.Ensure();
-            ready = d && gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync());
-        }
-        if (!ready) {
-            active_ = false;
-            Sleep(50);
-            continue;
-        }
-        // Creating the device takes a while: if meanwhile another DirectDraw object took over
-        // or the game lost focus, don't present.
-        bool supersededNow;
-        {
-            Guard l;
-            supersededNow = dd_->Superseded();
-        }
-        if (dd_->Suspended() || supersededNow) {
-            SetEvent(dirtyEvent_);  // handle it right away in the next iteration
-            continue;
-        }
-
-        // Under g_lock, only find out what changed and take a reference to the
-        // pixels: they are converted without it, so the game's Blt, Lock and Flip
-        // never wait for the conversion.
-        Snapshot snap;
-        std::vector<OverlayLayer*> overlays;  // shown over the primary (overlay.cpp)
-        Buffer* keyPrimary = nullptr;  // the primary's pixels, for windowed destination keys (GPU path)
-        struct Drop {  // both let go at the end of the iteration, however it ends
-            std::vector<OverlayLayer*>& o;
-            Buffer*& k;
-            ~Drop() {
-                DropOverlays(&o);
-                if (k) k->Release();
-            }
-        } dropOverlays{overlays, keyPrimary};
-        bool cpuOverlays = false;  // overlays laid over the frame on the CPU (no pixel shaders)
-        bool gpuFrame = false;     // snap.buf's render target is the newest copy: presented from it
-        // The primary's colour controls, and whether the CPU applies them (see below).
-        bool colorOn = false, colorCpu = false;
-        ColorTransform color;
-        uint8_t gamma[3][256];
-        bool gammaOn = false, gammaCpu = false, gammaChanged = false;
-        DWORD gammaVersion = 0;
-        bool inside = false;
-        bool needAll = false;
-        RECT area = {0, 0, 0, 0};  // what to convert, in primary surface coordinates
-        uint64_t seq = 0;
-        bool primaryExists = false;
-        bool windowed = false;  // overlays' destination keys also see what GDI drew (CaptureGdi)
-        double lockTime;
-        {
-            Guard l;
-            const double t0 = Seconds();
-            Surface* p = dd_->primary;
-            if (p) {
-                primaryExists = true;
-                seq = ++convertSeq_;
-                RECT changed;
-                bool all = dd_->TakeDirty(&changed);
-                // The primary's gamma ramp and colour controls where the GPU can't apply them (no
-                // pixel shaders: GammaOnCpu, ColorOnCpu): applied to the frame as the CPU copy is
-                // converted (a frame Direct3D drew read back for them); the colour controls to
-                // the whole frame as that starts or stops.
-                EnterCriticalSection(&gammaLock_);
-                colorOn = colorActive_;
-                color = color_;
-                gammaOn = gammaActive_;
-                gammaVersion = gammaVersion_;
-                memcpy(gamma, gammaLut_, sizeof(gamma));
-                gammaCpu = gammaOn && GammaOnCpu(sw, sh);
-                LeaveCriticalSection(&gammaLock_);
-                gammaChanged = gammaVersion != lastGammaVersion_;
-                lastGammaVersion_ = gammaVersion;
-                colorCpu = colorOn && ColorOnCpu(sw, sh);
-                // The staging surface holds the last converted frame: a partial update
-                // needs it to show this very surface and buffer, at the same position.
-                all = all || stagingStale_ || !EqualRect(&src, &lastSrc_) || p != lastPrimary_ || p->buf != lastBuf_ ||
-                      colorCpu != colorCpuShown_ || shownKind_ == PresentKind::kNone;
-                colorCpuShown_ = colorCpu;
-                // Overlays shown on it: drawn over the frame in the back buffer (DrawOverlaysGpu),
-                // or without pixel shaders laid over the whole frame on the CPU, converted whole
-                // (and the next frame too, see stagingStale_ below: what they covered comes back).
-                TakeOverlays(p, &overlays);
-                windowed = !dd_->Exclusive();
-                cpuOverlays = !overlays.empty() && !OverlayGpuUsable(ovGpu_);
-                if (cpuOverlays) all = true;
-                if (!overlays.empty() && !cpuOverlays && windowed && OverlaysKeyedOnDest(overlays)) {
-                    keyPrimary = p->buf;
-                    keyPrimary->AddRef();
-                }
-                if (p->dcOut) all = true;  // GDI may be drawing anywhere
-                else if (p->lockCount) UnionRect(&changed, &changed, &p->lockArea);  // being written right now
-                needAll = all;
-                inside = src.left >= 0 && src.top >= 0 && src.right <= p->buf->w && src.bottom <= p->buf->h;
-                if (all || (gammaChanged && !p->buf->fmt.pal8)) area = src;
-                else if (!IntersectRect(&area, &changed, &src)) SetRectEmpty(&area);
-                // Direct3D drew into it since the CPU copy was made: shown straight from
-                // its render target, the whole frame (the staging surface no longer holds it),
-                // a palettized one through its palette (PaletteFrameGpu). One goes through its
-                // CPU copy (read back now) instead where that can't be done (no pixel shaders),
-                // for a source rectangle outside the surface (a window partly off the screen),
-                // which StretchRect would refuse, with overlays laid over it on the CPU, and with a
-                // gamma ramp or colour controls the CPU applies.
-                if (p->buf->fmt.pal8 && !palFrame_) {
-                    try {
-                        palFrame_ = NewPaletteFrame();
-                    } catch (const std::bad_alloc&) {
-                        // (read back, as without pixel shaders)
-                    }
-                }
-                const bool palCpu = p->buf->fmt.pal8 && (!palFrame_ || PaletteFrameFailed(palFrame_));
-                if (!IsRectEmpty(&area) && p->buf->gpu && p->buf->cpuStale &&
-                    (palCpu || !inside || cpuOverlays || gammaCpu || colorCpu)) {
-                    GpuCpuAccess(p, false);
-                    area = src;
-                }
-                // (resolution=: also one Direct3D drew larger that the CPU wrote over since, its
-                // writes sent up into it, for the pixels Direct3D drew there to be shown.)
-                const bool larger = g_config.scale != 1 && inside && !cpuOverlays && !gammaCpu && !colorCpu;
-                if (!IsRectEmpty(&area) && p->buf->gpu && (p->buf->cpuStale || (larger && GpuSyncLarge(p)))) {
-                    gpuFrame = true;
-                    area = src;
-                    stagingStale_ = true;
-                }
-                if (!IsRectEmpty(&area) || (gammaChanged && p->buf->fmt.pal8 && !gpuFrame)) {
-                    snap.buf = p->buf;
-                    snap.buf->AddRef();
-                    snap.fmt = snap.buf->fmt;
-                    snap.serial = (p->lockCount || p->dcOut) ? NextCpuSerial() : p->buf->cpuSerial;
-                    if (snap.fmt.pal8) {
-                        const Palette* sp = p->ShownPalette();
-                        memcpy(snap.pal, sp ? sp->entries : dd_->defaultPalette, sizeof(snap.pal));
-                    }
-                }
-                lastSrc_ = src;
-                lastPrimary_ = p;
-                lastBuf_ = p->buf;
-                if (!gpuFrame) stagingStale_ = cpuOverlays;
-                DD2D9_TRACE("present #%llu: primary %p, area %ld,%ld-%ld,%ld, palette %p v%lu",
-                           static_cast<unsigned long long>(seq), static_cast<void*>(p), area.left, area.top,
-                           area.right, area.bottom, static_cast<const void*>(p->ShownPalette()),
-                           p->ShownPalette() ? p->ShownPalette()->version : 0);
-            }
-            lockTime = Seconds() - t0;
-        }
-        if (!primaryExists) continue;
+        const int64_t pacedPeriod = WaitTurn();
+        Frame f;
+        if (!LookAtWindow(f) || !DeviceReady(f) || !TakeFrame(f)) continue;
         // A video Windows' player draws into the window (video.cpp): an unchanged frame isn't
         // presented again over it (the refresh four times a second would blank it).
         // Nor is it over another object's newer frame in the same window (see ClaimWindow).
-        if (IsRectEmpty(&area) && !snap.buf && overlays.empty() && (VideoOnWindow(hwnd) || OtherShowsWindow(hwnd, this))) {
-            PublishPresented(seq);
+        if (IsRectEmpty(&f.area) && !f.snap.buf && f.overlays.empty() &&
+            (VideoOnWindow(f.hwnd) || OtherShowsWindow(f.hwnd, this))) {
+            PublishPresented(f.seq);
             continue;
         }
-        // Decide whether this software frame can be converted directly on the GPU.
-        const int n16Idx = (snap.buf && !gpuFrame) ? Native16Index(snap.fmt) : -1;
-        const bool wantGpuPal8 = snap.buf && !gpuFrame && inside && !cpuOverlays && !colorCpu && snap.fmt.pal8 &&
-                                 !pal8Failed_ && !pal8Fail_.Is(sw, sh);
-        const bool wantGpu16 = snap.buf && !gpuFrame && inside && !cpuOverlays && !colorCpu && n16Idx >= 0 &&
-                               !gammaCpu && conv16Support_[n16Idx] != 0;
-        // Converted on the CPU after frames converted on the GPU: frame_ and the staging surface
-        // hold an older frame, so all of it, as when the gamma ramp changes.
-        if (snap.buf && !gpuFrame && !wantGpuPal8 && !wantGpu16 &&
-            (gammaChanged || shownKind_ != PresentKind::kStaging32)) {
-            area = src;
-            needAll = true;
-        }
-        // The CPU frame converted here, before the shared device is taken: the game's
-        // Direct3D calls wait for that lock, and conversion is the slow part (the lock then
-        // covers a row copy into the staging surface only). frame_ holds the last converted
-        // frame, as staging_ does: a new size converts it whole.
-        double convertTime = 0;
-        if (frameW_ != sw || frameH_ != sh) {
-            frame_.assign(size_t(sw) * sh, 0);
-            frameW_ = sw;
-            frameH_ = sh;
-            if (snap.buf) {
-                area = src;  // (the reference to the pixels is held: all of them)
-                needAll = true;
-            }
-        }
-        if (snap.buf && !gpuFrame && !wantGpuPal8 && !wantGpu16) {
-            const double t0 = Seconds();
-            uint32_t* const at = frame_.data() + size_t(area.top - src.top) * sw + (area.left - src.left);
-            Convert(snap, area, at, int(sw * 4));
-            if (colorCpu) ApplyColorCpu(at, int(sw), area.right - area.left, area.bottom - area.top, color);
-            if (cpuOverlays) {
-                OverlayGdi g = {nullptr, 0, 0, src.left, src.top};
-                if (windowed && OverlaysKeyedOnDest(overlays) && CaptureGdi(hwnd, LONG(sw), LONG(sh))) {
-                    g.px = gdi_.data();
-                    g.w = gdiW_;
-                    g.h = gdiH_;
-                }
-                DrawOverlays(overlays, snap.buf, src, frame_.data(), sw, windowed ? &g : nullptr);
-            }
-            convertTime = Seconds() - t0;
-        } else if (snap.buf && !gpuFrame && (wantGpuPal8 || wantGpu16)) {
-            // Snapshot raw 8/16-bit pixels before taking gpu.Lock() so fast software games
-            // cannot flip and clear snap.buf while the presenter waits for the device lock.
-            const double t0 = Seconds();
-            const int wantBpp = wantGpuPal8 ? 1 : 2;
-            const bool rawReset = rawW_ != sw || rawH_ != sh || rawBpp_ != wantBpp || needAll ||
-                                  (wantGpuPal8 ? shownKind_ != PresentKind::kPal8
-                                               : shownKind_ != PresentKind::kNative16);
-            if (rawW_ != sw || rawH_ != sh || rawBpp_ != wantBpp) {
-                rawFrame_.assign(size_t(sw) * sh * size_t(wantBpp), 0);
-                rawW_ = sw;
-                rawH_ = sh;
-                rawBpp_ = wantBpp;
-            }
-            const RECT rawCopy = rawReset ? src : area;
-            if (!IsRectEmpty(&rawCopy)) {
-                const int rawPitch = int(sw) * wantBpp;
-                const size_t rowBytes = size_t(rawCopy.right - rawCopy.left) * size_t(wantBpp);
-                const size_t srcXOff = size_t(rawCopy.left) * size_t(wantBpp);
-                uint8_t* dstRow = rawFrame_.data() + size_t(rawCopy.top - src.top) * rawPitch +
-                                  size_t(rawCopy.left - src.left) * size_t(wantBpp);
-                for (LONG y = rawCopy.top; y < rawCopy.bottom; y++, dstRow += rawPitch)
-                    memcpy(dstRow, snap.buf->Row(y) + srcXOff, rowBytes);
-            }
-            convertTime = Seconds() - t0;
-        }
-        // The GPU path: what changed in the overlays decoded now, without the device's lock.
-        OverlayGdi ovGdi = {nullptr, 0, 0, src.left, src.top};
-        if (!overlays.empty() && !cpuOverlays) {
-            if (keyPrimary && CaptureGdi(hwnd, LONG(sw), LONG(sh))) {
-                ovGdi.px = gdi_.data();
-                ovGdi.w = gdiW_;
-                ovGdi.h = gdiH_;
-            }
-            PrepareOverlays(ovGpu_, overlays, keyPrimary, src, keyPrimary ? &ovGdi : nullptr);
-        }
-        // The shared device again (taken after g_lock, never the other way round: the game's
-        // Direct3D calls hold g_lock and then take it). It may have been lost meanwhile,
-        // taking the staging surface with it.
-        Gpu& gpu = dd_->GetGpu();
-        gpu.Lock();
-        gpu.CloseScene();  // a game's Direct3D scene: D3D9 presents only outside one
-        IDirect3DDevice9* const d = gpu.CurrentDevice();  // (reset only in the first section, before g_lock)
-        if (!d || !gpu.PrepareTarget(hwnd, bw, bh, dd_->FlipsWithoutVsync())) {
-            gpu.Unlock();
-            if (snap.buf) snap.buf->Release();
-            stagingStale_ = true;
-            active_ = false;
-            PublishPresented(seq);  // (a Flip waiting for this frame goes on: none is coming)
-            continue;
-        }
-        // The frame's source: the render target as it is, or the staging surface the CPU copy
-        // is converted into (also when the render target went meanwhile: read back then).
-        IDirect3DSurface9* source = staging_;
-        IDirect3DSurface9* heldRt = nullptr;
-        RECT sourceRect = {0, 0, LONG(sw), LONG(sh)};
-        // The frame as converted: what overlays' destination keys are compared with (the
-        // staging surface has the gamma ramp in: the key gets it too).
-        IDirect3DSurface9* keySrc = staging_;
-        RECT keyRect = sourceRect;
-        uint8_t keyGamma[3][256];
-        bool keyGammaOn = false;
-        if (!overlays.empty()) {
-            EnterCriticalSection(&gammaLock_);
-            keyGammaOn = gammaActive_;
-            if (keyGammaOn) memcpy(keyGamma, gammaLut_, sizeof(keyGamma));
-            LeaveCriticalSection(&gammaLock_);
-        }
-        bool handled = false;
-        if (gpuFrame && snap.buf) {
-            shownKind_ = PresentKind::kNone;
-            int times = 1;  // (resolution=: the image so many times its surface's size)
-            if (IDirect3DSurface9* rt = GpuNewestSurface(snap.buf, &times)) {
-                rt->AddRef();  // snap.buf may hold the last reference to it: released after Present
-                heldRt = rt;
-                source = rt;
-                sourceRect = {src.left * times, src.top * times, src.right * times, src.bottom * times};
-                keySrc = rt;
-                keyRect = sourceRect;
-                keyGammaOn = false;  // (before ApplyGammaGpu)
-                if (snap.fmt.pal8) {
-                    if (IDirect3DSurface9* q = PaletteFrameGpu(gpu, palFrame_, rt, src, snap.pal)) {
-                        source = keySrc = q;
-                        sourceRect = keyRect = {0, 0, src.right - src.left, src.bottom - src.top};
-                    } else {
-                        MarkDirty();  // (read back from the next frame on)
-                    }
-                }
-                if (gammaOn) {
-                    if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
-                        source = g;
-                        sourceRect = {0, 0, sourceRect.right - sourceRect.left, sourceRect.bottom - sourceRect.top};
-                    } else if (GammaOnCpu(sw, sh)) {
-                        MarkDirty();  // (the CPU applies it from the next frame on)
-                    }
-                }
-                snap.buf->Release();
-                snap.buf = nullptr;
-                handled = true;
-            }
-        }
-        if (!gpuFrame && snap.buf) {
-            if (wantGpuPal8) {
-                const bool full = needAll || shownKind_ != PresentKind::kPal8;
-                if (IDirect3DSurface9* out = PresentPal8Gpu(d, snap.buf, snap.serial, snap.pal, rawFrame_.data(),
-                                                            int(sw), src, area, full, gamma, gammaVersion)) {
-                    source = keySrc = out;
-                    shownKind_ = PresentKind::kPal8;
-                    snap.buf->Release();
-                    snap.buf = nullptr;
-                    handled = true;
-                    static bool loggedPal8;
-                    if (!loggedPal8) {
-                        loggedPal8 = true;
-                        DD2D9_LOG("presenter: 8-bit palettized frames converted on the GPU");
-                    }
-                }
-            } else if (wantGpu16) {
-                const bool full = needAll || shownKind_ != PresentKind::kNative16;
-                if (IDirect3DSurface9* out =
-                        Present16Gpu(d, snap.fmt, rawFrame_.data(), int(sw * 2), src, area, full)) {
-                    source = keySrc = out;
-                    keyGammaOn = false;
-                    shownKind_ = PresentKind::kNative16;
-                    if (gammaOn) {
-                        if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
-                            source = g;
-                            sourceRect = {0, 0, LONG(sw), LONG(sh)};
-                        } else if (GammaOnCpu(sw, sh)) {
-                            MarkDirty();
-                        }
-                    }
-                    snap.buf->Release();
-                    snap.buf = nullptr;
-                    handled = true;
-                    static bool logged16;
-                    if (!logged16) {
-                        logged16 = true;
-                        DD2D9_LOG("presenter: 16-bit frames converted on the GPU");
-                    }
-                }
-            }
-        }
-        if (snap.buf) {
-            // (A GPU frame whose render target went meanwhile, or a GPU conversion fallback: converted now.)
-            if (gpuFrame || wantGpuPal8 || wantGpu16) {
-                if (shownKind_ != PresentKind::kStaging32) area = src;
-                const double t0 = Seconds();
-                Convert(snap, area, frame_.data() + size_t(area.top - src.top) * sw + (area.left - src.left), int(sw * 4));
-                convertTime = Seconds() - t0;
-            }
-            if (EnsureStaging(d, sw, sh)) {
-                source = keySrc = staging_;
-                RECT dst = {area.left - src.left, area.top - src.top, area.right - src.left, area.bottom - src.top};
-                D3DLOCKED_RECT lr;
-                if (!IsRectEmpty(&dst) && SUCCEEDED(staging_->LockRect(&lr, &dst, 0))) {
-                    const size_t rowBytes = size_t(dst.right - dst.left) * 4;
-                    for (LONG y = dst.top; y < dst.bottom; y++)
-                        memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y - dst.top) * lr.Pitch,
-                               frame_.data() + size_t(y) * sw + dst.left, rowBytes);
-                    staging_->UnlockRect();
-                    shownKind_ = PresentKind::kStaging32;
-                } else if (!IsRectEmpty(&dst)) {
-                    stagingStale_ = true;  // convert everything next time
-                    shownKind_ = PresentKind::kNone;
-                }
-            } else {
-                source = keySrc = nullptr;
-                stagingStale_ = true;
-                shownKind_ = PresentKind::kNone;
-            }
-            snap.buf->Release();
-        } else if (!handled && !gpuFrame) {
-            IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
-            if (shownKind_ == PresentKind::kPal8 && convOut_) {
-                source = keySrc = convOut_;
-            } else if (shownKind_ == PresentKind::kNative16 && cur16) {
-                source = keySrc = cur16;
-                keyGammaOn = false;
-                if (gammaOn) {
-                    if (IDirect3DSurface9* g = ApplyGammaGpu(d, source, sourceRect)) {
-                        source = g;
-                        sourceRect = {0, 0, LONG(sw), LONG(sh)};
-                    } else if (GammaOnCpu(sw, sh)) {
-                        MarkDirty();
-                    }
-                }
-            } else if (staging_) {
-                source = keySrc = staging_;
-            } else {
-                source = keySrc = nullptr;
-            }
-        }
-        CountPresent(lockTime, convertTime,
-                     double(area.right - area.left) * (area.bottom - area.top) / (double(sw) * sh));
-        // The primary's colour controls, over the frame as it is shown by now (overlays get
-        // their own as they're drawn). Without pixel shaders, by the CPU from the next frame on.
-        if (source && colorOn && !colorCpu) {
-            if (IDirect3DSurface9* c = ApplyColorGpu(d, source, sourceRect, color)) {
-                source = c;
-                sourceRect = {0, 0, sourceRect.right - sourceRect.left, sourceRect.bottom - sourceRect.top};
-            } else if (ColorOnCpu(sw, sh)) {
-                MarkDirty();
-            }
-        }
-
-        if (source) if (IDirect3DSurface9* bb = gpu.TargetBackBuffer()) {
-            // Fitted into the target area of the back buffer (the client area's part on the
-            // screen, see DDraw::PresentTarget).
-            RECT tg;
-            const RECT whole = {0, 0, LONG(bw), LONG(bh)};
-            if (!IntersectRect(&tg, &target, &whole)) tg = whole;
-            RECT dst = FitRect(sw, sh, UINT(tg.right - tg.left), UINT(tg.bottom - tg.top), modeSource);
-            OffsetRect(&dst, tg.left, tg.top);
-            // ColorFill rather than Clear: Clear works on the device's render target, which the
-            // back buffer needn't be. Only the frame's part (the device's back buffer is larger).
-            if (dst.left > 0 || dst.top > 0 || dst.right < LONG(bw) || dst.bottom < LONG(bh))
-                d->ColorFill(bb, &whole, D3DCOLOR_XRGB(0, 0, 0));
-            const UINT dw = UINT(dst.right - dst.left), dh = UINT(dst.bottom - dst.top);
-            const UINT iw = UINT(sourceRect.right - sourceRect.left), ih = UINT(sourceRect.bottom - sourceRect.top);
-            const bool same = dw == iw && dh == ih;
-            IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
-            if (same || g_config.filter == 0) {
-                if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_POINT)) &&
-                    source == cur16 && cur16 && EnsureConvOut(d, sw, sh) &&
-                    SUCCEEDED(d->StretchRect(cur16, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
-                    const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
-                    d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_POINT);
-                }
-            } else if (g_config.filter == 2 && dw > iw && dh > ih && DrawSharp(d, source, sourceRect, bb, dst)) {
-                // Sharp bilinear: drawn.
-            } else if (g_config.filter == 2 && dw > iw && dh > ih &&
-                       EnsurePrescaled(d, iw * ((std::max(dw, dh * iw / ih) + iw - 1) / iw),
-                                       ih * ((std::max(dw, dh * iw / ih) + iw - 1) / iw))) {
-                // Without pixel shaders: enlarged with point sampling by the whole factor at
-                // or above the scale (sharp pixels), then linear down to the size: only the
-                // pixel edges blend, as near as StretchRect gets to the shader.
-                d->StretchRect(source, &sourceRect, prescaled_, nullptr, D3DTEXF_POINT);
-                d->StretchRect(prescaled_, nullptr, bb, &dst, D3DTEXF_LINEAR);
-            } else {
-                if (FAILED(d->StretchRect(source, &sourceRect, bb, &dst, D3DTEXF_LINEAR)) &&
-                    source == cur16 && cur16 && EnsureConvOut(d, sw, sh) &&
-                    SUCCEEDED(d->StretchRect(cur16, &sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
-                    const RECT cr16 = {0, 0, LONG(sw), LONG(sh)};
-                    d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_LINEAR);
-                }
-            }
-            if (!overlays.empty() && !cpuOverlays &&
-                !DrawOverlaysGpu(ovGpu_, gpu, d, overlays, bb, src, dst, keySrc, keyRect, keyPrimary ? &ovGdi : nullptr,
-                                 gdiSeq_, keyGammaOn ? keyGamma : nullptr))
-                MarkDirty();  // no pixel shaders after all: the CPU path in the next frame
-            bb->Release();
-        }
-        if (!gpu.DrewSincePresent()) DrawCall(gpu, d);
-        LARGE_INTEGER presentAt;
-        QueryPerformanceCounter(&presentAt);
-        const HRESULT hr = gpu.PresentTarget();
-        if (heldRt) heldRt->Release();
-        gpu.Unlock();
-        if (SUCCEEDED(hr)) {
-            LARGE_INTEGER now;
-            QueryPerformanceCounter(&now);
-            lastPresent_ = now.QuadPart;
-            if (pacedPeriod && pacer_.Presented(presentAt.QuadPart, now.QuadPart, pacedPeriod))
-                DD2D9_LOG("presenter: presents wait for the refresh: one a refresh from here on, paced not to hold the game up");
-        }
-        active_ = SUCCEEDED(hr);
-        if (FAILED(hr)) DD2D9_LOG("Present failed: 0x%08lx", hr);
-        else if (!IsRectEmpty(&area)) ClaimWindow(hwnd, this);  // a changed frame: the window shows this one
-
-        PublishPresented(seq);
+        ConvertFrame(f);
+        ShowFrame(f, pacedPeriod);
     }
     active_ = false;
     LeaveGpu();
+}
+
+// Waits until the next present is due. The refresh's period while no present is to wait long for
+// the refresh (pacer_'s), else 0.
+int64_t Presenter::WaitTurn() {
+    // Under the compositor Present doesn't wait (see gpu.cpp), nor with vsync=off or for a
+    // Direct3D game flipping without vsync (Gpu::PrepareTarget): presents at least half a
+    // refresh apart, for a game that blits to its primary or flips as fast as it can (its
+    // newest frame shown, not every one of thousands, which took the converting and the
+    // upload from its own drawing: 2D tests at under half their rate with vsync=off).
+    // (Half: a game that flips, a period apart, is never held back by it.)
+    int64_t pacedPeriod = 0;
+    if (lastPresent_) {
+        int64_t vblank, period;
+        if (Gpu::CompositorClock(&vblank, &period)) {
+            SleepUntilQpc(lastPresent_ + period / 2);
+        } else if (g_config.vsync == kVSyncOff || dd_->FlipsWithoutVsync()) {
+            dd_->VBlankClock(&vblank, &period);  // (the refresh rate's period without the compositor)
+            pacedPeriod = period;
+            SleepUntilQpc(pacer_.Waits() ? pacer_.Next(QpcNow(), period) : lastPresent_ + period / 2);
+        } else if (blitted_) {
+            // A game that only blits to its primary (in a window, or fullscreen without a flip
+            // chain) waits for no present, as with ddraw.dll. They still come at vblanks, but
+            // on the pacer's schedule: waited for with the device held, each held up the
+            // game's next drawing on the GPU, a frame a refresh for good.
+            dd_->VBlankClock(&vblank, &period);
+            pacedPeriod = period;
+            if (pacer_.Waits()) SleepUntilQpc(pacer_.Next(QpcNow(), period));
+        } else {
+            pacer_.Reset();
+        }
+    }
+    return pacedPeriod;
+}
+
+// The window the primary is shown in, and what of the primary where in it. False: nothing to show.
+bool Presenter::LookAtWindow(Frame& f) {
+    // When there is nothing to show (no primary, no window, minimized), mark the
+    // presenter inactive so Flip() doesn't wait for presents that won't come.
+    // Only those paths clear it: Flip() checks it right after waking us.
+    bool havePrimary;
+    bool superseded;
+    {
+        Guard l;
+        // In the background (focus lost) nothing is shown, and no device may be
+        // created: the window is about to be minimized.
+        // A game that made a new DirectDraw object without releasing this one
+        // shows that one's primary: two presenters would fight over the window.
+        // A lost primary (the display mode changed, or the game left exclusive mode
+        // and went on with another DirectDraw object) holds nothing current until
+        // the game restores it: showing it would cover what the game draws now.
+        superseded = dd_->Superseded();
+        havePrimary = dd_->primary != nullptr && !dd_->primary->IsLost() && !dd_->Suspended() && !superseded;
+        if (havePrimary) f.hwnd = dd_->PresentWindow();
+        if (f.hwnd) f.src = dd_->PresentSource(f.hwnd);
+        if (f.hwnd) f.target = dd_->PresentTarget(f.hwnd);
+        f.modeSource = dd_->ShowsMode() && dd_->Exclusive();
+        blitted_ = havePrimary && (!dd_->Exclusive() || !dd_->primary->chainNext);
+    }
+    if (!havePrimary || !f.hwnd || !IsWindow(f.hwnd) || IsIconic(f.hwnd)) {
+        if (superseded) LeaveGpu();  // the window belongs to the other object's device
+        ReleaseWindows(this);  // showing nothing: the others' frames refresh again
+        active_ = false;
+        stagingStale_ = true;  // the device may go meanwhile: start over with a full frame
+        return false;
+    }
+    RECT cr;
+    GetClientRect(f.hwnd, &cr);
+    f.bw = UINT(std::max<LONG>(cr.right, 1)), f.bh = UINT(std::max<LONG>(cr.bottom, 1));
+    f.sw = UINT(f.src.right - f.src.left), f.sh = UINT(f.src.bottom - f.src.top);
+    if (int(f.sw) <= 0 || int(f.sh) <= 0) {
+        active_ = false;
+        return false;
+    }
+    return true;
+}
+
+// The shared device made, and a back buffer for the window. False: not now.
+bool Presenter::DeviceReady(Frame& f) {
+    // The shared device, presenting into the window (see Gpu::PrepareTarget).
+    bool ready;
+    {
+        Gpu& gpu = dd_->GetGpu();
+        GpuGuard g(gpu);
+        if (!usingGpu_) {
+            gpu.AddOwner(this);
+            usingGpu_ = true;
+            stagingStale_ = true;
+        }
+        gpu.SetWindowHint(f.hwnd);
+        gpu.PresenterThreadHere();
+        IDirect3DDevice9* d = gpu.Ensure();
+        ready = d && gpu.PrepareTarget(f.hwnd, f.bw, f.bh, dd_->FlipsWithoutVsync());
+    }
+    if (!ready) {
+        active_ = false;
+        Sleep(50);
+        return false;
+    }
+    // Creating the device takes a while: if meanwhile another DirectDraw object took over
+    // or the game lost focus, don't present.
+    bool supersededNow;
+    {
+        Guard l;
+        supersededNow = dd_->Superseded();
+    }
+    if (dd_->Suspended() || supersededNow) {
+        SetEvent(dirtyEvent_);  // handle it right away in the next iteration
+        return false;
+    }
+    return true;
+}
+
+// What to show of the primary, and what of it changed. False: there is none any more.
+bool Presenter::TakeFrame(Frame& f) {
+    // Under g_lock, only find out what changed and take a reference to the
+    // pixels: they are converted without it, so the game's Blt, Lock and Flip
+    // never wait for the conversion.
+    bool primaryExists = false;
+    {
+        Guard l;
+        const double t0 = Seconds();
+        Surface* p = dd_->primary;
+        if (p) {
+            primaryExists = true;
+            f.seq = ++convertSeq_;
+            RECT changed;
+            bool all = dd_->TakeDirty(&changed);
+            // The primary's gamma ramp and colour controls where the GPU can't apply them (no
+            // pixel shaders: GammaOnCpu, ColorOnCpu): applied to the frame as the CPU copy is
+            // converted (a frame Direct3D drew read back for them); the colour controls to
+            // the whole frame as that starts or stops.
+            EnterCriticalSection(&gammaLock_);
+            f.colorOn = colorActive_;
+            f.color = color_;
+            f.gammaOn = gammaActive_;
+            f.gammaVersion = gammaVersion_;
+            memcpy(f.gamma, gammaLut_, sizeof(f.gamma));
+            f.gammaCpu = f.gammaOn && GammaOnCpu(f.sw, f.sh);
+            LeaveCriticalSection(&gammaLock_);
+            f.gammaChanged = f.gammaVersion != lastGammaVersion_;
+            lastGammaVersion_ = f.gammaVersion;
+            f.colorCpu = f.colorOn && ColorOnCpu(f.sw, f.sh);
+            // The staging surface holds the last converted frame: a partial update
+            // needs it to show this very surface and buffer, at the same position.
+            all = all || stagingStale_ || !EqualRect(&f.src, &lastSrc_) || p != lastPrimary_ || p->buf != lastBuf_ ||
+                  f.colorCpu != colorCpuShown_ || shownKind_ == PresentKind::kNone;
+            colorCpuShown_ = f.colorCpu;
+            // Overlays shown on it: drawn over the frame in the back buffer (DrawOverlaysGpu),
+            // or without pixel shaders laid over the whole frame on the CPU, converted whole
+            // (and the next frame too, see stagingStale_ below: what they covered comes back).
+            TakeOverlays(p, &f.overlays);
+            f.windowed = !dd_->Exclusive();
+            f.cpuOverlays = !f.overlays.empty() && !OverlayGpuUsable(ovGpu_);
+            if (f.cpuOverlays) all = true;
+            if (!f.overlays.empty() && !f.cpuOverlays && f.windowed && OverlaysKeyedOnDest(f.overlays)) {
+                f.keyPrimary = p->buf;
+                f.keyPrimary->AddRef();
+            }
+            if (p->dcOut) all = true;  // GDI may be drawing anywhere
+            else if (p->lockCount) UnionRect(&changed, &changed, &p->lockArea);  // being written right now
+            f.needAll = all;
+            f.inside = f.src.left >= 0 && f.src.top >= 0 && f.src.right <= p->buf->w && f.src.bottom <= p->buf->h;
+            if (all || (f.gammaChanged && !p->buf->fmt.pal8)) f.area = f.src;
+            else if (!IntersectRect(&f.area, &changed, &f.src)) SetRectEmpty(&f.area);
+            // Direct3D drew into it since the CPU copy was made: shown straight from
+            // its render target, the whole frame (the staging surface no longer holds it),
+            // a palettized one through its palette (PaletteFrameGpu). One goes through its
+            // CPU copy (read back now) instead where that can't be done (no pixel shaders),
+            // for a source rectangle outside the surface (a window partly off the screen),
+            // which StretchRect would refuse, with overlays laid over it on the CPU, and with a
+            // gamma ramp or colour controls the CPU applies.
+            if (p->buf->fmt.pal8 && !palFrame_) {
+                try {
+                    palFrame_ = NewPaletteFrame();
+                } catch (const std::bad_alloc&) {
+                    // (read back, as without pixel shaders)
+                }
+            }
+            const bool palCpu = p->buf->fmt.pal8 && (!palFrame_ || PaletteFrameFailed(palFrame_));
+            if (!IsRectEmpty(&f.area) && p->buf->gpu && p->buf->cpuStale &&
+                (palCpu || !f.inside || f.cpuOverlays || f.gammaCpu || f.colorCpu)) {
+                GpuCpuAccess(p, false);
+                f.area = f.src;
+            }
+            // (resolution=: also one Direct3D drew larger that the CPU wrote over since, its
+            // writes sent up into it, for the pixels Direct3D drew there to be shown.)
+            const bool larger = g_config.scale != 1 && f.inside && !f.cpuOverlays && !f.gammaCpu && !f.colorCpu;
+            if (!IsRectEmpty(&f.area) && p->buf->gpu && (p->buf->cpuStale || (larger && GpuSyncLarge(p)))) {
+                f.gpuFrame = true;
+                f.area = f.src;
+                stagingStale_ = true;
+            }
+            if (!IsRectEmpty(&f.area) || (f.gammaChanged && p->buf->fmt.pal8 && !f.gpuFrame)) {
+                f.snap.buf = p->buf;
+                f.snap.buf->AddRef();
+                f.snap.fmt = f.snap.buf->fmt;
+                f.snap.serial = (p->lockCount || p->dcOut) ? NextCpuSerial() : p->buf->cpuSerial;
+                if (f.snap.fmt.pal8) {
+                    const Palette* sp = p->ShownPalette();
+                    memcpy(f.snap.pal, sp ? sp->entries : dd_->defaultPalette, sizeof(f.snap.pal));
+                }
+            }
+            lastSrc_ = f.src;
+            lastPrimary_ = p;
+            lastBuf_ = p->buf;
+            if (!f.gpuFrame) stagingStale_ = f.cpuOverlays;
+            DD2D9_TRACE("present #%llu: primary %p, area %ld,%ld-%ld,%ld, palette %p v%lu",
+                       static_cast<unsigned long long>(f.seq), static_cast<void*>(p), f.area.left, f.area.top,
+                       f.area.right, f.area.bottom, static_cast<const void*>(p->ShownPalette()),
+                       p->ShownPalette() ? p->ShownPalette()->version : 0);
+        }
+        f.lockTime = Seconds() - t0;
+    }
+    return primaryExists;
+}
+
+// The frame's pixels converted, or copied for the GPU to convert, as far as that needs no device.
+void Presenter::ConvertFrame(Frame& f) {
+    // Decide whether this software frame can be converted directly on the GPU.
+    const int n16Idx = (f.snap.buf && !f.gpuFrame) ? Native16Index(f.snap.fmt) : -1;
+    f.wantGpuPal8 = f.snap.buf && !f.gpuFrame && f.inside && !f.cpuOverlays && !f.colorCpu && f.snap.fmt.pal8 &&
+                    !pal8Failed_ && !pal8Fail_.Is(f.sw, f.sh);
+    f.wantGpu16 = f.snap.buf && !f.gpuFrame && f.inside && !f.cpuOverlays && !f.colorCpu && n16Idx >= 0 &&
+                  !f.gammaCpu && conv16Support_[n16Idx] != 0;
+    // Converted on the CPU after frames converted on the GPU: frame_ and the staging surface
+    // hold an older frame, so all of it, as when the gamma ramp changes.
+    if (f.snap.buf && !f.gpuFrame && !f.wantGpuPal8 && !f.wantGpu16 &&
+        (f.gammaChanged || shownKind_ != PresentKind::kStaging32)) {
+        f.area = f.src;
+        f.needAll = true;
+    }
+    // The CPU frame converted here, before the shared device is taken: the game's
+    // Direct3D calls wait for that lock, and conversion is the slow part (the lock then
+    // covers a row copy into the staging surface only). frame_ holds the last converted
+    // frame, as staging_ does: a new size converts it whole.
+    if (frameW_ != f.sw || frameH_ != f.sh) {
+        frame_.assign(size_t(f.sw) * f.sh, 0);
+        frameW_ = f.sw;
+        frameH_ = f.sh;
+        if (f.snap.buf) {
+            f.area = f.src;  // (the reference to the pixels is held: all of them)
+            f.needAll = true;
+        }
+    }
+    if (f.snap.buf && !f.gpuFrame && !f.wantGpuPal8 && !f.wantGpu16) {
+        const double t0 = Seconds();
+        uint32_t* const at = frame_.data() + size_t(f.area.top - f.src.top) * f.sw + (f.area.left - f.src.left);
+        Convert(f.snap, f.area, at, int(f.sw * 4));
+        if (f.colorCpu) ApplyColorCpu(at, int(f.sw), f.area.right - f.area.left, f.area.bottom - f.area.top, f.color);
+        if (f.cpuOverlays) {
+            OverlayGdi g = {nullptr, 0, 0, f.src.left, f.src.top};
+            if (f.windowed && OverlaysKeyedOnDest(f.overlays) && CaptureGdi(f.hwnd, LONG(f.sw), LONG(f.sh))) {
+                g.px = gdi_.data();
+                g.w = gdiW_;
+                g.h = gdiH_;
+            }
+            DrawOverlays(f.overlays, f.snap.buf, f.src, frame_.data(), f.sw, f.windowed ? &g : nullptr);
+        }
+        f.convertTime = Seconds() - t0;
+    } else if (f.snap.buf && !f.gpuFrame && (f.wantGpuPal8 || f.wantGpu16)) {
+        // Snapshot raw 8/16-bit pixels before taking gpu.Lock() so fast software games
+        // cannot flip and clear snap.buf while the presenter waits for the device lock.
+        const double t0 = Seconds();
+        const int wantBpp = f.wantGpuPal8 ? 1 : 2;
+        const bool rawReset = rawW_ != f.sw || rawH_ != f.sh || rawBpp_ != wantBpp || f.needAll ||
+                              (f.wantGpuPal8 ? shownKind_ != PresentKind::kPal8
+                                             : shownKind_ != PresentKind::kNative16);
+        if (rawW_ != f.sw || rawH_ != f.sh || rawBpp_ != wantBpp) {
+            rawFrame_.assign(size_t(f.sw) * f.sh * size_t(wantBpp), 0);
+            rawW_ = f.sw;
+            rawH_ = f.sh;
+            rawBpp_ = wantBpp;
+        }
+        const RECT rawCopy = rawReset ? f.src : f.area;
+        if (!IsRectEmpty(&rawCopy)) {
+            const int rawPitch = int(f.sw) * wantBpp;
+            const size_t rowBytes = size_t(rawCopy.right - rawCopy.left) * size_t(wantBpp);
+            const size_t srcXOff = size_t(rawCopy.left) * size_t(wantBpp);
+            uint8_t* dstRow = rawFrame_.data() + size_t(rawCopy.top - f.src.top) * rawPitch +
+                              size_t(rawCopy.left - f.src.left) * size_t(wantBpp);
+            for (LONG y = rawCopy.top; y < rawCopy.bottom; y++, dstRow += rawPitch)
+                memcpy(dstRow, f.snap.buf->Row(y) + srcXOff, rowBytes);
+        }
+        f.convertTime = Seconds() - t0;
+    }
+    // The GPU path: what changed in the overlays decoded now, without the device's lock.
+    f.ovGdi = {nullptr, 0, 0, f.src.left, f.src.top};
+    if (!f.overlays.empty() && !f.cpuOverlays) {
+        if (f.keyPrimary && CaptureGdi(f.hwnd, LONG(f.sw), LONG(f.sh))) {
+            f.ovGdi.px = gdi_.data();
+            f.ovGdi.w = gdiW_;
+            f.ovGdi.h = gdiH_;
+        }
+        PrepareOverlays(ovGpu_, f.overlays, f.keyPrimary, f.src, f.keyPrimary ? &f.ovGdi : nullptr);
+    }
+}
+
+// The frame through the GPU into the window, and presented.
+void Presenter::ShowFrame(Frame& f, int64_t pacedPeriod) {
+    // The shared device again (taken after g_lock, never the other way round: the game's
+    // Direct3D calls hold g_lock and then take it). It may have been lost meanwhile,
+    // taking the staging surface with it.
+    Gpu& gpu = dd_->GetGpu();
+    const double asked = Seconds();
+    gpu.Lock();
+    const double got = Seconds();
+    f.deviceTime = got - asked;
+    gpu.CloseScene();  // a game's Direct3D scene: D3D9 presents only outside one
+    IDirect3DDevice9* const d = gpu.CurrentDevice();  // (reset only in the first section, before g_lock)
+    if (!d || !gpu.PrepareTarget(f.hwnd, f.bw, f.bh, dd_->FlipsWithoutVsync())) {
+        gpu.Unlock();
+        if (f.snap.buf) f.snap.buf->Release();
+        stagingStale_ = true;
+        active_ = false;
+        PublishPresented(f.seq);  // (a Flip waiting for this frame goes on: none is coming)
+        return;
+    }
+    ChooseSource(gpu, d, f);
+    // The primary's colour controls, over the frame as it is shown by now (overlays get
+    // their own as they're drawn). Without pixel shaders, by the CPU from the next frame on.
+    if (f.source && f.colorOn && !f.colorCpu) {
+        if (IDirect3DSurface9* c = ApplyColorGpu(d, f.source, f.sourceRect, f.color)) {
+            f.source = c;
+            f.sourceRect = {0, 0, f.sourceRect.right - f.sourceRect.left, f.sourceRect.bottom - f.sourceRect.top};
+        } else if (ColorOnCpu(f.sw, f.sh)) {
+            MarkDirty();
+        }
+    }
+
+    if (f.source) DrawIntoWindow(gpu, d, f);
+    if (!gpu.DrewSincePresent()) DrawCall(gpu, d);
+    const bool timed = pacedPeriod && pacer_.WantsWait();
+    if (timed) gpu.MarkPresent(false);
+    const int64_t presentAt = QpcNow();
+    const HRESULT hr = gpu.PresentTarget();
+    const int64_t now = QpcNow();
+    if (timed && SUCCEEDED(hr)) gpu.MarkPresent(true);
+    if (f.heldRt) f.heldRt->Release();
+    f.heldTime = Seconds() - got;
+    gpu.Unlock();
+    active_ = SUCCEEDED(hr);
+    if (FAILED(hr)) DD2D9_LOG("Present failed: 0x%08lx", hr);
+    else if (!IsRectEmpty(&f.area)) ClaimWindow(f.hwnd, this);  // a changed frame: the window shows this one
+    PublishPresented(f.seq);
+    if (SUCCEEDED(hr)) {
+        lastPresent_ = now;
+        if (pacedPeriod) {
+            int64_t from = presentAt, to = now;
+            if (timed) gpu.PresentWaited(&from, &to, presentAt + pacedPeriod * 3 / 4);  // (not into the next one's turn)
+            f.waitTime = SecondsOf(to - from);
+            if (pacer_.Presented(now - presentAt, to - from, pacedPeriod) && !loggedWaits_) {
+                loggedWaits_ = true;
+                DD2D9_LOG("presenter: presents wait for the refresh: one a refresh from here on, paced not to hold the game up");
+            }
+        }
+    }
+    CountPresent(f);
+}
+
+// The surface shown: a render target, or what the frame was converted into, sent to the GPU now.
+void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
+    // The frame's source: the render target as it is, or the staging surface the CPU copy
+    // is converted into (also when the render target went meanwhile: read back then).
+    f.source = staging_;
+    f.sourceRect = {0, 0, LONG(f.sw), LONG(f.sh)};
+    // The frame as converted: what overlays' destination keys are compared with (the
+    // staging surface has the gamma ramp in: the key gets it too).
+    f.keySrc = staging_;
+    f.keyRect = f.sourceRect;
+    if (!f.overlays.empty()) {
+        EnterCriticalSection(&gammaLock_);
+        f.keyGammaOn = gammaActive_;
+        if (f.keyGammaOn) memcpy(f.keyGamma, gammaLut_, sizeof(f.keyGamma));
+        LeaveCriticalSection(&gammaLock_);
+    }
+    bool handled = false;
+    if (f.gpuFrame && f.snap.buf) {
+        shownKind_ = PresentKind::kNone;
+        int times = 1;  // (resolution=: the image so many times its surface's size)
+        if (IDirect3DSurface9* rt = GpuNewestSurface(f.snap.buf, &times)) {
+            rt->AddRef();  // snap.buf may hold the last reference to it: released after Present
+            f.heldRt = rt;
+            f.source = rt;
+            f.sourceRect = {f.src.left * times, f.src.top * times, f.src.right * times, f.src.bottom * times};
+            f.keySrc = rt;
+            f.keyRect = f.sourceRect;
+            f.keyGammaOn = false;  // (before ApplyGammaGpu)
+            if (f.snap.fmt.pal8) {
+                if (IDirect3DSurface9* q = PaletteFrameGpu(gpu, palFrame_, rt, f.src, f.snap.pal)) {
+                    f.source = f.keySrc = q;
+                    f.sourceRect = f.keyRect = {0, 0, f.src.right - f.src.left, f.src.bottom - f.src.top};
+                } else {
+                    MarkDirty();  // (read back from the next frame on)
+                }
+            }
+            if (f.gammaOn) {
+                if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
+                    f.source = g;
+                    f.sourceRect = {0, 0, f.sourceRect.right - f.sourceRect.left, f.sourceRect.bottom - f.sourceRect.top};
+                } else if (GammaOnCpu(f.sw, f.sh)) {
+                    MarkDirty();  // (the CPU applies it from the next frame on)
+                }
+            }
+            f.snap.buf->Release();
+            f.snap.buf = nullptr;
+            handled = true;
+        }
+    }
+    if (!f.gpuFrame && f.snap.buf) {
+        if (f.wantGpuPal8) {
+            const bool full = f.needAll || shownKind_ != PresentKind::kPal8;
+            if (IDirect3DSurface9* out = PresentPal8Gpu(d, f.snap.buf, f.snap.serial, f.snap.pal, rawFrame_.data(),
+                                                        int(f.sw), f.src, f.area, full, f.gamma, f.gammaVersion)) {
+                f.source = f.keySrc = out;
+                shownKind_ = PresentKind::kPal8;
+                f.snap.buf->Release();
+                f.snap.buf = nullptr;
+                handled = true;
+                static bool loggedPal8;
+                if (!loggedPal8) {
+                    loggedPal8 = true;
+                    DD2D9_LOG("presenter: 8-bit palettized frames converted on the GPU");
+                }
+            }
+        } else if (f.wantGpu16) {
+            const bool full = f.needAll || shownKind_ != PresentKind::kNative16;
+            if (IDirect3DSurface9* out =
+                    Present16Gpu(d, f.snap.fmt, rawFrame_.data(), int(f.sw * 2), f.src, f.area, full)) {
+                f.source = f.keySrc = out;
+                f.keyGammaOn = false;
+                shownKind_ = PresentKind::kNative16;
+                if (f.gammaOn) {
+                    if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
+                        f.source = g;
+                        f.sourceRect = {0, 0, LONG(f.sw), LONG(f.sh)};
+                    } else if (GammaOnCpu(f.sw, f.sh)) {
+                        MarkDirty();
+                    }
+                }
+                f.snap.buf->Release();
+                f.snap.buf = nullptr;
+                handled = true;
+                static bool logged16;
+                if (!logged16) {
+                    logged16 = true;
+                    DD2D9_LOG("presenter: 16-bit frames converted on the GPU");
+                }
+            }
+        }
+    }
+    if (f.snap.buf) {
+        // (A GPU frame whose render target went meanwhile, or a GPU conversion fallback: converted now.)
+        if (f.gpuFrame || f.wantGpuPal8 || f.wantGpu16) {
+            if (shownKind_ != PresentKind::kStaging32) f.area = f.src;
+            const double t0 = Seconds();
+            uint32_t* const at = frame_.data() + size_t(f.area.top - f.src.top) * f.sw + (f.area.left - f.src.left);
+            Convert(f.snap, f.area, at, int(f.sw * 4));
+            f.convertTime = Seconds() - t0;
+        }
+        if (EnsureStaging(d, f.sw, f.sh)) {
+            f.source = f.keySrc = staging_;
+            RECT dst = {f.area.left - f.src.left, f.area.top - f.src.top, f.area.right - f.src.left, f.area.bottom - f.src.top};
+            D3DLOCKED_RECT lr;
+            if (!IsRectEmpty(&dst) && SUCCEEDED(staging_->LockRect(&lr, &dst, 0))) {
+                const size_t rowBytes = size_t(dst.right - dst.left) * 4;
+                for (LONG y = dst.top; y < dst.bottom; y++)
+                    memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y - dst.top) * lr.Pitch,
+                           frame_.data() + size_t(y) * f.sw + dst.left, rowBytes);
+                staging_->UnlockRect();
+                shownKind_ = PresentKind::kStaging32;
+            } else if (!IsRectEmpty(&dst)) {
+                stagingStale_ = true;  // convert everything next time
+                shownKind_ = PresentKind::kNone;
+            }
+        } else {
+            f.source = f.keySrc = nullptr;
+            stagingStale_ = true;
+            shownKind_ = PresentKind::kNone;
+        }
+        f.snap.buf->Release();
+    } else if (!handled && !f.gpuFrame) {
+        IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
+        if (shownKind_ == PresentKind::kPal8 && convOut_) {
+            f.source = f.keySrc = convOut_;
+        } else if (shownKind_ == PresentKind::kNative16 && cur16) {
+            f.source = f.keySrc = cur16;
+            f.keyGammaOn = false;
+            if (f.gammaOn) {
+                if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
+                    f.source = g;
+                    f.sourceRect = {0, 0, LONG(f.sw), LONG(f.sh)};
+                } else if (GammaOnCpu(f.sw, f.sh)) {
+                    MarkDirty();
+                }
+            }
+        } else if (staging_) {
+            f.source = f.keySrc = staging_;
+        } else {
+            f.source = f.keySrc = nullptr;
+        }
+    }
+}
+
+// The frame in the window's back buffer, scaled, with the overlays over it.
+void Presenter::DrawIntoWindow(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
+    IDirect3DSurface9* const bb = gpu.TargetBackBuffer();
+    if (!bb) return;
+    // Fitted into the target area of the back buffer (the client area's part on the
+    // screen, see DDraw::PresentTarget).
+    RECT tg;
+    const RECT whole = {0, 0, LONG(f.bw), LONG(f.bh)};
+    if (!IntersectRect(&tg, &f.target, &whole)) tg = whole;
+    RECT dst = FitRect(f.sw, f.sh, UINT(tg.right - tg.left), UINT(tg.bottom - tg.top), f.modeSource);
+    OffsetRect(&dst, tg.left, tg.top);
+    // ColorFill rather than Clear: Clear works on the device's render target, which the
+    // back buffer needn't be. Only the frame's part (the device's back buffer is larger).
+    if (dst.left > 0 || dst.top > 0 || dst.right < LONG(f.bw) || dst.bottom < LONG(f.bh))
+        d->ColorFill(bb, &whole, D3DCOLOR_XRGB(0, 0, 0));
+    const UINT dw = UINT(dst.right - dst.left), dh = UINT(dst.bottom - dst.top);
+    const UINT iw = UINT(f.sourceRect.right - f.sourceRect.left), ih = UINT(f.sourceRect.bottom - f.sourceRect.top);
+    const bool same = dw == iw && dh == ih;
+    IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
+    if (same || g_config.filter == 0) {
+        if (FAILED(d->StretchRect(f.source, &f.sourceRect, bb, &dst, D3DTEXF_POINT)) &&
+            f.source == cur16 && cur16 && EnsureConvOut(d, f.sw, f.sh) &&
+            SUCCEEDED(d->StretchRect(cur16, &f.sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
+            const RECT cr16 = {0, 0, LONG(f.sw), LONG(f.sh)};
+            d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_POINT);
+        }
+    } else if (g_config.filter == 2 && dw > iw && dh > ih && DrawSharp(d, f.source, f.sourceRect, bb, dst)) {
+        // Sharp bilinear: drawn.
+    } else if (g_config.filter == 2 && dw > iw && dh > ih &&
+               EnsurePrescaled(d, iw * ((std::max(dw, dh * iw / ih) + iw - 1) / iw),
+                               ih * ((std::max(dw, dh * iw / ih) + iw - 1) / iw))) {
+        // Without pixel shaders: enlarged with point sampling by the whole factor at
+        // or above the scale (sharp pixels), then linear down to the size: only the
+        // pixel edges blend, as near as StretchRect gets to the shader.
+        d->StretchRect(f.source, &f.sourceRect, prescaled_, nullptr, D3DTEXF_POINT);
+        d->StretchRect(prescaled_, nullptr, bb, &dst, D3DTEXF_LINEAR);
+    } else {
+        if (FAILED(d->StretchRect(f.source, &f.sourceRect, bb, &dst, D3DTEXF_LINEAR)) &&
+            f.source == cur16 && cur16 && EnsureConvOut(d, f.sw, f.sh) &&
+            SUCCEEDED(d->StretchRect(cur16, &f.sourceRect, convOut_, nullptr, D3DTEXF_POINT))) {
+            const RECT cr16 = {0, 0, LONG(f.sw), LONG(f.sh)};
+            d->StretchRect(convOut_, &cr16, bb, &dst, D3DTEXF_LINEAR);
+        }
+    }
+    if (!f.overlays.empty() && !f.cpuOverlays &&
+        !DrawOverlaysGpu(ovGpu_, gpu, d, f.overlays, bb, f.src, dst, f.keySrc, f.keyRect, f.keyPrimary ? &f.ovGdi : nullptr,
+                         gdiSeq_, f.keyGammaOn ? f.keyGamma : nullptr))
+        MarkDirty();  // no pixel shaders after all: the CPU path in the next frame
+    bb->Release();
 }
 
 }  // namespace dd2d9

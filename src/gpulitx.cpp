@@ -3,7 +3,9 @@
 // combination: the position's and normal's instructions replaced, the texture coordinates' too
 // (each stage's own from here on), and its switches settled (vs_2_0 has 256 instruction slots,
 // lit.vsa with all of them on needs most). See gpulit.cpp.
-#include "gpuint.h"
+#include "gpures.h"
+
+#include <d3d9.h>
 
 #include <initializer_list>
 #include <vector>

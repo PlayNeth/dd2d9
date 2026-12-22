@@ -46,6 +46,5 @@ struct OverlayLayer {
 };
 
 bool OverlayKeyShows(const OverlayLayer* l, const Buffer* primaryBits, const RECT& area, const OverlayGdi* gdi);
-float SourceWeight(const OverlayLayer* l, const uint32_t* decoded, LONG x, LONG y, uint32_t argb);
 
 }  // namespace dd2d9

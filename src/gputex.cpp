@@ -1,10 +1,13 @@
-// Direct3D's GPU copies of textures (see gpures.h, gpuint.h).
-#include "gpuint.h"
+// Direct3D's GPU copies of textures (see gpures.h, gputex.h).
+#include "gpuowner.h"
+#include "gpusurf.h"
+#include "gputex.h"
 
 #include "fourcc.h"
 #include "quadpass.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace dd2d9 {
 

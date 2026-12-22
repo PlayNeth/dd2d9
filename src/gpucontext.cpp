@@ -1,6 +1,8 @@
 // The Direct3D 9 side of a Direct3D 7 device: its states, targets and textures (see gpures.h,
-// gpuint.h; its draws: gpudraw.cpp).
-#include "gpuint.h"
+// gpucontextimpl.h; its draws: gpudraw.cpp).
+#include "gpucontextimpl.h"
+#include "gpusurf.h"
+#include "gputex.h"
 
 #include <algorithm>
 #include <cmath>
@@ -383,10 +385,10 @@ void GpuContext::Impl::BindTextures() {
             const DWORD fs[][2] = {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
                                    {D3DSAMP_MIPFILTER, D3DTEXF_NONE}};
             DWORD* set[] = {&minFilterSet[i], &magFilterSet[i], &mipFilterSet[i]};
-            for (int k = 0; k < 3; k++)
-                if (*set[k] != fs[k][1]) {
-                    dev->SetSamplerState(i, D3DSAMPLERSTATETYPE(fs[k][0]), fs[k][1]);
-                    *set[k] = fs[k][1];
+            for (int j = 0; j < 3; j++)
+                if (*set[j] != fs[j][1]) {
+                    dev->SetSamplerState(i, D3DSAMPLERSTATETYPE(fs[j][0]), fs[j][1]);
+                    *set[j] = fs[j][1];
                 }
             continue;
         }
@@ -490,18 +492,18 @@ void GpuContext::Impl::CutoutAddr(DWORD fvf, const void* verts, UINT stride, UIN
     UINT setOff[8] = {};
     bool set2d[8] = {};
     static const UINT kSize[] = {8, 12, 16, 4};
-    for (DWORD k = 0; k < sets; k++) {
-        const DWORD f = (fvf >> (16 + 2 * k)) & 3;
-        setOff[k] = off;
-        set2d[k] = f == 0;
+    for (DWORD i = 0; i < sets; i++) {
+        const DWORD f = (fvf >> (16 + 2 * i)) & 3;
+        setOff[i] = off;
+        set2d[i] = f == 0;
         off += kSize[f];
     }
     for (DWORD i = 0; i < 8; i++) {
         DWORD want[2] = {addr[i][0], addr[i][1]};
-        const DWORD k = tci[i];  // generated coordinates (high bits) and missing sets: the game's
-        if (cutoutStage[i] && k < sets && set2d[k] && setOff[k] + 8 <= stride && verts && count) {
+        const DWORD set = tci[i];  // generated coordinates (high bits) and missing sets: the game's
+        if (cutoutStage[i] && set < sets && set2d[set] && setOff[set] + 8 <= stride && verts && count) {
             float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-            const auto* base = static_cast<const uint8_t*>(verts) + setOff[k];
+            const auto* base = static_cast<const uint8_t*>(verts) + setOff[set];
             for (UINT v = 0; v < count; v++) {
                 const float* uv = reinterpret_cast<const float*>(base + size_t(v) * stride);
                 for (int a = 0; a < 2; a++) {

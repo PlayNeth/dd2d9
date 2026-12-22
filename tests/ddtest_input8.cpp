@@ -5,7 +5,7 @@
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
 
-void Pump();  // (ddtest.cpp)
+#include "testutil.h"
 
 // As ReadMouseMoves (ddtest.cpp), through IDirectInput8 and IDirectInputDevice8: 64 moves of a
 // pixel to the right, sent as a 1000 Hz mouse sends them, read through a buffer of 16

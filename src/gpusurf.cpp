@@ -1,6 +1,7 @@
 // Direct3D's GPU copies of render targets and Z buffers: made, uploaded, read back, copied
-// on the GPU (see gpures.h, gpuint.h).
-#include "gpuint.h"
+// on the GPU (see gpures.h, gpusurf.h).
+#include "gpuowner.h"
+#include "gpusurf.h"
 
 #include "blitint.h"
 #include "quadpass.h"

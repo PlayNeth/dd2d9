@@ -31,37 +31,7 @@
 #include <cstring>
 #include <vector>
 
-static FILE* g_out;
-
-static double Now() {
-    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return double(c.QuadPart) / double(f.QuadPart);
-}
-
-static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
-
-static void Pump() {
-    MSG msg;
-    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
-}
-
-static void SetFormat(DDPIXELFORMAT* pf, int bpp) {
-    memset(pf, 0, sizeof(*pf));
-    pf->dwSize = sizeof(*pf);
-    pf->dwFlags = bpp == 8 ? (DDPF_RGB | DDPF_PALETTEINDEXED8) : DDPF_RGB;
-    pf->dwRGBBitCount = DWORD(bpp);
-    if (bpp == 16) {
-        pf->dwRBitMask = 0xF800;
-        pf->dwGBitMask = 0x07E0;
-        pf->dwBBitMask = 0x001F;
-    } else if (bpp == 32) {
-        pf->dwRBitMask = 0xFF0000;
-        pf->dwGBitMask = 0x00FF00;
-        pf->dwBBitMask = 0x0000FF;
-    }
-}
+#include "testutil_dd.h"
 
 static IDirectDrawSurface7* Offscreen(IDirectDraw7* dd, int w, int h, int bpp) {
     DDSURFACEDESC2 d = {};
@@ -256,16 +226,10 @@ static int RunBlit() {
 }
 
 static HWND MakeWindow(bool popup, int w, int h) {
-    WNDCLASSA wc = {};
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = GetModuleHandleA(nullptr);
-    wc.lpszClassName = "ddbench";
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassA(&wc);
-    HWND hwnd = popup ? CreateWindowExA(0, "ddbench", "ddbench", WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN),
-                                        GetSystemMetrics(SM_CYSCREEN), nullptr, nullptr, wc.hInstance, nullptr)
-                      : CreateWindowExA(0, "ddbench", "ddbench", WS_OVERLAPPEDWINDOW, 50, 50, w, h, nullptr,
-                                        nullptr, wc.hInstance, nullptr);
+    const HCURSOR arrow = LoadCursor(nullptr, IDC_ARROW);
+    HWND hwnd = popup ? CreateTestWindow("ddbench", "ddbench", PlainWndProc, arrow, WS_POPUP, 0, 0, GetSystemMetrics(SM_CXSCREEN),
+                                         GetSystemMetrics(SM_CYSCREEN))
+                      : CreateTestWindow("ddbench", "ddbench", PlainWndProc, arrow, WS_OVERLAPPEDWINDOW, 50, 50, w, h);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
     return hwnd;
@@ -606,10 +570,7 @@ static int RunHud(int w, int h, int bpp, double seconds) {
 }
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    strcpy(strrchr(path, '\\') + 1, "ddbench.txt");
-    g_out = fopen(path, "a");
+    g_out = OpenResults("ddbench.txt", "a");
     if (!g_out) return 1;
     char mode[16] = "blit";
     int w = 640, h = 480, bpp = 32;

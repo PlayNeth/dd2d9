@@ -1,5 +1,5 @@
-// Direct3D's GPU copies: formats, and pixels between the CPU copies and the GPU's (see gpuint.h).
-#include "gpuint.h"
+// Direct3D's GPU copies: formats, and pixels between the CPU copies and the GPU's (see gpuformat.h).
+#include "gpuformat.h"
 
 #include <emmintrin.h>
 
@@ -121,6 +121,8 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
     }
     const auto* in = reinterpret_cast<const uint32_t*>(src);
     if (b->fmt.pal8) {
+        // (A lookup a pixel: passing over runs of equal pixels, with SSE2 or without, is slower on
+        // all but flat pictures, measured.)
         for (int x = 0; x < w; x++) dst[x] = pal ? pal->Index(in[x]) : 0;
         return;
     }

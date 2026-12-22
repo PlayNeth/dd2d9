@@ -305,6 +305,23 @@ template <typename T> struct KeyTest {
     }
 };
 
+// KeyRow for pixels of type T: 16 at a time, their masks packed to bytes.
+template <typename T> static void KeyRowOf(const BlitKey& k, const uint8_t* src, int n, uint8_t* keyed) {
+    constexpr int kSize = int(sizeof(T));
+    const KeyTest<T> key(k);
+    const auto test = [&](const uint8_t* s) { return key.Test(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s))); };
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const uint8_t* const s = src + i * kSize;
+        __m128i m;
+        if (kSize == 1) m = test(s);
+        else if (kSize == 2) m = _mm_packs_epi16(test(s), test(s + 16));
+        else m = _mm_packs_epi16(_mm_packs_epi32(test(s), test(s + 16)), _mm_packs_epi32(test(s + 32), test(s + 48)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(keyed + i), m);
+    }
+    for (; i < n; i++) keyed[i] = KeyHits(k, uint32_t(LoadPx<T>(src + i * kSize))) ? 0xFF : 0;
+}
+
 // One row, 1:1, any combination of keys (ranges too) and the OR mask: a source pixel is
 // written where its key doesn't match and the destination's key does.
 template <typename T, bool SrcKey, bool DstKey>
@@ -559,6 +576,16 @@ static void BlitGeneric(const BlitJob& j) {
 
 
 }  // namespace
+
+void KeyRow(const BlitKey& k, const uint8_t* src, DWORD bytes, int n, uint8_t* keyed) {
+    switch (bytes) {
+    case 1: KeyRowOf<uint8_t>(k, src, n, keyed); return;
+    case 2: KeyRowOf<uint16_t>(k, src, n, keyed); return;
+    case 4: KeyRowOf<uint32_t>(k, src, n, keyed); return;
+    default:
+        for (int i = 0; i < n; i++) keyed[i] = KeyHits(k, ReadPixel(src + size_t(i) * bytes, bytes)) ? 0xFF : 0;
+    }
+}
 
 bool SameLayout(const Format& a, const Format& b) {
     if (a.bpp != b.bpp || a.pal8 != b.pal8 || a.zbuf != b.zbuf) return false;

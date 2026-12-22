@@ -543,16 +543,16 @@ HRESULT Device::DeleteViewportI(Viewport* vp) {
     return D3D_OK;
 }
 
-HRESULT Device::NextViewportI(Viewport* ref, Viewport** out, DWORD flags) {
+HRESULT Device::NextViewportI(Viewport* after, Viewport** out, DWORD flags) {
     if (!out) return DDERR_INVALIDPARAMS;
     *out = nullptr;
     Guard l;
-    if (flags == D3DNEXT_NEXT && (!ref || ref->dev != this)) return DDERR_INVALIDPARAMS;
+    if (flags == D3DNEXT_NEXT && (!after || after->dev != this)) return DDERR_INVALIDPARAMS;
     if (viewports.empty()) return D3DERR_NOVIEWPORTS;
     if (inBegin) return D3DERR_INBEGIN;
     Viewport* found = nullptr;
     if (flags == D3DNEXT_NEXT) {
-        auto it = std::find(viewports.begin(), viewports.end(), ref);
+        auto it = std::find(viewports.begin(), viewports.end(), after);
         if (it != viewports.end() && ++it != viewports.end()) found = *it;
     } else if (flags == D3DNEXT_HEAD) {
         found = viewports.front();

@@ -386,13 +386,7 @@ int RunFormats() {
             // A clear through the viewport, into a target with alpha.
             DDSURFACEDESC2 ad = d;
             ad.dwFlags |= DDSD_PIXELFORMAT;
-            ad.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-            ad.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
-            ad.ddpfPixelFormat.dwRGBBitCount = 32;
-            ad.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-            ad.ddpfPixelFormat.dwGBitMask = 0xFF00;
-            ad.ddpfPixelFormat.dwBBitMask = 0xFF;
-            ad.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
+            SetFormat(&ad.ddpfPixelFormat, 32, true);
             IDirectDrawSurface4* target = nullptr;
             IDirect3DViewport3* vp = nullptr;
             dev3 = nullptr;
@@ -623,12 +617,7 @@ int RunOwnDc() {
         d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
         d.ddsCaps.dwCaps = caps;
         d.dwWidth = d.dwHeight = 64;
-        d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
-        d.ddpfPixelFormat.dwFlags = DDPF_RGB;
-        d.ddpfPixelFormat.dwRGBBitCount = 16;
-        d.ddpfPixelFormat.dwRBitMask = 0xF800;
-        d.ddpfPixelFormat.dwGBitMask = 0x07E0;
-        d.ddpfPixelFormat.dwBBitMask = 0x001F;
+        SetFormat(&d.ddpfPixelFormat, 16);
         IDirectDrawSurface7* s = nullptr;
         *hr = dd->CreateSurface(&d, &s, nullptr);
         return s;
@@ -698,9 +687,7 @@ int RunOwnDc() {
             d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
             d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY | (own ? DWORD(DDSCAPS_OWNDC) : 0);
             d.dwWidth = d.dwHeight = 16;
-            d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
-            d.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
-            d.ddpfPixelFormat.dwRGBBitCount = 8;
+            SetFormat(&d.ddpfPixelFormat, 8);
             IDirectDrawSurface7* p8 = nullptr;
             dd->CreateSurface(&d, &p8, nullptr);
             IDirectDrawPalette* pal = nullptr;
@@ -966,12 +953,7 @@ int RunLifetime() {
     m.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_COMPLEX | DDSCAPS_SYSTEMMEMORY;
     m.dwWidth = m.dwHeight = 16;
     m.dwMipMapCount = 3;
-    m.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-    m.ddpfPixelFormat.dwFlags = DDPF_RGB;
-    m.ddpfPixelFormat.dwRGBBitCount = 32;
-    m.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-    m.ddpfPixelFormat.dwGBitMask = 0xFF00;
-    m.ddpfPixelFormat.dwBBitMask = 0xFF;
+    SetFormat(&m.ddpfPixelFormat, 32);
     IDirectDrawSurface7* tex = nullptr;
     hr = dd->CreateSurface(&m, &tex, nullptr);
     CHECK(SUCCEEDED(hr) && tex, "lifetime: mipmapped texture -> 0x%08lx", hr);

@@ -4,6 +4,7 @@
 #include "gpu.h"
 
 #include <d3d9.h>
+#include "convert.h"
 #include "quadpass.h"
 
 #include <cmath>
@@ -106,26 +107,9 @@ bool ColorTransformOf(const DDCOLORCONTROL& c, ColorTransform* out) {
     return true;
 }
 
-// The transform as kColorPs makes it, in 16.16 fixed point: each output channel the sum of
-// three table entries (an input channel's 0..255 times its factor) and its offset, rounded to
-// the nearest and clamped to 0..255, as the shader's result is stored in X8R8G8B8.
-void Presenter::ApplyColorCpu(uint32_t* p, int pitch, int w, int h, const ColorTransform& t) {
-    int32_t table[3][3][256], offset[3];
-    for (int c = 0; c < 3; c++) {
-        for (int k = 0; k < 3; k++)
-            for (int v = 0; v < 256; v++) table[c][k][v] = int32_t(std::lround(double(t.m[c][k]) * v * 65536.0));
-        offset[c] = int32_t(std::lround(double(t.m[c][3]) * 255.0 * 65536.0)) + 32768;
-    }
-    auto channel = [](int32_t sum) { return uint32_t(sum <= 0 ? 0 : sum >= (255 << 16) ? 255 : sum >> 16); };
-    for (int y = 0; y < h; y++, p += pitch)
-        for (int x = 0; x < w; x++) {
-            const uint32_t v = p[x], r = (v >> 16) & 0xFF, g = (v >> 8) & 0xFF, b = v & 0xFF;
-            uint32_t out = v & 0xFF000000u;
-            for (int c = 0; c < 3; c++)
-                out |= channel(table[c][0][r] + table[c][1][g] + table[c][2][b] + offset[c]) << (16 - 8 * c);
-            p[x] = out;
-        }
-}
+// The transform as kColorPs makes it (rounded to the nearest and clamped to 0..255, as the
+// shader's result is stored in X8R8G8B8), in fixed point.
+void Presenter::ApplyColorCpu(uint32_t* p, int pitch, int w, int h, const ColorTransform& t) { ColorRows(p, pitch, w, h, t.m); }
 
 // ps_2_0: s0 through the colour transform, c0..c2 its rows (ColorTransform). Assembled from:
 //   def c3, 0, 1, 0, 0 / dcl t0.xy / dcl_2d s0 / mov r1, c3.x / texld r0, t0, s0 / r0.w = 1

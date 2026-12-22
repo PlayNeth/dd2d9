@@ -1,11 +1,17 @@
-// The Direct3D 9 side of a Direct3D 7 device: its draws (see gpures.h, gpuint.h).
-#include "gpuint.h"
+// The Direct3D 9 side of a Direct3D 7 device: its draws (see gpures.h, gpucontextimpl.h).
+#include "gpucontextimpl.h"
+#include "gpuowner.h"
+#include "gpusurf.h"
+#include "gputex.h"
+#include "gpuvb.h"
 
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <emmintrin.h>
+#include <utility>
+#include <vector>
 
 namespace dd2d9 {
 
@@ -197,7 +203,7 @@ constexpr float kWNearest = 65536.0f;
 // ones drawn after, and in front of the HUD and its text. Nearer than the scale holds is the
 // nearest there is (depth 0), as at a W buffer's near end, and what is drawn there later at
 // the same depth comes in front (LESSEQUAL). (With a projection the near end is its near
-// plane instead: wNearEnd in Draw.)
+// plane instead: DrawFacts::wNearEnd.)
 static float WScaleAfter(float s, float rhw, bool written) { return !written && rhw * s > 1.0f ? 0.5f / rhw : s; }
 
 // The largest rhw of `n` transformed vertices that emulated W buffering's scale has to hold
@@ -414,114 +420,150 @@ void GpuContext::Impl::ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const 
     dev->SetRenderState(D3DRS_FILLMODE, rsMirror[D3DRS_FILLMODE]);
 }
 
-void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
-                      const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs,
-                      UINT segCount, const VbRef* vb) {
-    Impl& p = *p_;
-    if (!p.dev || !primCount || !verts || !vertexCount) return;
-    if (segCount < 2) segs = nullptr, segCount = 0;
-    // overlaybias: whether this draw is an overlay (below), its depth pulled forward and not
-    // written; and whether it writes depth at all.
-    const auto overlayPass = [&] { return p.OverlayPass(zEnabled); };
-    const auto writesDepth = [&] { return zEnabled && p.z && p.zWrite && !overlayPass(); };
-    // Several draws (segs), one by one: as each would have been drawn on its own.
-    auto drawEach = [&] {
-        std::vector<WORD> own;
-        for (UINT k = 0; k < segCount; k++) {
-            const DrawSeg& g = segs[k];
-            if (g.indexed) {
-                own.assign(indices + g.firstIndex, indices + g.firstIndex + g.indexCount);
-                for (WORD& i : own) i = WORD(i - g.firstVertex);
-            }
-            Draw(primType, fvf, static_cast<const uint8_t*>(verts) + size_t(g.firstVertex) * stride, stride,
-                 g.vertexCount, g.indexed ? own.data() : nullptr, g.indexed ? g.indexCount : 0, g.primCount, zEnabled);
-        }
-    };
-    // antialias2d=off: a 2D draw (a HUD, a menu, text) skips antialiasing: drawn into the
-    // resolved image after the 3D so far, pixel for pixel, its edges as the game drew them
-    // (multisampled, a HUD's edges came out soft). 2D: transformed vertices at one depth
-    // and one rhw (screen-aligned, no perspective: a sky dome has it), the depth test off,
-    // or passing always (ALWAYS) without writing depth: `surf` has no Z buffer, and a 2D
-    // draw that writes depth hides what is drawn behind it later (NFS Porsche Unleashed's
-    // menu labels, written so, were covered by the translucent buttons drawn after: dim).
-    // The next 3D draw copies the part drawn (msDirty) into the multisampled image first,
-    // as for the CPU's drawing.
+// What a draw is made from and what its steps (GpuContext::Impl's, below, in Draw's order) find
+// out about it. The first are the call's own; the cut at depth 0 and 1 (CutDepth) and the copy
+// with fixed-up vertices (FixInCopy) put their own in their place.
+struct DrawFacts {
+    DWORD primType;
+    const DWORD fvf;
+    const void* verts;
+    const UINT stride;
+    UINT vertexCount;
+    const WORD* indices;
+    UINT indexCount, primCount;
+    const bool zEnabled;
+    const GpuContext::DrawSeg* const segs;  // several draws (null: one)
+    const UINT segCount;
+    const bool tl;  // transformed vertices
+
+    const void* const gameVerts = verts;  // (drawtrace: what the game gave)
+    const UINT gameCount = vertexCount;
+
+    // Emulated W buffering: where a transformed vertex's depth comes from (WDepthKind), none
+    // of them without it; and the scale of wScaled, the Z buffer's or this draw's own (WScaleOf).
+    bool wRange = false, wNearEnd = false, wScaled = false;
+    float ownScale = 1.0f;
+    bool ownWritten = false;
+    float* wScale = &ownScale;
+    bool* wWritten = &ownWritten;
+
+    TlScan scan{};          // the vertices the draw uses (ScanDraw)
+    bool gathered = false;  // the scan is of g_usedTl
+    bool flat2d = false;    // antialias2d=off: drawn into the resolved image, over flatRect
     RECT flatRect = {};
-    p.flat2d = false;
-    const bool tl = (fvf & 0x0E) == 0x04 && stride >= 16;
-    const bool lines = primType == D3DPT_LINELIST || primType == D3DPT_LINESTRIP;
-    if (tl && lines && p.gpu.drawScale > 1 && p.rt && !p.rt->buf->fmt.pal8) {
-        if (segs) return drawEach();
-        return p.ThickLines(*this, primType == D3DPT_LINESTRIP, fvf, static_cast<const uint8_t*>(verts), stride, vertexCount,
-                            indices, indexCount, primCount, zEnabled);
+    float shift = 0.0f;  // what moves everything drawn (PixelShift)
+    bool cutAt01 = false;
+    bool useTlVs = false;  // gputl: the fix-ups by tlVs, its constants tlC (c0, c1) and tlB
+    float tlC[2][4] = {};
+    BOOL tlB[16] = {};
+
+    const uint8_t* Vertex(UINT i) const { return static_cast<const uint8_t*>(verts) + size_t(i) * stride; }
+};
+
+// What transformed vertices need changed (FixTransformed).
+struct TlFixes {
+    bool clampZ;    // depth clamped to 0 to 1
+    bool badRhw;    // some rhw are to be replaced (with flatRhw: all of them)
+    bool flatRhw;   // rhw 1 on every vertex
+    bool wz;        // emulated W buffering: depth from rhw
+    float minRhw;   // the draw's smallest valid rhw
+};
+
+// (Every caller of Draw holds g_lock.)
+static std::vector<std::pair<UINT, UINT>> g_spans;
+static std::vector<float> g_usedTl;    // the used vertices' x, y, z and rhw
+static std::vector<float> g_segUsed;   // one of several draws' alone
+static std::vector<TlScan> g_segScan;  // several draws: each one's own scan
+
+// The vertices `n` indices from `firstIndex` on name (their x, y, z and rhw), after those in `to`.
+static void GatherUsed(const DrawFacts& f, std::vector<float>& to, UINT firstIndex, UINT n) {
+    for (UINT i = firstIndex; i < firstIndex + n; i++) {
+        if (f.indices[i] >= f.vertexCount) continue;  // (the callers made such indices 0)
+        const size_t at = to.size();
+        to.resize(at + 4);
+        memcpy(&to[at], f.Vertex(f.indices[i]), 16);
     }
-    // Emulated W buffering: untransformed vertices take their depth from the projection
-    // matrix, and once the game has drawn some, so do its transformed ones (their w put
-    // through the same projection: one order for both, as in a W buffer). A game that only
-    // draws transformed vertices, asked for W buffering and set a perspective projection gets
-    // depth 1 - near/w (wNearEnd): the projection's near plane is the W buffer's near end, as
-    // Direct3D gave the driver (its W range came from that matrix), and what is nearer is the
-    // nearest there is. Unreal Tournament draws its HUD at w 1 after its weapon, part of which
-    // is nearer than that, and the HUD is in front. Otherwise the scale is found from the
-    // vertices (GpuSurf::wScale, WScaleAfter).
-    if (p.wEmulate && !tl) p.wMixed = true;
-    const bool wRange = p.wEmulate && p.wMixed && p.wProj;
+}
+
+static TlScan ScanGathered(const std::vector<float>& v) {
+    return ScanTl(reinterpret_cast<const uint8_t*>(v.data()), 16, UINT(v.size() / 4));
+}
+
+// Several draws (segs), one by one: as each would have been drawn on its own.
+static void DrawEach(GpuContext& ctx, const DrawFacts& f) {
+    std::vector<WORD> own;
+    for (UINT k = 0; k < f.segCount; k++) {
+        const GpuContext::DrawSeg& g = f.segs[k];
+        if (g.indexed) {
+            own.assign(f.indices + g.firstIndex, f.indices + g.firstIndex + g.indexCount);
+            for (WORD& i : own) i = WORD(i - g.firstVertex);
+        }
+        ctx.Draw(f.primType, f.fvf, f.Vertex(g.firstVertex), f.stride, g.vertexCount, g.indexed ? own.data() : nullptr,
+                 g.indexed ? g.indexCount : 0, g.primCount, f.zEnabled);
+    }
+}
+
+// Whether a draw writes depth at all.
+bool GpuContext::Impl::WritesDepth(bool zEnabled) const { return zEnabled && z && zWrite && !OverlayPass(zEnabled); }
+
+// Emulated W buffering: untransformed vertices take their depth from the projection
+// matrix, and once the game has drawn some, so do its transformed ones (their w put
+// through the same projection: one order for both, as in a W buffer). A game that only
+// draws transformed vertices, asked for W buffering and set a perspective projection gets
+// depth 1 - near/w (wNearEnd): the projection's near plane is the W buffer's near end, as
+// Direct3D gave the driver (its W range came from that matrix), and what is nearer is the
+// nearest there is. Unreal Tournament draws its HUD at w 1 after its weapon, part of which
+// is nearer than that, and the HUD is in front. Otherwise the scale is found from the
+// vertices (GpuSurf::wScale, WScaleAfter).
+void GpuContext::Impl::WDepthKind(DrawFacts& f) {
+    if (wEmulate && !f.tl) wMixed = true;
+    f.wRange = wEmulate && wMixed && wProj;
     // (One depth buffer can see more than one of these in a frame: wbuffer=force with Z
     // buffered draws among W buffered ones, or the game's first untransformed draw. Rare;
     // the projection changing mid-frame changes the range as Direct3D's did.)
-    const bool wNearEnd = p.wEmulate && !wRange && p.wAsked && p.wProj;
-    const bool wScaled = p.wEmulate && !wRange && !wNearEnd;
-    if (wNearEnd) {
+    f.wNearEnd = wEmulate && !f.wRange && wAsked && wProj;
+    f.wScaled = wEmulate && !f.wRange && !f.wNearEnd;
+    if (f.wNearEnd) {
         static bool logged;
         if (!logged) {
             logged = true;
-            DD2D9_LOG("Direct3D: emulated W buffering from the projection's near plane, w %g", p.wNear);
+            DD2D9_LOG("Direct3D: emulated W buffering from the projection's near plane, w %g", wNear);
         }
     }
-    // The vertices the draw uses, scanned. Their range first (several draws: each one's,
-    // each vertex once; between their ranges may lie vertices none of them uses), which is
-    // quick. With indices, the range may hold vertices they don't name, and those may hold
-    // anything: NFS Porsche Unleashed draws its sky 2 and 30 triangles at a time from a
-    // buffer of 100 vertices whose first, behind the eye, has a negative rhw. Taken for one
-    // of the draw's own, it had the whole draw's rhw flattened to 1 (bad rhw, below): the
-    // depth table fog is taken from was lost there, and the sky came out in wedges without
-    // its haze. So where the range shows something that changes how the draw is made (a
-    // bad rhw, a depth outside 0 to 1, rhw far apart or nearer than a W buffer reaches, or
-    // emulated W buffering's scale to take), the vertices the indices name are scanned
-    // instead, alone (those of a draw without indices with them). Everything else from the
-    // range can only leave a 2D draw found 3D, as before. (1.11.6 scanned them alone always:
-    // a copy for every index, which doubled the CPU's time in an indexed transformed draw.)
-    static std::vector<std::pair<UINT, UINT>> spans;  // (every caller holds g_lock)
-    static std::vector<float> usedTl;                 // the used vertices' x, y, z and rhw
-    const auto* const base = static_cast<const uint8_t*>(verts);
-    const auto gatherUsed = [&](std::vector<float>& to, UINT firstIndex, UINT n) {
-        for (UINT i = firstIndex; i < firstIndex + n; i++) {
-            if (indices[i] >= vertexCount) continue;  // (the callers made such indices 0)
-            const size_t at = to.size();
-            to.resize(at + 4);
-            memcpy(&to[at], base + size_t(indices[i]) * stride, 16);
-        }
-    };
-    const auto scanOf = [](const std::vector<float>& v) {
-        return ScanTl(reinterpret_cast<const uint8_t*>(v.data()), 16, UINT(v.size() / 4));
-    };
-    bool gathered = false;  // the scan is of usedTl
-    TlScan scan{};
-    bool anyIndexed = !segs && indices;
-    if (tl && !segs) {
-        scan = ScanTl(base, stride, vertexCount);
-    } else if (tl) {
+}
+
+// The vertices the draw uses, scanned. Their range first (several draws: each one's,
+// each vertex once; between their ranges may lie vertices none of them uses), which is
+// quick. With indices, the range may hold vertices they don't name, and those may hold
+// anything: NFS Porsche Unleashed draws its sky 2 and 30 triangles at a time from a
+// buffer of 100 vertices whose first, behind the eye, has a negative rhw. Taken for one
+// of the draw's own, it had the whole draw's rhw flattened to 1 (bad rhw, FixTransformed): the
+// depth table fog is taken from was lost there, and the sky came out in wedges without
+// its haze. So where the range shows something that changes how the draw is made (a
+// bad rhw, a depth outside 0 to 1, rhw far apart or nearer than a W buffer reaches, or
+// emulated W buffering's scale to take), the vertices the indices name are scanned
+// instead, alone (those of a draw without indices with them). Everything else from the
+// range can only leave a 2D draw found 3D, as before. (1.11.6 scanned them alone always:
+// a copy for every index, which doubled the CPU's time in an indexed transformed draw.)
+static void ScanDraw(DrawFacts& f, bool wEmulate) {
+    if (!f.tl) return;
+    TlScan& scan = f.scan;
+    bool anyIndexed = !f.segs && f.indices;
+    if (!f.segs) {
+        scan = ScanTl(f.Vertex(0), f.stride, f.vertexCount);
+    } else {
+        auto& spans = g_spans;
         spans.clear();
-        for (UINT k = 0; k < segCount; k++) {
-            spans.emplace_back(segs[k].firstVertex, segs[k].firstVertex + segs[k].vertexCount);
-            anyIndexed |= segs[k].indexed;
+        for (UINT k = 0; k < f.segCount; k++) {
+            spans.emplace_back(f.segs[k].firstVertex, f.segs[k].firstVertex + f.segs[k].vertexCount);
+            anyIndexed |= f.segs[k].indexed;
         }
         std::sort(spans.begin(), spans.end());
         bool firstSpan = true;
         for (size_t k = 0; k < spans.size();) {
             UINT a = spans[k].first, b = spans[k].second;
             for (k++; k < spans.size() && spans[k].first <= b; k++) b = std::max(b, spans[k].second);
-            const TlScan t = ScanTl(base + size_t(a) * stride, stride, b - a);
+            const TlScan t = ScanTl(f.Vertex(a), f.stride, b - a);
             if (firstSpan) {
                 scan = t;
             } else {
@@ -532,129 +574,410 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
             }
             firstSpan = false;
         }
-        scan.flat = false;  // (2D: decided draw by draw below)
+        scan.flat = false;  // (2D: decided draw by draw, SegsApart)
     }
-    if (tl && anyIndexed &&
-        (scan.badRhw || scan.zOut || scan.maxRhw > scan.minRhw * 10000.0f || scan.maxRhw > kWNearest || p.wEmulate)) {
-        usedTl.clear();
-        if (!segs) gatherUsed(usedTl, 0, indexCount);
-        for (UINT k = 0; segs && k < segCount; k++) {
-            if (segs[k].indexed) {
-                gatherUsed(usedTl, segs[k].firstIndex, segs[k].indexCount);
-                continue;
-            }
-            for (UINT v = segs[k].firstVertex; v < segs[k].firstVertex + segs[k].vertexCount && v < vertexCount; v++) {
-                const size_t at = usedTl.size();
-                usedTl.resize(at + 4);
-                memcpy(&usedTl[at], base + size_t(v) * stride, 16);
-            }
+    if (!anyIndexed ||
+        !(scan.badRhw || scan.zOut || scan.maxRhw > scan.minRhw * 10000.0f || scan.maxRhw > kWNearest || wEmulate))
+        return;
+    std::vector<float>& used = g_usedTl;
+    used.clear();
+    if (!f.segs) GatherUsed(f, used, 0, f.indexCount);
+    for (UINT k = 0; k < f.segCount; k++) {
+        const GpuContext::DrawSeg& g = f.segs[k];
+        if (g.indexed) {
+            GatherUsed(f, used, g.firstIndex, g.indexCount);
+            continue;
         }
-        scan = scanOf(usedTl);
-        if (segs) scan.flat = false;
-        gathered = true;
-    }
-    const bool depthNeither = !zEnabled || !p.z || (p.rsMirror[D3DRS_ZFUNC] == D3DCMP_ALWAYS && !p.zWrite);
-    const bool flatTest = !g_config.aa2d && tl && depthNeither && p.rsMirror[D3DRS_STENCILENABLE] != TRUE && p.rt &&
-                          p.rt->buf->gpu && p.rt->buf->gpu->ms && p.rt->buf->gpu->k == 1;  // (no depth-stencil with `surf`)
-    // Several draws: each one's own scan, for what's decided from it below.
-    static std::vector<TlScan> segScan;  // (every caller holds g_lock)
-    if (segs) {
-        if (!tl || scan.badRhw) return drawEach();  // (DrawPVerts' are transformed; bad rhw: the draw's smallest valid one)
-        if (zEnabled && scan.zOut && !p.wEmulate) return drawEach();  // (cut where their depth leaves 0 to 1: zsplit)
-        if (flatTest || p.wEmulate) {  // (only what's decided from them below)
-            static std::vector<float> own;
-            segScan.resize(segCount);
-            for (UINT k = 0; k < segCount; k++) {
-                if (segs[k].indexed && p.wEmulate) {  // (its scale: from the vertices it uses, as above)
-                    own.clear();
-                    gatherUsed(own, segs[k].firstIndex, segs[k].indexCount);
-                    segScan[k] = scanOf(own);
-                } else {
-                    segScan[k] = ScanTl(base + size_t(segs[k].firstVertex) * stride, stride, segs[k].vertexCount);
-                }
-                if (flatTest && segScan[k].flat) return drawEach();  // a 2D draw: drawn into `surf`
-            }
+        for (UINT v = g.firstVertex; v < g.firstVertex + g.vertexCount && v < f.vertexCount; v++) {
+            const size_t at = used.size();
+            used.resize(at + 4);
+            memcpy(&used[at], f.Vertex(v), 16);
         }
     }
-    if (flatTest) {
-        const float x0 = scan.x0, y0 = scan.y0, x1 = scan.x1, y1 = scan.y1;
-        if (scan.flat && std::isfinite(x0) && std::isfinite(x1) && std::isfinite(y0) && std::isfinite(y1)) {
-            const float w = float(p.rt->buf->w), h = float(p.rt->buf->h);
-            flatRect = {LONG(std::clamp(std::floor(x0) - 1.0f, 0.0f, w)), LONG(std::clamp(std::floor(y0) - 1.0f, 0.0f, h)),
-                        LONG(std::clamp(std::ceil(x1) + 1.0f, 0.0f, w)), LONG(std::clamp(std::ceil(y1) + 1.0f, 0.0f, h))};
-            p.flat2d = true;
+    scan = ScanGathered(used);
+    if (f.segs) scan.flat = false;
+    f.gathered = true;
+}
+
+// Several draws: whether their vertices alone say that they are to be drawn one by one. Each
+// one's own scan is taken (g_segScan), for what is decided from it here and in SegsApartBound.
+// `flatTest`: a 2D draw is to be found.
+static bool SegsApart(const DrawFacts& f, bool flatTest, bool wEmulate) {
+    if (!f.tl || f.scan.badRhw) return true;  // (DrawPVerts' are transformed; bad rhw: the draw's smallest valid one)
+    if (f.zEnabled && f.scan.zOut && !wEmulate) return true;  // (cut where their depth leaves 0 to 1: zsplit)
+    if (!flatTest && !wEmulate) return false;  // (only what's decided from them)
+    g_segScan.resize(f.segCount);
+    for (UINT k = 0; k < f.segCount; k++) {
+        const GpuContext::DrawSeg& g = f.segs[k];
+        if (g.indexed && wEmulate) {  // (its scale: from the vertices it uses, as in ScanDraw)
+            g_segUsed.clear();
+            GatherUsed(f, g_segUsed, g.firstIndex, g.indexCount);
+            g_segScan[k] = ScanGathered(g_segUsed);
+        } else {
+            g_segScan[k] = ScanTl(f.Vertex(g.firstVertex), f.stride, g.vertexCount);
+        }
+        if (flatTest && g_segScan[k].flat) return true;  // a 2D draw: drawn into `surf`
+    }
+    return false;
+}
+
+// antialias2d=off: a 2D draw (a HUD, a menu, text) skips antialiasing: drawn into the
+// resolved image after the 3D so far, pixel for pixel, its edges as the game drew them
+// (multisampled, a HUD's edges came out soft). 2D: transformed vertices at one depth
+// and one rhw (screen-aligned, no perspective: a sky dome has it), the depth test off,
+// or passing always (ALWAYS) without writing depth: `surf` has no Z buffer, and a 2D
+// draw that writes depth hides what is drawn behind it later (NFS Porsche Unleashed's
+// menu labels, written so, were covered by the translucent buttons drawn after: dim).
+// The next 3D draw copies the part drawn (msDirty) into the multisampled image first,
+// as for the CPU's drawing.
+// Whether this draw may be one, its vertices aside (Flat2D).
+bool GpuContext::Impl::MayBeFlat2D(const DrawFacts& f) const {
+    const bool depthNeither = !f.zEnabled || !z || (rsMirror[D3DRS_ZFUNC] == D3DCMP_ALWAYS && !zWrite);
+    return !g_config.aa2d && f.tl && depthNeither && rsMirror[D3DRS_STENCILENABLE] != TRUE && rt && rt->buf->gpu &&
+           rt->buf->gpu->ms && rt->buf->gpu->k == 1;  // (no depth-stencil with `surf`)
+}
+
+// ...and whether its vertices say so: the part of the target it covers, flatRect.
+static bool Flat2D(const TlScan& scan, const Buffer* target, RECT* flatRect) {
+    const float x0 = scan.x0, y0 = scan.y0, x1 = scan.x1, y1 = scan.y1;
+    if (!scan.flat || !std::isfinite(x0) || !std::isfinite(x1) || !std::isfinite(y0) || !std::isfinite(y1)) return false;
+    const float w = float(target->w), h = float(target->h);
+    *flatRect = {LONG(std::clamp(std::floor(x0) - 1.0f, 0.0f, w)), LONG(std::clamp(std::floor(y0) - 1.0f, 0.0f, h)),
+                 LONG(std::clamp(std::ceil(x1) + 1.0f, 0.0f, w)), LONG(std::clamp(std::ceil(y1) + 1.0f, 0.0f, h))};
+    return true;
+}
+
+// Emulated W buffering's scale is the Z buffer's (GpuSurf::wScale): two Z buffers (a
+// second view, a render to a texture) each keep the one their depths were taken with.
+// Without a Z buffer nothing compares the depths: a scale for this draw alone.
+void GpuContext::Impl::WScaleOf(DrawFacts& f) const {
+    if (GpuSurf* const zs = z ? z->buf->gpu : nullptr) f.wScale = &zs->wScale, f.wWritten = &zs->wWritten;
+}
+
+// Several draws, their targets and textures bound: whether they are to be drawn one by one
+// after all.
+bool GpuContext::Impl::SegsApartBound(const DrawFacts& f) const {
+    const TlScan& scan = f.scan;
+    // Untextured rhw flattened (FixTransformed): the whole draw's or none.
+    bool apart = (scan.minRhw > 0.0f && scan.maxRhw > scan.minRhw * 10000.0f) && (!tex[0] || scan.minRhw == 0.0f);
+    // (Vertices nearer than a W buffer reaches among them: each draw's scale on its own.)
+    if (f.wScaled && scan.maxRhw > kWNearest) return true;
+    if (f.wScaled) {  // the W scale each would have been drawn with, the scale as one
+        const bool writes = WritesDepth(f.zEnabled);
+        const float all = WScaleAfter(*f.wScale, scan.maxRhw, *f.wWritten);
+        float s = *f.wScale;
+        bool written = *f.wWritten;
+        for (UINT i = 0; i < f.segCount && !apart; i++) {
+            s = WScaleAfter(s, g_segScan[i].maxRhw, written);
+            written = written || writes;
+            apart = s != all;
         }
     }
+    return apart;
+}
+
+// antialiasing: the cut-outs' address modes (ClampCutouts). false: several draws which want
+// different ones, to be drawn one by one.
+bool GpuContext::Impl::CutoutsFor(const DrawFacts& f) {
+    if (!f.segs) {
+        ClampCutouts(f.fvf, f.verts, f.stride, f.vertexCount);
+        return true;
+    }
+    DWORD all[8][2], own[8][2];
+    for (UINT i = 0; i < f.segCount; i++) {
+        CutoutAddr(f.fvf, f.Vertex(f.segs[i].firstVertex), f.stride, f.segs[i].vertexCount, i ? own : all);
+        if (i && memcmp(all, own, sizeof all) != 0) return false;
+    }
+    SetAddr(all);
+    return true;
+}
+
+// The game's projection for untransformed vertices, where it changed: moved (`shift`) and
+// folded as the viewport needs.
+void GpuContext::Impl::SendProjection(float shift) {
+    D3DMATRIX m = proj;
+    if (shift != 0.0f) {
+        const float kx = float(2.0 * shift / std::max<DWORD>(vp.Width, 1)),
+                    ky = float(-2.0 * shift / std::max<DWORD>(vp.Height, 1));
+        for (int r = 0; r < 4; r++) {  // clip x += kx * w, clip y += ky * w
+            m.m[r][0] += m.m[r][3] * kx;
+            m.m[r][1] += m.m[r][3] * ky;
+        }
+    }
+    if (fold[0] != 1.0f || fold[1] != 0.0f || fold[2] != 1.0f || fold[3] != 0.0f) {
+        for (int r = 0; r < 4; r++) {  // the viewport D3D9 has (SendViewport)
+            m.m[r][0] = m.m[r][0] * fold[0] + m.m[r][3] * fold[1];
+            m.m[r][1] = m.m[r][1] * fold[2] + m.m[r][3] * fold[3];
+        }
+    }
+    dev->SetTransform(D3DTS_PROJECTION, &m);
+    projDirty = false;
+    fogWSet = -1;  // (SetFogProjection's stand-in gone: table fog's depth by this one)
+}
+
+// The draw's triangles or lines cut at depth 0 and 1 (zsplit), a list of the pieces drawn in
+// their place. false: none.
+static bool CutDepth(DrawFacts& f) {
+    static zsplit::Cutter cut;  // (every caller holds g_lock)
+    static bool logged;
+    if (!logged) {
+        logged = true;
+        DD2D9_LOG("Direct3D: transformed vertices past depth 0 to 1 with the depth test on: cut there, the parts "
+                  "beyond drawn at depth 0 or 1 (not left to Direct3D 9, which DXVK makes clip them)");
+    }
+    cut.stride = f.stride;
+    cut.Layout(f.fvf);
+    cut.out.clear();
+    const auto vtx = [&](UINT i) { return f.Vertex(f.indices ? f.indices[i] : i); };  // (as fixed up above)
+    const UINT count = f.indices ? f.indexCount : f.vertexCount;
+    const bool lines = f.primType == D3DPT_LINELIST || f.primType == D3DPT_LINESTRIP;
+    for (UINT k = 0; k < f.primCount; k++) {
+        UINT a, b, c = 0;
+        switch (f.primType) {
+        case D3DPT_LINELIST: a = 2 * k, b = a + 1; break;
+        case D3DPT_LINESTRIP: a = k, b = k + 1; break;
+        case D3DPT_TRIANGLESTRIP: a = k + (k & 1), b = k + 1 - (k & 1), c = k + 2; break;  // (odd ones turned: same winding)
+        case D3DPT_TRIANGLEFAN: a = 0, b = k + 1, c = k + 2; break;
+        default: a = 3 * k, b = a + 1, c = a + 2; break;
+        }
+        if (std::max({a, b, c}) >= count) break;
+        if (lines) cut.Line(vtx(a), vtx(b));
+        else cut.Triangle(vtx(a), vtx(b), vtx(c));
+    }
+    f.verts = cut.out.data();
+    f.vertexCount = UINT(cut.out.size() / f.stride);
+    f.primType = lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST;
+    f.primCount = f.vertexCount / (lines ? 2 : 3);
+    f.indices = nullptr;
+    f.indexCount = 0;
+    f.cutAt01 = true;
+    return f.primCount != 0;
+}
+
+// Transformed vertices: with ZENABLE off their z can't matter, so a z outside [0, 1] is
+// clamped vertex by vertex (D3D9 may clip it); with it on, triangles and lines are cut at
+// depth 0 and 1 (zsplit) and points clamped. rhw 0 on every vertex
+// (2D drawn through Direct3D) is 1: the same picture, without DXVK's infinities.
+// alternatepixelcenter: everything half a pixel up and left, so that pixel centres fall
+// where the drivers that offered it put them (texel centres for 2D drawn 1:1, no lines at
+// texture edges): transformed vertices moved, the projection of the others too.
+// false: nothing left to draw.
+bool GpuContext::Impl::FixTransformed(GpuContext& ctx, DrawFacts& f) {
+    const TlScan& scan = f.scan;
+    // Bad rhw: hardware of the era interpolated colour across the screen without rhw and
+    // used it for texture perspective only; Direct3D 9 weighs every attribute by it, and
+    // a triangle whose rhw are all 0 comes out black (Moto Racer's menu letters:
+    // untextured, rhw 0 or near it on part of the vertices). Bad: 0, negative, not a
+    // number, or a denormal (the GPU takes it as 0). A draw with any bad rhw gets rhw 1 on
+    // every vertex when untextured (colour linear on the screen, as then), else the bad
+    // ones the draw's smallest valid rhw. An untextured draw whose rhw differ over 10000
+    // times is flattened too: the smallest weigh nothing and flush to 0 as easily.
+    // (Depth outside 0 to 1 with the depth test on: a point's is clamped here, a triangle
+    // or a line is cut, zsplit.)
+    TlFixes fix;
+    fix.clampZ = scan.zOut && (!f.zEnabled || f.primType == D3DPT_POINTLIST);  // (ScanTl)
+    fix.minRhw = scan.minRhw;
+    fix.flatRhw = (scan.badRhw || (scan.minRhw > 0.0f && scan.maxRhw > scan.minRhw * 10000.0f)) &&
+                  (!tex[0] || scan.minRhw == 0.0f);
+    fix.badRhw = scan.badRhw || fix.flatRhw;
+    fix.wz = wEmulate;
+    // The scale for the whole draw at once, from its nearest valid w: shrunk vertex by
+    // vertex, a triangle's corners before the nearest one got another scale than those
+    // after (its depth warped); an infinite rhw (bad, above) made it 0 and every depth
+    // after it 1 until the next whole clear. (Not from an rhw above kWNearest.)
+    // (Not with the projection's range, wRange: that has no scale.)
+    if (f.wScaled) {
+        const float scaleRhw = f.gathered ? WScaleRhw(reinterpret_cast<const uint8_t*>(g_usedTl.data()), 16,
+                                                      UINT(g_usedTl.size() / 4), scan.maxRhw)
+                                          : WScaleRhw(f.Vertex(0), f.stride, f.vertexCount, scan.maxRhw);
+        *f.wScale = WScaleAfter(*f.wScale, scaleRhw, *f.wWritten);
+        *f.wWritten = *f.wWritten || WritesDepth(f.zEnabled);
+    }
+    // gputl=on: those fix-ups made by a vertex shader instead of in a copy
+    // (not where the draw is cut at depth 0 and 1 below, nor with emulated W buffering's
+    // depth from a bad rhw: the copy's; nor with table fog from z, whose w is not 1 here),
+    // and table fog from w drawn by it even without them (TableFogDepth). With gpups, all
+    // table fog: the vertex shader gives the pixel shader the depth (gpups.cpp), z too.
+    const bool cutting = f.zEnabled && scan.zOut && !fix.wz && f.primType != D3DPT_POINTLIST;
+    // Fog in w's units through a projection that says z (FogPastZ, the game's own, Direct3D
+    // 7): D3D9 given SetFogProjection's stand-in for w, as Direct3D 3-6's draws get it.
+    if (rsMirror[D3DRS_FOGENABLE] == TRUE && FogPastZ() && (fogWSet < 0 || !ProjSaysW(&proj._11))) {
+        static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        if (fogWSet < 0) ctx.SetFogProjection(kIdentity);  // (FogPastZ: w)
+        NoteFogPastZ();  // (once for each fog mode)
+    }
+    const int fogDepth = TableFogDepth();
+    const bool psFog = g_config.gpuPs && fogDepth >= 0;
+    const bool any = fix.clampZ || fix.badRhw || f.shift != 0.0f || fix.wz;
+    if ((any || fogDepth == 1 || psFog) && g_config.gpuTl && !cutting && !(fix.wz && scan.badRhw) &&
+        (fogDepth != 0 || psFog) && TlVs())
+        FixInShader(f, fix);
+    else if (any)
+        FixInCopy(f, fix);
+    return !cutting || CutDepth(f);
+}
+
+// The fix-ups by tlVs: its constants (the shader itself: Draw, once the pixel shader is known).
+void GpuContext::Impl::FixInShader(DrawFacts& f, const TlFixes& fix) const {
+    f.useTlVs = true;
+    const float shift = f.shift;
+    auto& c = f.tlC;
+    const double sw = std::max<DWORD>(vpSent.Width, 1), sh = std::max<DWORD>(vpSent.Height, 1);
+    c[0][0] = float(2.0 / sw);
+    c[0][1] = float(-2.0 / sh);
+    c[0][2] = float(-1.0 - 2.0 * vpSent.X / sw + 2.0 * shift / sw);
+    c[0][3] = float(1.0 + 2.0 * vpSent.Y / sh - 2.0 * shift / sh);
+    c[1][0] = fix.minRhw;
+    c[1][1] = f.wRange ? wDepthFar : 1.0f;
+    c[1][2] = f.wRange ? wDepthPerRhw : f.wNearEnd ? -wNear : -*f.wScale;
+    c[1][3] = kWNearest;
+    BOOL* const b = f.tlB;
+    b[0] = fix.clampZ, b[1] = fix.flatRhw, b[2] = fix.badRhw && !fix.flatRhw, b[3] = fix.wz, b[4] = fix.wz && f.wScaled;
+    b[5] = (f.fvf & 0x40) != 0, b[6] = (f.fvf & 0x80) != 0;
+}
+
+// The fix-ups in a copy of the vertices (`scratch`), drawn in their place.
+void GpuContext::Impl::FixInCopy(DrawFacts& f, const TlFixes& fix) {
+    // (Here, not read again for each vertex.)
+    const auto [clampZ, badRhw, flatRhw, wz, minRhw] = fix;
+    const bool wRange = f.wRange, wNearEnd = f.wNearEnd;
+    const float shift = f.shift, wScale = *f.wScale, scale = float(k);
+    const UINT stride = f.stride, count = f.vertexCount;
+    const uint8_t* const src = f.Vertex(0);
+    scratch.assign(src, src + size_t(count) * stride);
+    for (UINT i = 0; i < count; i++) {
+        float* v = reinterpret_cast<float*>(scratch.data() + size_t(i) * stride);
+        if (clampZ) v[2] = std::clamp(v[2], 0.0f, 1.0f);
+        // Emulated W buffering: depth from 1/w (rhw), which varies linearly across
+        // the screen over any flat surface, as the Z buffer interpolates it: front to
+        // back as a W buffer orders, and coplanar polygons agree however they are cut
+        // up (the game's own z may not: NFS III's light maps fought with the road).
+        // The scale keeps the nearest w seen within [0, 1], 24 bits for the rest
+        // (nearer than it holds: 0, WScaleAfter).
+        if (wz) {
+            const float rhw = v[3] >= FLT_MIN && std::isfinite(v[3]) ? v[3] : 0.0f;  // (bad: as far as can be)
+            // (wRange: nearer than the near plane is the nearest there can be, past
+            // the far plane the farthest, as a W buffer's range ends.)
+            if (wRange) v[2] = std::clamp(wDepthFar + wDepthPerRhw * rhw, 0.0f, 1.0f);
+            else if (wNearEnd) v[2] = std::max(0.0f, 1.0f - rhw * wNear);
+            else v[2] = rhw > kWNearest ? 0.0f : std::max(0.0f, 1.0f - rhw * wScale);
+        }
+        if (flatRhw) v[3] = 1.0f;
+        else if (badRhw && (!(v[3] >= FLT_MIN) || !std::isfinite(v[3]))) v[3] = minRhw;
+        if (shift != 0.0f) {
+            v[0] = (v[0] + shift) * scale;
+            v[1] = (v[1] + shift) * scale;
+        }
+    }
+    f.verts = scratch.data();
+}
+
+// drawtrace=on: the draw's line in the log.
+void GpuContext::Impl::TraceDraw(const DrawFacts& f) const {
+    const bool tl = f.tl;
+    const TlScan& scan = f.scan;
+    float zlo = 1e30f, zhi = -1e30f, wlo = 1e30f, whi = -1e30f;
+    for (UINT i = 0; tl && i < f.vertexCount; i++) {
+        const float* v = reinterpret_cast<const float*>(f.Vertex(i));
+        zlo = std::min(zlo, v[2]);
+        zhi = std::max(zhi, v[2]);
+        wlo = std::min(wlo, v[3]);
+        whi = std::max(whi, v[3]);
+    }
+    // (What the game gave, in the vertices the draw uses: their depths before they were
+    // clamped or cut, their x and y.)
+    float gzlo = 1e30f, gzhi = -1e30f;
+    const UINT used = f.gathered ? UINT(g_usedTl.size() / 4) : f.gameCount;
+    for (UINT i = 0; tl && i < used; i++) {
+        float gz;
+        if (f.gathered) gz = g_usedTl[size_t(i) * 4 + 2];
+        else memcpy(&gz, static_cast<const uint8_t*>(f.gameVerts) + size_t(i) * f.stride + 8, 4);
+        gzlo = std::min(gzlo, gz);
+        gzhi = std::max(gzhi, gz);
+    }
+    const DWORD* rs = rsMirror;
+    Surface* t0 = tex[0];
+    DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx z(en %lu wr %lu fn %lu) blend(%lu %lu>%lu) atest(%lu %lu ref %lu) "
+              "tex0 %p %dbpp%s%s bias %g slope %g fog(en %lu v %lu t %lu%s) clip %lu | z %.6f..%.6f rhw %g..%g%s | "
+              "game's z %g..%g x %g..%g y %g..%g%s",
+              f.primType, f.primCount, f.vertexCount, f.fvf, rs[7], rs[14], rs[23], rs[27], rs[19], rs[20], rs[15], rs[25],
+              rs[24], static_cast<void*>(t0), t0 ? int(t0->buf->fmt.bpp) : 0, t0 && TextureHasAlpha(t0) ? " alpha" : "",
+              t0 && t0->gpuTex && t0->gpuTex->shownKeyed ? " keyed" : "", biasSet, slopeSet, rs[28], rs[140], rs[35],
+              FogTrace().s, rs[136],
+              tl ? zlo : 0.0f, tl ? zhi : 0.0f, tl ? wlo : 0.0f, tl ? whi : 0.0f, f.flat2d ? " FLAT2D" : "", tl ? gzlo : 0.0f,
+              tl ? gzhi : 0.0f, tl ? scan.x0 : 0.0f, tl ? scan.x1 : 0.0f, tl ? scan.y0 : 0.0f, tl ? scan.y1 : 0.0f,
+              f.cutAt01 ? " CUT" : "");
+}
+
+void GpuContext::Impl::SetDecl(IDirect3DVertexDeclaration9* decl) {
+    dev->SetVertexDeclaration(decl);
+    gpu.lastDecl = decl;
+    gpu.lastDeclEpoch = g_deviceStateEpoch;
+}
+
+void GpuContext::Impl::UseDecl(IDirect3DVertexDeclaration9* decl) {
+    if (decl != gpu.lastDecl || gpu.lastDeclEpoch != g_deviceStateEpoch) SetDecl(decl);
+}
+
+void GpuContext::Impl::SetClipping(DWORD clipping) {
+    if (clipping == clippingSet) return;
+    dev->SetRenderState(D3DRS_CLIPPING, clipping);
+    clippingSet = clipping;
+}
+
+// tlVs bound with this draw's constants. false: no declaration for it.
+bool GpuContext::Impl::BindTlVs(const DrawFacts& f) {
+    IDirect3DVertexDeclaration9* d4 = Decl(f.fvf, true);
+    if (!d4) return false;
+    SetDecl(d4);
+    UseVs(tlVs);
+    VsConstF(0, &f.tlC[0][0], 2);
+    VsConstB(f.tlB);
+    static bool logged;  // (g_lock held)
+    if (!logged) {
+        logged = true;
+        DD2D9_LOG("Direct3D: transformed vertices' fix-ups made by a vertex shader (gputl)");
+    }
+    return true;
+}
+
+void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
+                      const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs,
+                      UINT segCount, const VbRef* vb) {
+    Impl& p = *p_;
+    if (!p.dev || !primCount || !verts || !vertexCount) return;
+    if (segCount < 2) segs = nullptr, segCount = 0;
+    const bool tl = (fvf & 0x0E) == 0x04 && stride >= 16;
+    DrawFacts f{primType, fvf, verts, stride, vertexCount, indices, indexCount, primCount, zEnabled, segs, segCount, tl};
+    p.flat2d = false;
+    const bool lines = primType == D3DPT_LINELIST || primType == D3DPT_LINESTRIP;
+    if (tl && lines && p.gpu.drawScale > 1 && p.rt && !p.rt->buf->fmt.pal8) {
+        if (segs) return DrawEach(*this, f);
+        return p.ThickLines(*this, primType == D3DPT_LINESTRIP, fvf, static_cast<const uint8_t*>(verts), stride, vertexCount,
+                            indices, indexCount, primCount, zEnabled);
+    }
+
+    // What the vertices say.
+    p.WDepthKind(f);
+    ScanDraw(f, p.wEmulate);
+    const bool flatTest = p.MayBeFlat2D(f);
+    if (segs && SegsApart(f, flatTest, p.wEmulate)) return DrawEach(*this, f);
+    f.flat2d = flatTest && Flat2D(f.scan, p.rt->buf, &f.flatRect);
+
+    // The targets and textures, and with several draws whether they still go as one.
+    p.flat2d = f.flat2d;
     const bool bound = p.BindTargets(false, false);
-    const bool flat2d = p.flat2d;
     p.flat2d = false;
     if (!bound || p.vpEmpty) return;
-    // Emulated W buffering's scale is the Z buffer's (GpuSurf::wScale): two Z buffers (a
-    // second view, a render to a texture) each keep the one their depths were taken with.
-    // Without a Z buffer nothing compares the depths: a scale for this draw alone.
-    float ownScale = 1.0f;
-    bool ownWritten = false;
-    GpuSurf* const zs = p.z ? p.z->buf->gpu : nullptr;
-    float& wScale = zs ? zs->wScale : ownScale;
-    bool& wWritten = zs ? zs->wWritten : ownWritten;
+    p.WScaleOf(f);
     p.BindTextures();
-    if (segs) {
-        // Untextured rhw flattened (below): the whole draw's or none.
-        bool apart = (scan.minRhw > 0.0f && scan.maxRhw > scan.minRhw * 10000.0f) && (!p.tex[0] || scan.minRhw == 0.0f);
-        // (Vertices nearer than a W buffer reaches among them: each draw's scale on its own.)
-        if (wScaled && scan.maxRhw > kWNearest) return drawEach();
-        if (wScaled) {  // the W scale each would have been drawn with, the scale as one
-            const bool writes = writesDepth();
-            const float all = WScaleAfter(wScale, scan.maxRhw, wWritten);
-            float s = wScale;
-            bool written = wWritten;
-            for (UINT k = 0; k < segCount && !apart; k++) {
-                s = WScaleAfter(s, segScan[k].maxRhw, written);
-                written = written || writes;
-                apart = s != all;
-            }
-        }
-        if (apart) return drawEach();
-    }
-    if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) {
-        if (!segs) {
-            p.ClampCutouts(fvf, verts, stride, vertexCount);
-        } else {  // each draw's address modes for the cut-outs: the same, or one by one
-            DWORD all[8][2], own[8][2];
-            for (UINT k = 0; k < segCount; k++) {
-                p.CutoutAddr(fvf, static_cast<const uint8_t*>(verts) + size_t(segs[k].firstVertex) * stride, stride,
-                              segs[k].vertexCount, k ? own : all);
-                if (k && memcmp(all, own, sizeof all) != 0) return drawEach();
-            }
-            p.SetAddr(all);
-        }
-    }
+    if (segs && p.SegsApartBound(f)) return DrawEach(*this, f);
+    if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE && !p.CutoutsFor(f)) return DrawEach(*this, f);
+
+    // The states that go with the draw.
     IDirect3DVertexDeclaration9* decl = p.Decl(fvf);
     if (!decl) return;
-    // The declaration this function set last (Gpu::lastDecl).
-    if (decl != p.gpu.lastDecl || p.gpu.lastDeclEpoch != g_deviceStateEpoch) {
-        p.dev->SetVertexDeclaration(decl);
-        p.gpu.lastDecl = decl;
-        p.gpu.lastDeclEpoch = g_deviceStateEpoch;
-    }
-    // Transformed vertices: with ZENABLE off their z can't matter, so a z outside [0, 1] is
-    // clamped vertex by vertex (D3D9 may clip it); with it on, triangles and lines are cut at
-    // depth 0 and 1 (zsplit) and points clamped. rhw 0 on every vertex
-    // (2D drawn through Direct3D) is 1: the same picture, without DXVK's infinities.
-    // alternatepixelcenter: everything half a pixel up and left, so that pixel centres fall
-    // where the drivers that offered it put them (texel centres for 2D drawn 1:1, no lines at
-    // texture edges): transformed vertices moved, the projection of the others too.
-    // overlaybias: a pass laid on a surface already drawn is pulled forward by N 16-bit
-    // depth steps (on: one) and a slope-scaled one pixel's depth change. Its depth equals
-    // the surface's only to within rounding (the polygons are cut differently), which the
-    // 16-bit depth buffers of the era rounded the same way, and the overlay won; with
-    // today's 24 bits less-or-equal fails on half its pixels, in a fine hatch (NFS III's
-    // headlights and light maps on the road). The games' depth maths was made for 16 bits,
-    // whatever Z buffer they ask for now (NFS3+: 32 bits). An overlay is a pass that
-    // doesn't write depth, or one that adds or multiplies (D3DRS_DESTBLEND ONE or a colour
-    // factor, or SRCBLEND ZERO or DESTCOLOR): ordinary alpha blending doesn't count (NFS III
-    // blends everything). Overlays that would write depth don't, meanwhile: the next light
-    // laid on the same spot would fight the first's depth as the first fought the road's.
+    p.UseDecl(decl);
     p.DepthStates(zEnabled);
     // Transformed vertices aren't clipped: the hardware of the era clamped their depth to
     // the depth range per pixel. With clipping, D3D9 cuts triangles where their z leaves
@@ -662,223 +985,22 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     // driver); without it most drivers clamp, but not DXVK, nor Wine's own Direct3D in every
     // case: by now nothing past that range reaches it (zsplit). Their x and y stay within the
     // guard band: the game's or dd2d9's own clipper (Direct3D 3-6) sees to it.
-    const DWORD clipping = (fvf & 0x0E) == 0x04 ? DWORD(FALSE) : p.gameClipping;
-    if (clipping != p.clippingSet) {
-        p.dev->SetRenderState(D3DRS_CLIPPING, clipping);
-        p.clippingSet = clipping;
-    }
+    p.SetClipping((fvf & 0x0E) == 0x04 ? DWORD(FALSE) : p.gameClipping);
     // (alternatepixelcenter, resolution=: see PixelShift.)
-    const float shift = p.PixelShift() + (tl && p.k > 1 && primType == D3DPT_POINTLIST ? 0.5f : 0.0f);  // (a point's middle)
-    if ((fvf & 0x0E) != 0x04 && p.projDirty) {
-        D3DMATRIX m = p.proj;
-        if (shift != 0.0f) {
-            const float kx = float(2.0 * shift / std::max<DWORD>(p.vp.Width, 1)),
-                        ky = float(-2.0 * shift / std::max<DWORD>(p.vp.Height, 1));
-            for (int r = 0; r < 4; r++) {  // clip x += kx * w, clip y += ky * w
-                m.m[r][0] += m.m[r][3] * kx;
-                m.m[r][1] += m.m[r][3] * ky;
-            }
-        }
-        const float* f = p.fold;
-        if (f[0] != 1.0f || f[1] != 0.0f || f[2] != 1.0f || f[3] != 0.0f) {
-            for (int r = 0; r < 4; r++) {  // the viewport D3D9 has (SendViewport)
-                m.m[r][0] = m.m[r][0] * f[0] + m.m[r][3] * f[1];
-                m.m[r][1] = m.m[r][1] * f[2] + m.m[r][3] * f[3];
-            }
-        }
-        p.dev->SetTransform(D3DTS_PROJECTION, &m);
-        p.projDirty = false;
-        p.fogWSet = -1;  // (SetFogProjection's stand-in gone: table fog's depth by this one)
-    }
-    const void* const gameVerts = verts;  // (drawtrace: what the game gave)
-    const UINT gameCount = vertexCount;
-    bool cutAt01 = false;
-    bool useTlVs = false;  // (gputl, below)
-    float tlC[2][4] = {};
-    BOOL tlB[16] = {};
-    if (tl) {
-        const auto* src = static_cast<const uint8_t*>(verts);
-        // Bad rhw: hardware of the era interpolated colour across the screen without rhw and
-        // used it for texture perspective only; Direct3D 9 weighs every attribute by it, and
-        // a triangle whose rhw are all 0 comes out black (Moto Racer's menu letters:
-        // untextured, rhw 0 or near it on part of the vertices). Bad: 0, negative, not a
-        // number, or a denormal (the GPU takes it as 0). A draw with any bad rhw gets rhw 1 on
-        // every vertex when untextured (colour linear on the screen, as then), else the bad
-        // ones the draw's smallest valid rhw. An untextured draw whose rhw differ over 10000
-        // times is flattened too: the smallest weigh nothing and flush to 0 as easily.
-        // (Depth outside 0 to 1 with the depth test on: a point's is clamped here, a triangle
-        // or a line is cut below, zsplit.)
-        const bool clampZ = scan.zOut && (!zEnabled || primType == D3DPT_POINTLIST);  // (ScanTl)
-        bool badRhw = scan.badRhw;
-        const float minRhw = scan.minRhw, maxRhw = scan.maxRhw;
-        const bool flatRhw = (badRhw || (minRhw > 0.0f && maxRhw > minRhw * 10000.0f)) && (!p.tex[0] || minRhw == 0.0f);
-        badRhw = badRhw || flatRhw;
-        const bool wz = p.wEmulate;
-        // The scale for the whole draw at once, from its nearest valid w: shrunk vertex by
-        // vertex, a triangle's corners before the nearest one got another scale than those
-        // after (its depth warped); an infinite rhw (bad, above) made it 0 and every depth
-        // after it 1 until the next whole clear. (Not from an rhw above kWNearest.)
-        // (Not with the projection's range, wRange: that has no scale.)
-        const float scaleRhw = !wScaled ? 0.0f
-                               : gathered ? WScaleRhw(reinterpret_cast<const uint8_t*>(usedTl.data()), 16, UINT(usedTl.size() / 4), maxRhw)
-                                          : WScaleRhw(src, stride, vertexCount, maxRhw);
-        if (wScaled) {
-            wScale = WScaleAfter(wScale, scaleRhw, wWritten);
-            wWritten = wWritten || writesDepth();
-        }
-        // gputl=on: those fix-ups made by a vertex shader instead of in a copy
-        // (not where the draw is cut at depth 0 and 1 below, nor with emulated W buffering's
-        // depth from a bad rhw: the copy's; nor with table fog from z, whose w is not 1 here),
-        // and table fog from w drawn by it even without them (TableFogDepth). With gpups, all
-        // table fog: the vertex shader gives the pixel shader the depth (gpups.cpp), z too.
-        const bool cutting = zEnabled && scan.zOut && !wz && primType != D3DPT_POINTLIST;
-        // Fog in w's units through a projection that says z (FogPastZ, the game's own, Direct3D
-        // 7): D3D9 given SetFogProjection's stand-in for w, as Direct3D 3-6's draws get it.
-        if (p.rsMirror[D3DRS_FOGENABLE] == TRUE && p.FogPastZ() && (p.fogWSet < 0 || !p.ProjSaysW(&p.proj._11))) {
-            static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            if (p.fogWSet < 0) SetFogProjection(kIdentity);  // (FogPastZ: w)
-            p.NoteFogPastZ();  // (once for each fog mode)
-        }
-        const int fogDepth = p.TableFogDepth();
-        const bool psFog = g_config.gpuPs && fogDepth >= 0;
-        if ((clampZ || badRhw || shift != 0.0f || wz || fogDepth == 1 || psFog) && g_config.gpuTl && !cutting &&
-            !(wz && scan.badRhw) && (fogDepth != 0 || psFog) && p.TlVs()) {
-            useTlVs = true;
-            const double sw = std::max<DWORD>(p.vpSent.Width, 1), sh = std::max<DWORD>(p.vpSent.Height, 1);
-            tlC[0][0] = float(2.0 / sw);
-            tlC[0][1] = float(-2.0 / sh);
-            tlC[0][2] = float(-1.0 - 2.0 * p.vpSent.X / sw + 2.0 * shift / sw);
-            tlC[0][3] = float(1.0 + 2.0 * p.vpSent.Y / sh - 2.0 * shift / sh);
-            tlC[1][0] = minRhw;
-            tlC[1][1] = wRange ? p.wDepthFar : 1.0f;
-            tlC[1][2] = wRange ? p.wDepthPerRhw : wNearEnd ? -p.wNear : -wScale;
-            tlC[1][3] = kWNearest;
-            tlB[0] = clampZ, tlB[1] = flatRhw, tlB[2] = badRhw && !flatRhw, tlB[3] = wz, tlB[4] = wz && wScaled;
-            tlB[5] = (fvf & 0x40) != 0, tlB[6] = (fvf & 0x80) != 0;
-        } else if (clampZ || badRhw || shift != 0.0f || wz) {
-            p.scratch.assign(src, src + size_t(vertexCount) * stride);
-            for (UINT i = 0; i < vertexCount; i++) {
-                float* v = reinterpret_cast<float*>(p.scratch.data() + size_t(i) * stride);
-                if (clampZ) v[2] = std::clamp(v[2], 0.0f, 1.0f);
-                // Emulated W buffering: depth from 1/w (rhw), which varies linearly across
-                // the screen over any flat surface, as the Z buffer interpolates it: front to
-                // back as a W buffer orders, and coplanar polygons agree however they are cut
-                // up (the game's own z may not: NFS III's light maps fought with the road).
-                // The scale keeps the nearest w seen within [0, 1], 24 bits for the rest
-                // (nearer than it holds: 0, WScaleAfter).
-                if (wz) {
-                    const float rhw = v[3] >= FLT_MIN && std::isfinite(v[3]) ? v[3] : 0.0f;  // (bad: as far as can be)
-                    // (wRange: nearer than the near plane is the nearest there can be, past
-                    // the far plane the farthest, as a W buffer's range ends.)
-                    if (wRange) v[2] = std::clamp(p.wDepthFar + p.wDepthPerRhw * rhw, 0.0f, 1.0f);
-                    else if (wNearEnd) v[2] = std::max(0.0f, 1.0f - rhw * p.wNear);
-                    else v[2] = rhw > kWNearest ? 0.0f : std::max(0.0f, 1.0f - rhw * wScale);
-                }
-                if (flatRhw) v[3] = 1.0f;
-                else if (badRhw && (!(v[3] >= FLT_MIN) || !std::isfinite(v[3]))) v[3] = minRhw;
-                if (shift != 0.0f) {
-                    v[0] = (v[0] + shift) * float(p.k);
-                    v[1] = (v[1] + shift) * float(p.k);
-                }
-            }
-            verts = p.scratch.data();
-        }
-        if (zEnabled && scan.zOut && !wz && primType != D3DPT_POINTLIST) {
-            static zsplit::Cutter cut;  // (every caller holds g_lock)
-            static bool logged;
-            if (!logged) {
-                logged = true;
-                DD2D9_LOG("Direct3D: transformed vertices past depth 0 to 1 with the depth test on: cut there, the parts "
-                          "beyond drawn at depth 0 or 1 (not left to Direct3D 9, which DXVK makes clip them)");
-            }
-            cut.stride = stride;
-            cut.Layout(fvf);
-            cut.out.clear();
-            const auto* from = static_cast<const uint8_t*>(verts);  // (the vertices as fixed above)
-            const auto vtx = [&](UINT i) { return from + size_t(indices ? indices[i] : i) * stride; };
-            const UINT count = indices ? indexCount : vertexCount;
-            const bool lines = primType == D3DPT_LINELIST || primType == D3DPT_LINESTRIP;
-            for (UINT k = 0; k < primCount; k++) {
-                UINT a, b, c = 0;
-                switch (primType) {
-                case D3DPT_LINELIST: a = 2 * k, b = a + 1; break;
-                case D3DPT_LINESTRIP: a = k, b = k + 1; break;
-                case D3DPT_TRIANGLESTRIP: a = k + (k & 1), b = k + 1 - (k & 1), c = k + 2; break;  // (odd ones turned: same winding)
-                case D3DPT_TRIANGLEFAN: a = 0, b = k + 1, c = k + 2; break;
-                default: a = 3 * k, b = a + 1, c = a + 2; break;
-                }
-                if (std::max({a, b, c}) >= count) break;
-                if (lines) cut.Line(vtx(a), vtx(b));
-                else cut.Triangle(vtx(a), vtx(b), vtx(c));
-            }
-            verts = cut.out.data();
-            vertexCount = UINT(cut.out.size() / stride);
-            primType = lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST;
-            primCount = vertexCount / (lines ? 2 : 3);
-            indices = nullptr;
-            indexCount = 0;
-            cutAt01 = true;
-            if (!primCount) return;
-        }
-    }
-    if (TracingFrame()) {
-        float zlo = 1e30f, zhi = -1e30f, wlo = 1e30f, whi = -1e30f;
-        for (UINT i = 0; tl && i < vertexCount; i++) {
-            const float* v = reinterpret_cast<const float*>(static_cast<const uint8_t*>(verts) + size_t(i) * stride);
-            zlo = std::min(zlo, v[2]);
-            zhi = std::max(zhi, v[2]);
-            wlo = std::min(wlo, v[3]);
-            whi = std::max(whi, v[3]);
-        }
-        // (What the game gave, in the vertices the draw uses: their depths before they were
-        // clamped or cut, their x and y.)
-        float gzlo = 1e30f, gzhi = -1e30f;
-        const UINT used = gathered ? UINT(usedTl.size() / 4) : gameCount;
-        for (UINT i = 0; tl && i < used; i++) {
-            float z;
-            if (gathered) z = usedTl[size_t(i) * 4 + 2];
-            else memcpy(&z, static_cast<const uint8_t*>(gameVerts) + size_t(i) * stride + 8, 4);
-            gzlo = std::min(gzlo, z);
-            gzhi = std::max(gzhi, z);
-        }
-        const DWORD* rs = p.rsMirror;
-        Surface* t0 = p.tex[0];
-        float bias, slope;
-        memcpy(&bias, &p.biasSet, 4);
-        slope = p.slopeSet;
-        DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx z(en %lu wr %lu fn %lu) blend(%lu %lu>%lu) atest(%lu %lu ref %lu) "
-                  "tex0 %p %dbpp%s%s bias %g slope %g fog(en %lu v %lu t %lu%s) clip %lu | z %.6f..%.6f rhw %g..%g%s | "
-                  "game's z %g..%g x %g..%g y %g..%g%s",
-                  primType, primCount, vertexCount, fvf, rs[7], rs[14], rs[23], rs[27], rs[19], rs[20], rs[15], rs[25], rs[24],
-                  static_cast<void*>(t0), t0 ? int(t0->buf->fmt.bpp) : 0, t0 && TextureHasAlpha(t0) ? " alpha" : "",
-                  t0 && t0->gpuTex && t0->gpuTex->shownKeyed ? " keyed" : "", bias, slope, rs[28], rs[140], rs[35],
-                  p.FogTrace().s, rs[136],
-                  tl ? zlo : 0.0f, tl ? zhi : 0.0f, tl ? wlo : 0.0f, tl ? whi : 0.0f, flat2d ? " FLAT2D" : "", tl ? gzlo : 0.0f,
-                  tl ? gzhi : 0.0f, tl ? scan.x0 : 0.0f, tl ? scan.x1 : 0.0f, tl ? scan.y0 : 0.0f, tl ? scan.y1 : 0.0f,
-                  cutAt01 ? " CUT" : "");
-    }
+    f.shift = p.PixelShift() + (tl && p.k > 1 && primType == D3DPT_POINTLIST ? 0.5f : 0.0f);  // (a point's middle)
+    if ((fvf & 0x0E) != 0x04 && p.projDirty) p.SendProjection(f.shift);
+
+    // The vertices as Direct3D 9 is to have them, and the draw.
+    if (tl && !p.FixTransformed(*this, f)) return;
+    if (TracingFrame()) p.TraceDraw(f);
     p.gpu.OpenScene();
-    tlB[7] = p.UsePs(useTlVs, useTlVs);  // (gpups: its table fog's depth, in t7)
-    if (useTlVs) {
-        IDirect3DVertexDeclaration9* d4 = p.Decl(fvf, true);
-        if (!d4) return;
-        p.dev->SetVertexDeclaration(d4);
-        p.gpu.lastDecl = d4;
-        p.gpu.lastDeclEpoch = g_deviceStateEpoch;
-        p.UseVs(p.tlVs);
-        p.VsConstF(0, &tlC[0][0], 2);
-        p.VsConstB(tlB);
-        static bool logged;  // (g_lock held)
-        if (!logged) {
-            logged = true;
-            DD2D9_LOG("Direct3D: transformed vertices' fix-ups made by a vertex shader (gputl)");
-        }
-    }
+    f.tlB[7] = p.UsePs(f.useTlVs, f.useTlVs);  // (gpups: its table fog's depth, in t7)
+    if (f.useTlVs && !p.BindTlVs(f)) return;
     if (p.planesSent) p.GamePlanes();
-    if (!useTlVs) p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
-    p.IssueDraw(primType, verts, stride, vertexCount, indices, indexCount, primCount,
-                (!segs && verts == gameVerts) ? vb : nullptr);
-    p.Drawn(zEnabled, flat2d, flatRect);
+    if (!f.useTlVs) p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
+    p.IssueDraw(f.primType, f.verts, stride, f.vertexCount, f.indices, f.indexCount, f.primCount,
+                (!segs && f.verts == f.gameVerts) ? vb : nullptr);
+    p.Drawn(zEnabled, f.flat2d, f.flatRect);
 }
 
 void GpuContext::Impl::IssueDraw(DWORD primType, const void* verts, UINT stride, UINT vertexCount,
@@ -915,7 +1037,18 @@ void GpuContext::Impl::IssueDraw(DWORD primType, const void* verts, UINT stride,
     }
 }
 
-// overlaybias: whether this draw is an overlay (Draw), its depth pulled forward and not written.
+// overlaybias: whether this draw is an overlay, its depth pulled forward and not written.
+// A pass laid on a surface already drawn is pulled forward by N 16-bit
+// depth steps (on: one) and a slope-scaled one pixel's depth change. Its depth equals
+// the surface's only to within rounding (the polygons are cut differently), which the
+// 16-bit depth buffers of the era rounded the same way, and the overlay won; with
+// today's 24 bits less-or-equal fails on half its pixels, in a fine hatch (NFS III's
+// headlights and light maps on the road). The games' depth maths was made for 16 bits,
+// whatever Z buffer they ask for now (NFS3+: 32 bits). An overlay is a pass that
+// doesn't write depth, or one that adds or multiplies (D3DRS_DESTBLEND ONE or a colour
+// factor, or SRCBLEND ZERO or DESTCOLOR): ordinary alpha blending doesn't count (NFS III
+// blends everything). Overlays that would write depth don't, meanwhile: the next light
+// laid on the same spot would fight the first's depth as the first fought the road's.
 bool GpuContext::Impl::OverlayPass(bool zEnabled) const {
     const DWORD src = rsMirror[D3DRS_SRCBLEND], dst = rsMirror[D3DRS_DESTBLEND];
     const bool combines = alphaBlend && (dst == D3DBLEND_ONE || dst == D3DBLEND_SRCCOLOR || dst == D3DBLEND_INVSRCCOLOR ||
@@ -923,7 +1056,7 @@ bool GpuContext::Impl::OverlayPass(bool zEnabled) const {
     return g_config.overlayBias > 0 && zEnabled && (!zWrite || combines);
 }
 
-// The depth bias and depth writes a draw goes with (overlaybias: see Draw).
+// The depth bias and depth writes a draw goes with (overlaybias: see OverlayPass).
 void GpuContext::Impl::DepthStates(bool zEnabled) {
     Impl& p = *this;
     {
@@ -951,13 +1084,13 @@ void GpuContext::Impl::DepthStates(bool zEnabled) {
 }
 
 // After a draw into the bound target: what is stale where.
-void GpuContext::Impl::Drawn(bool zEnabled, bool flat2d, const RECT& flatRect) {
+void GpuContext::Impl::Drawn(bool zEnabled, bool flat, const RECT& flatRect) {
     rt->buf->cpuStale = true;
     rt->buf->gpuStale = false;
     if (z && boundZ && zEnabled && zWriteSet && z->buf->gpu && z->buf->gpu->Readable())
         z->buf->cpuStale = true;  // a writable Z buffer: read back when DirectDraw reads it
     GpuSurf* g = rt->buf->gpu;
-    if (flat2d && g->ms) {  // drawn into `surf`: the multisampled image lacks it there
+    if (flat && g->ms) {  // drawn into `surf`: the multisampled image lacks it there
         g->MsStale(flatRect);
         g->msNewer = false;
     } else {

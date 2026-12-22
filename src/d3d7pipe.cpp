@@ -713,13 +713,13 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
             BlendPoint(p, weights, blend, worlds, acc);
             memcpy(wp, acc, sizeof(wp));
 #ifdef __SSE2__
-            alignas(16) float clip[4];
+            alignas(16) float point[4];
             const __m128 c = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(acc[0]), v0),
                                                    _mm_mul_ps(_mm_set1_ps(acc[1]), v1)),
                                         _mm_add_ps(_mm_mul_ps(_mm_set1_ps(acc[2]), v2),
                                                    _mm_mul_ps(_mm_set1_ps(acc[3]), v3)));
-            _mm_store_ps(clip, c);
-            cx = clip[0], cy = clip[1], cz = clip[2], cw = clip[3];
+            _mm_store_ps(point, c);
+            cx = point[0], cy = point[1], cz = point[2], cw = point[3];
 #else
             const D3DMATRIX& V = vp4;  // view x projection
             cx = acc[0] * V._11 + acc[1] * V._21 + acc[2] * V._31 + acc[3] * V._41;
@@ -733,10 +733,10 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
         } else {
 #ifdef __SSE2__
             const __m128 px = _mm_set1_ps(pos.x), py = _mm_set1_ps(pos.y), pz = _mm_set1_ps(pos.z);
-            alignas(16) float clip[4];
-            _mm_store_ps(clip, _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, m0), _mm_mul_ps(py, m1)),
-                                          _mm_add_ps(_mm_mul_ps(pz, m2), m3)));
-            cx = clip[0], cy = clip[1], cz = clip[2], cw = clip[3];
+            alignas(16) float point[4];
+            _mm_store_ps(point, _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, m0), _mm_mul_ps(py, m1)),
+                                           _mm_add_ps(_mm_mul_ps(pz, m2), m3)));
+            cx = point[0], cy = point[1], cz = point[2], cw = point[3];
             if (planesOn) {
                 _mm_storeu_ps(wp, _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, wr0), _mm_mul_ps(py, wr1)),
                                              _mm_add_ps(_mm_mul_ps(pz, wr2), wr3)));

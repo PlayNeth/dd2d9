@@ -138,6 +138,14 @@ public:
     // frame the presenter then puts on the screen waits behind them all (wrapbench's 2d-fill:
     // presents of 20 ms, about 20 a second). No lock held.
     void KeepUp();
+    // PresentTarget, then how long that present waited for the screen: MarkPresent before and
+    // after it (Lock held), then PresentWaited, no lock held, once the frame has gone through
+    // (until `giveUp` at most): from when to when it waited (QueryPerformanceCounter). DXVK's
+    // Present returns at once, and it is the next call to wait for the GPU, a game's read back,
+    // that waits for the screen instead, with the device held. `from` starts as when the
+    // present was asked for. False: not known (no queries on this device).
+    void MarkPresent(bool after);
+    bool PresentWaited(int64_t* from, int64_t* to, int64_t giveUp);
     // gpu2d's queued sprites (gpusurf.cpp's SpriteBatch). Lock held.
     void* sprites = nullptr;
     bool spritesPending = false;
@@ -265,6 +273,8 @@ private:
     int fence_ = 0;
     volatile LONG64 fencedAt_ = 0;  // when the last one was sent (QueryPerformanceCounter)
     volatile LONG64 fenceEvery_ = 0;  // how long until the next
+    IDirect3DQuery9* marks_[2] = {};  // MarkPresent's
+    bool markSent_[2] = {};
     void ReleaseFences();
     static constexpr DWORD kResetWaitMs = 200;
 };

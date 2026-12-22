@@ -32,6 +32,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "testutil.h"
+
 extern "C" HRESULT WINAPI DirectInputCreateEx(HINSTANCE, DWORD, REFIID, void**, IUnknown*);  // (dinput.dll)
 
 namespace {
@@ -56,19 +58,6 @@ DWORD WINAPI Sender(void*) {
     return 0;
 }
 
-LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_DESTROY) PostQuitMessage(0);
-    return DefWindowProcA(h, m, w, l);
-}
-
-void Pump() {
-    MSG msg;
-    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
-    }
-}
-
 }  // namespace
 
 // di8mouse list [7] [com] [km]: DirectInput's EnumDevices as a game calls it, with dd2d9's
@@ -90,7 +79,7 @@ BOOL CALLBACK ListDevice(const DIDEVICEINSTANCEA* d, void* ref) {
     return l->stopAtFirst ? DIENUM_STOP : DIENUM_CONTINUE;
 }
 
-int RunList(FILE* out, IUnknown* di, bool seven, bool km) {
+int RunList(IUnknown* di, bool seven, bool km) {
     // (IDirectInput7A and 8A: EnumDevices in the same place, called through 8's type.)
     auto* d8 = static_cast<IDirectInput8A*>(static_cast<void*>(di));
     const char* v = seven ? "7" : "8";
@@ -105,16 +94,16 @@ int RunList(FILE* out, IUnknown* di, bool seven, bool km) {
     QueryPerformanceCounter(&t2);
     bool same = a.n == b.n && a.n > 0;
     for (int i = 0; same && i < a.n && i < 64; i++) same = IsEqualGUID(a.guid[i], b.guid[i]) && a.type[i] == b.type[i];
-    fprintf(out, "%s DirectInput %s EnumDevices twice: %d and %d devices, the same in the same order (0x%08lx 0x%08lx)\n",
-            SUCCEEDED(h1) && SUCCEEDED(h2) && same ? "PASS" : "FAIL", v, a.n, b.n, h1, h2);
-    fprintf(out, "     the first call took %.3f ms, the second %.3f ms\n",
+    CHECK(SUCCEEDED(h1) && SUCCEEDED(h2) && same,
+          "DirectInput %s EnumDevices twice: %d and %d devices, the same in the same order (0x%08lx 0x%08lx)", v, a.n, b.n, h1, h2);
+    fprintf(g_out, "     the first call took %.3f ms, the second %.3f ms\n",
             double(t1.QuadPart - t0.QuadPart) * 1e3 / double(f.QuadPart), double(t2.QuadPart - t1.QuadPart) * 1e3 / double(f.QuadPart));
     Listed s1 = {}, s2 = {};
     s1.stopAtFirst = s2.stopAtFirst = true;
     d8->EnumDevices(all, ListDevice, &s1, DIEDFL_ALLDEVICES);
     d8->EnumDevices(all, ListDevice, &s2, DIEDFL_ALLDEVICES);
-    fprintf(out, "%s DirectInput %s EnumDevices, the callback stopping at the first: called %d and %d times\n",
-            s1.n == 1 && s2.n == 1 ? "PASS" : "FAIL", v, s1.n, s2.n);
+    CHECK(s1.n == 1 && s2.n == 1, "DirectInput %s EnumDevices, the callback stopping at the first: called %d and %d times", v, s1.n,
+          s2.n);
     // By kind: mice, then keyboards (DirectInput 8's classes 2 and 3 are pointers and keyboards).
     const DWORD askMouse = seven ? DIDEVTYPE_MOUSE : 2, askKeys = seven ? DIDEVTYPE_KEYBOARD : 3;
     const DWORD isMouse = seven ? DIDEVTYPE_MOUSE : 0x12, isKeys = seven ? DIDEVTYPE_KEYBOARD : 0x13;
@@ -124,13 +113,11 @@ int RunList(FILE* out, IUnknown* di, bool seven, bool km) {
     bool kinds = m.n > 0 && k.n > 0;
     for (int i = 0; i < m.n && i < 64; i++) kinds &= (m.type[i] & 0xFF) == isMouse || (!seven && (m.type[i] & 0xFF) == 0x1A);
     for (int i = 0; i < k.n && i < 64; i++) kinds &= (k.type[i] & 0xFF) == isKeys;
-    fprintf(out, "%s DirectInput %s EnumDevices by kind: %d mice and %d keyboards, each of its kind\n", kinds ? "PASS" : "FAIL", v,
-            m.n, k.n);
+    CHECK(kinds, "DirectInput %s EnumDevices by kind: %d mice and %d keyboards, each of its kind", v, m.n, k.n);
     if (km) {
         bool only = a.n > 0;
         for (int i = 0; i < a.n && i < 64; i++) only &= (a.type[i] & 0xFF) == isMouse || (a.type[i] & 0xFF) == isKeys;
-        fprintf(out, "%s DirectInput %s EnumDevices with inputdevices=keyboardmouse: %d devices, keyboards and mice alone\n",
-                only ? "PASS" : "FAIL", v, a.n);
+        CHECK(only, "DirectInput %s EnumDevices with inputdevices=keyboardmouse: %d devices, keyboards and mice alone", v, a.n);
     }
     return 0;
 }
@@ -139,14 +126,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     const bool autoRun = strstr(cmd, "auto") != nullptr, seven = strstr(cmd, "7") != nullptr, com = strstr(cmd, "com") != nullptr;
     const DWORD room = strstr(cmd, "big") ? 4096 : 16;  // the buffer's entries, and a read's
     static BYTE buf[4096 * 20];
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    strcpy(strrchr(path, '\\') + 1, "di8mouse.txt");
-    FILE* out = fopen(path, "w");
-    if (!out) return 2;
+    g_out = OpenResults("di8mouse.txt", "w");
+    if (!g_out) return 2;
 
-    WNDCLASSA wc = {};
-    wc.lpfnWndProc = WndProc;
+    WNDCLASSA wc = {};  // (not CreateTestWindow: its background is painted black)
+    wc.lpfnWndProc = QuitWndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorA(nullptr, MAKEINTRESOURCEA(32512));
     wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
@@ -185,8 +169,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         di = di8;
     }
     if (strstr(cmd, "list") && di) {
-        RunList(out, di, seven, strstr(cmd, "km") != nullptr);
-        fclose(out);
+        RunList(di, seven, strstr(cmd, "km") != nullptr);
+        fclose(g_out);
         if (dev) dev->Release();
         di->Release();
         if (dd) dd->Release();
@@ -195,8 +179,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     }
     const DWORD entry = seven ? 16 : sizeof(DIDEVICEOBJECTDATA);  // (DirectInput 8's are 20 bytes)
     if (FAILED(hr) || !dev) {
-        fprintf(out, "%s no DirectInput %s mouse (0x%08lx)\n", autoRun ? "SKIP" : "    ", seven ? "7" : "8", hr);
-        fclose(out);
+        fprintf(g_out, "%s no DirectInput %s mouse (0x%08lx)\n", autoRun ? "SKIP" : "    ", seven ? "7" : "8", hr);
+        fclose(g_out);
         return 1;
     }
     dev->SetDataFormat(&c_dfDIMouse);
@@ -213,7 +197,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     DWORD flush = INFINITE;
     dev->GetDeviceData(entry, nullptr, &flush, 0);
 
-    fprintf(out, "DirectInput %s%s, a buffer of %lu entries read once a frame at 60 frames a second%s\n", seven ? "7" : "8",
+    fprintf(g_out, "DirectInput %s%s, a buffer of %lu entries read once a frame at 60 frames a second%s\n", seven ? "7" : "8",
             com ? " made through COM" : "", room, autoRun ? "; 3000 moves of a pixel sent in 3 seconds" : "; 10 seconds of the mouse");
     if (autoRun) {
         InterlockedExchange(&g_sending, 1);
@@ -251,8 +235,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
             char line[160];
             snprintf(line, sizeof(line), "second %2lu: %3lu frames, %4ld entries (%2ld at most in a frame), x %+6ld y %+6ld, %ld overflows",
                      second + 1, frames, entries, mostAFrame, dx, dy, overflows);
-            fprintf(out, "     %s\n", line);
-            fflush(out);
+            fprintf(g_out, "     %s\n", line);
+            fflush(g_out);
             SetWindowTextA(hwnd, line);
             second = now / 1000;
             frames = 0;
@@ -261,7 +245,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         Sleep(16);  // (a frame)
     }
     if (frames)  // (the last second, which the loop ends in)
-        fprintf(out, "     second %2lu: %3lu frames, %4ld entries (%2ld at most in a frame), x %+6ld y %+6ld, %ld overflows\n",
+        fprintf(g_out, "     second %2lu: %3lu frames, %4ld entries (%2ld at most in a frame), x %+6ld y %+6ld, %ld overflows\n",
                 second + 1, frames, entries, mostAFrame, dx, dy, overflows);
     timeEndPeriod(1);
     // What is still in the buffer after the last frame counts as read (auto: nothing may be lost).
@@ -280,16 +264,16 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     if (autoRun) {
         const LONG sent = g_sent;
         if (!sent || (!allEntries && !allOverflows))
-            fprintf(out, "SKIP the moves sent didn't reach DirectInput (%ld sent, %ld entries, %ld reads failed)\n", sent, allEntries, failed);
-        else
-            fprintf(out, "%s DirectInput %s%s: %ld pixels sent at 1000 a second, %ld read back in %ld entries (%ld at most in a frame), "
+            fprintf(g_out, "SKIP the moves sent didn't reach DirectInput (%ld sent, %ld entries, %ld reads failed)\n", sent, allEntries, failed);
+        else  // (not CHECK: with a big buffer nothing is checked, only told)
+            fprintf(g_out, "%s DirectInput %s%s: %ld pixels sent at 1000 a second, %ld read back in %ld entries (%ld at most in a frame), "
                          "%ld overflows\n",
                     room > 16 ? "    " : allX * 10 >= sent * 9 && allOverflows == 0 && allMost <= 4 ? "PASS" : "FAIL", seven ? "7" : "8",
                     com ? " made through COM" : "", sent, allX, allEntries, allMost, allOverflows);
     } else {
-        fprintf(out, "     in all: %ld entries (%ld at most in a frame), %ld overflows\n", allEntries, allMost, allOverflows);
+        fprintf(g_out, "     in all: %ld entries (%ld at most in a frame), %ld overflows\n", allEntries, allMost, allOverflows);
     }
-    fclose(out);
+    fclose(g_out);
     dev->Unacquire();
     dev->Release();
     di->Release();

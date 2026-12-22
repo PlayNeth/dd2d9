@@ -70,7 +70,7 @@ HRESULT ClipsFor(const Surface* s, const RECT& d, bool useClipper, std::vector<R
 // Checks in ddraw.dll's order (spec: re/spec/surface-blt.md, section 1); BltLocked then
 // draws. As ddraw.dll's software blitter: ROPs SRCCOPY, BLACKNESS and WHITENESS only, no
 // rotation, no DDROPS.
-HRESULT Surface::Blt(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DDBLTFX* fx, int version,
+HRESULT Surface::Blt(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DDBLTFX* fx, int ifaceVer,
                      bool srcOldIface) {
     Guard l;
     DD2D9_TRACE("Blt %p[%s] <- %p[%s] flags=0x%lx%s fx=0x%lx fill=0x%lx", static_cast<void*>(this),
@@ -81,7 +81,7 @@ HRESULT Surface::Blt(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DD
     // destination-alpha bits); ddraw.dll takes it off first.
     if (flags & 0x80000000) flags &= ~0x8000000Bu;
     if (flags & DDBLT_LAST_PRESENTATION) return DDERR_INVALIDPARAMS;
-    if (version == 7 && (flags & DDBLT_WAIT) && (flags & DDBLT_DONOTWAIT)) return DDERR_INVALIDPARAMS;
+    if (ifaceVer == 7 && (flags & DDBLT_WAIT) && (flags & DDBLT_DONOTWAIT)) return DDERR_INVALIDPARAMS;
     if (lockCount || (src && src->lockCount)) return DDERR_SURFACEBUSY;  // locked, or a DC out
     BumpUniqueness();  // as ddraw.dll: even if the blit fails from here on
     // The flags that read the DDBLTFX (DEPTHFILL, the overrides, ROP, DDROPS, DDFX, COLORFILL, ...).
@@ -269,13 +269,13 @@ HRESULT Surface::CopyRowsFrom(Surface* src) {
 
 // Checks in ddraw.dll's order (spec: re/spec/surface-blt.md, section 2). BltFast never
 // clips: both rectangles must lie inside their surfaces, and a dest with a clipper fails.
-HRESULT Surface::BltFast(DWORD x, DWORD y, Surface* src, RECT* srcRect, DWORD trans, int version) {
+HRESULT Surface::BltFast(DWORD x, DWORD y, Surface* src, RECT* srcRect, DWORD trans, int ifaceVer) {
     Guard l;
     DD2D9_TRACE("BltFast %p (%lu,%lu) <- %p[%s] trans=0x%lx", static_cast<void*>(this), x, y, static_cast<void*>(src),
                RectText(srcRect).s, trans);
     if (CantDraw() || src->CantDraw(false)) return DDERR_SURFACELOST;
     if (trans & ~0x33u) return DDERR_INVALIDPARAMS;  // NO/SRC/DESTCOLORKEY, WAIT, DONOTWAIT
-    if (version == 7 && (trans & DDBLTFAST_WAIT) && (trans & DDBLTFAST_DONOTWAIT)) return DDERR_INVALIDPARAMS;
+    if (ifaceVer == 7 && (trans & DDBLTFAST_WAIT) && (trans & DDBLTFAST_DONOTWAIT)) return DDERR_INVALIDPARAMS;
     if (lockCount || src->lockCount) return DDERR_SURFACEBUSY;
     BumpUniqueness();
     const RECT s = srcRect ? *srcRect : RECT{0, 0, src->W(), src->H()};

@@ -635,8 +635,8 @@ shows up with invalid parameters, unusual sequences or exact-return-code checks.
      (SetCooperativeLevel.c:94-100). The holder keeps everything. Ownership is free only after the holder goes
      NORMAL, is released, or **loses activation** (`FUN_7375d5aa` → `FUN_7375aa94`:63).
    - dd2d9: `TakeOverExclusive` (ddraw.cpp:898) demotes the holder to NORMAL and inherits its mode and window state.
-     CHANGELOG 0.7.1 (Type Wild) and the comment at ddraw.cpp:735-737 say this is "as in ddraw.dll". **The XP code
-     doesn't support that** (Wine does it this way).
+     docs/CHANGELOG-1.x.md 0.7.1 (Type Wild) and the comment at ddraw.cpp:735-737 say this is "as in ddraw.dll".
+     **The XP code doesn't support that** (Wine does it this way).
    - Fix: keep the takeover (it's a game fix), but correct the comment and changelog. To be closer to XP, return
      EXCLUSIVEMODEALREADYSET while the holder is in front, and take over only when the holder is in the background,
      its window is gone or hidden, or it was released. Test with Type Wild (see Not determined).

@@ -89,6 +89,21 @@ inline void WritePixel(uint8_t* p, DWORD bytes, uint32_t v) {
     }
 }
 
+// The alpha of n pixels alone, as PixelToARGB gives it (no palette), in A8R8G8B8's place, the
+// colour bits 0. SSE2 for 1- and 2-byte pixels with 1, 4, 5, 6 or 8 bits of it, 32-bit ones with 8.
+void AlphaRow(const Format& f, const uint8_t* src, uint32_t* dst, int n);
+
+// A8R8G8B8 rows (`pitch` pixels apart) through a colour transform (ColorTransform's m), in
+// place, their alpha kept.
+void ColorRows(uint32_t* p, int pitch, int w, int h, const float (&m)[3][4]);
+
+// An overlay's weights (OverlayLayer::TexelWeights) into its row of n texels' alpha: alpha *
+// scale + bias, 0 to 1, of `alpha` (a row as AlphaRow makes it) or with null the texels' own.
+// keyed: which texels of the row above, this one and the one below are the source key's (KeyRow),
+// a byte readable before and after this one's n: beside one of those the weight is `edge`.
+// Null: no edge blending.
+void WeightRow(uint32_t* argb, int n, const uint32_t* alpha, float scale, float bias, const uint8_t* const* keyed, float edge);
+
 // Palette nearest-entry search tables shared by PaletteMap (gpuformat.cpp) and NearestIndex
 // (blitcore.cpp): rg holds {R, G} pairs and bz holds {B, 0} pairs for all 256 entries.
 void BuildPaletteSearch(const PALETTEENTRY pal[256], int16_t rg[512], int16_t bz[512]);

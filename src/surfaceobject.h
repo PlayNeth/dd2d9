@@ -214,8 +214,8 @@ public:
     static Surface* From(void* iface) { return static_cast<Surface*>(ImplFromIface(iface)); }
     void* Iface(int version);
 
-    // version: the surface interface called (Direct3D 1-6 objects count their references there).
-    HRESULT QueryInterface(REFIID riid, void** out, int version = 7);
+    // ifaceVer: the surface interface called (Direct3D 1-6 objects count their references there).
+    HRESULT QueryInterface(REFIID riid, void** out, int ifaceVer = 7);
     // As in ddraw.dll, every interface (IDirectDrawSurface .. 7, the gamma and colour controls)
     // counts its own references, and AddRef/Release return that count; the surface
     // lives while any is left. A complex surface's root holds its members through the
@@ -236,14 +236,14 @@ public:
     ULONG Release(int slot = kRefInternal);
     void TraceRef(const char* what, int slot, LONG r) const;  // log=2, primary chain only
 
-    HRESULT AddAttachedSurface(Surface* s, int version, int attacheeVersion);
+    HRESULT AddAttachedSurface(Surface* s, int ifaceVer, int attacheeVersion);
     HRESULT DeleteAttachedSurface(DWORD flags, Surface* s, int ifaceVersion);
     HRESULT EnumAttachedSurfaces(int version, void* ctx, void* callback);
-    HRESULT GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int version);
-    // version: the IDirectDrawSurface version called; srcOldIface: the source was passed as an
+    HRESULT GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ifaceVer);
+    // ifaceVer: the IDirectDrawSurface version called; srcOldIface: the source was passed as an
     // IDirectDrawSurface or IDirectDrawSurface2 (DDBLT_KEYDEST then takes the source's key).
-    HRESULT Blt(RECT* dst, Surface* src, RECT* srcRect, DWORD flags, DDBLTFX* fx, int version, bool srcOldIface);
-    HRESULT BltFast(DWORD x, DWORD y, Surface* src, RECT* srcRect, DWORD trans, int version);
+    HRESULT Blt(RECT* dst, Surface* src, RECT* srcRect, DWORD flags, DDBLTFX* fx, int ifaceVer, bool srcOldIface);
+    HRESULT BltFast(DWORD x, DWORD y, Surface* src, RECT* srcRect, DWORD trans, int ifaceVer);
     HRESULT BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DDBLTFX* fx, bool useClipper,
                       bool destKeyFromSource);
     HRESULT BltLocked(RECT* dst, Surface* src, RECT* srcRect, DWORD flags, DDBLTFX* fx, bool useClipper,
@@ -256,15 +256,15 @@ public:
     HRESULT GetClipper(IDirectDrawClipper** out);
     HRESULT SetClipper(IDirectDrawClipper* c);
     HRESULT GetColorKey(DWORD flags, DDCOLORKEY* key);
-    HRESULT SetColorKey(DWORD flags, DDCOLORKEY* key, int version);
+    HRESULT SetColorKey(DWORD flags, DDCOLORKEY* key, int ifaceVer);
     HRESULT GetFlipStatus(DWORD flags);
     HRESULT GetDC(HDC* dc);
-    HRESULT ReleaseDC(HDC dc, int version);
+    HRESULT ReleaseDC(HDC dc, int ifaceVer);
     HRESULT GetPalette(IDirectDrawPalette** out);
     // An 8-bit DC's colour table loaded from the surface's colours, `p` the palette they come
     // from (null: the display's).
     void LoadDcColorTable(HDC dc, const Palette* p);
-    HRESULT SetPalette(IDirectDrawPalette* p, int version);
+    HRESULT SetPalette(IDirectDrawPalette* p, int ifaceVer);
     // The palette the screen shows for this surface: its own, or on the front of a flip
     // chain without one, a back buffer's (palettes stay with the surface they were set on).
     const Palette* ShownPalette() const;
@@ -274,8 +274,8 @@ public:
     HRESULT SetSurfaceDesc(const DDSURFACEDESC2& desc, DWORD flags);
     // desc: the caller's DDSURFACEDESC or DDSURFACEDESC2, filled in place as ddraw.dll does.
     HRESULT Lock(RECT* rect, void* desc, DWORD flags);
-    // version 1-3 identify the lock by the pointer Lock returned, 4 and 7 by its rectangle.
-    HRESULT Unlock(void* pointer, const RECT* rect, int version);
+    // ifaceVer 1-3 identify the lock by the pointer Lock returned, 4 and 7 by its rectangle.
+    HRESULT Unlock(void* pointer, const RECT* rect, int ifaceVer);
     HRESULT PageLock(DWORD flags);  // and PageUnlock: neither does anything here
     void FillLockDesc(void* desc, uint8_t* bits) const;
     HRESULT GetDDInterface(void** out);

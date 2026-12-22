@@ -7,7 +7,7 @@
 #endif
 #include <windows.h>
 #include <ddraw.h>
-// d3d9.h is only included by the Direct3D 9 side (gpu.cpp, gpuint.h, the presenter, quadpass.h,
+// d3d9.h is only included by the Direct3D 9 side (gpu.cpp and the gpu*.h but gpu.h, gpures.h, the presenter, quadpass.h,
 // devstate.h, main.cpp): it conflicts with d3d.h.
 
 #include <cstdint>
@@ -393,6 +393,10 @@ void GdiFullscreenProcLookup(HMODULE m);
 void LimitFrame();
 // Sleeps until QueryPerformanceCounter reaches `target` (ddtiming.cpp).
 void SleepUntilQpc(int64_t target);
+// QueryPerformanceCounter now, and how many of it make a second (asked for once). dd2d9's own
+// clock: Windows' functions, through dd2d9's own imports. Any thread, no lock taken (util.cpp).
+int64_t QpcNow();
+int64_t QpcFreq();
 // The game's view of a point on the real screen and back; false when 1:1.
 bool MouseToGame(POINT* p, bool wait = true);
 bool MouseFromGame(POINT* p);

@@ -278,7 +278,7 @@ private:
     LONG savedStyle_ = 0, savedExStyle_ = 0;
     RECT savedRect_ = {};
     DWORD refresh_ = 60;
-    LARGE_INTEGER qpcFreq_, qpcBase_;
+    int64_t qpcBase_ = 0;  // when it was made (VBlankClock)
     int64_t lastFlip_ = 0;
     int64_t paceNext_ = 0;  // under the compositor: when the next frame is due (PaceFlip)
     volatile bool flipsWithoutVsync_ = false;  // (CountFlip)

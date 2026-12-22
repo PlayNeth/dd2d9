@@ -125,7 +125,7 @@ public:
         STDMETHOD_(ULONG, Release)() override { return o->dd->Release(o->outer); }
         STDMETHOD(Initialize)(REFIID) override { return DDERR_ALREADYINITIALIZED; }
         STDMETHOD(EnumDevices)(LPD3DENUMDEVICESCALLBACK cb, void* ctx) override { return o->EnumDevices(cb, ctx, 1); }
-        STDMETHOD(CreateLight)(IDirect3DLight** l, IUnknown* outer) override { return o->CreateLight(l, outer); }
+        STDMETHOD(CreateLight)(IDirect3DLight** l, IUnknown* unk) override { return o->CreateLight(l, unk); }
         STDMETHOD(CreateMaterial)(IDirect3DMaterial** m, IUnknown* outer) override;
         STDMETHOD(CreateViewport)(IDirect3DViewport** v, IUnknown*) override;
         STDMETHOD(FindDevice)(D3DFINDDEVICESEARCH* s, D3DFINDDEVICERESULT* r) override { return o->FindDevice(s, r, 1); }
@@ -135,7 +135,7 @@ public:
         STDMETHOD_(ULONG, AddRef)() override { return o->dd->AddRef(o->outer); }
         STDMETHOD_(ULONG, Release)() override { return o->dd->Release(o->outer); }
         STDMETHOD(EnumDevices)(LPD3DENUMDEVICESCALLBACK cb, void* ctx) override { return o->EnumDevices(cb, ctx, 2); }
-        STDMETHOD(CreateLight)(IDirect3DLight** l, IUnknown* outer) override { return o->CreateLight(l, outer); }
+        STDMETHOD(CreateLight)(IDirect3DLight** l, IUnknown* unk) override { return o->CreateLight(l, unk); }
         STDMETHOD(CreateMaterial)(IDirect3DMaterial2** m, IUnknown* outer) override;
         STDMETHOD(CreateViewport)(IDirect3DViewport2** v, IUnknown*) override;
         STDMETHOD(FindDevice)(D3DFINDDEVICESEARCH* s, D3DFINDDEVICERESULT* r) override { return o->FindDevice(s, r, 2); }
@@ -146,7 +146,7 @@ public:
         STDMETHOD_(ULONG, AddRef)() override { return o->dd->AddRef(o->outer); }
         STDMETHOD_(ULONG, Release)() override { return o->dd->Release(o->outer); }
         STDMETHOD(EnumDevices)(LPD3DENUMDEVICESCALLBACK cb, void* ctx) override { return o->EnumDevices(cb, ctx, 3); }
-        STDMETHOD(CreateLight)(IDirect3DLight** l, IUnknown* outer) override { return o->CreateLight(l, outer); }
+        STDMETHOD(CreateLight)(IDirect3DLight** l, IUnknown* unk) override { return o->CreateLight(l, unk); }
         STDMETHOD(CreateMaterial)(IDirect3DMaterial3** m, IUnknown* outer) override;
         STDMETHOD(CreateViewport)(IDirect3DViewport3** v, IUnknown* outer) override;
         STDMETHOD(FindDevice)(D3DFINDDEVICESEARCH* s, D3DFINDDEVICERESULT* r) override { return o->FindDevice(s, r, 3); }
@@ -599,7 +599,7 @@ public:
     HRESULT EndSceneI();
     HRESULT AddViewportI(Viewport* vp);
     HRESULT DeleteViewportI(Viewport* vp);
-    HRESULT NextViewportI(Viewport* ref, Viewport** out, DWORD flags);
+    HRESULT NextViewportI(Viewport* after, Viewport** out, DWORD flags);
     HRESULT SetCurrentViewportI(Viewport* vp);
     HRESULT GetCurrentViewportI(Viewport** out);
     HRESULT SetTransformI(DWORD t, const D3DMATRIX* m);
@@ -637,8 +637,8 @@ public:
         STDMETHOD(NextViewport)(IDirect3DViewport* ref, IDirect3DViewport** out, DWORD flags) override;
         STDMETHOD(Pick)(IDirect3DExecuteBuffer* b, IDirect3DViewport* v, DWORD flags, D3DRECT* r) override;
         STDMETHOD(GetPickRecords)(DWORD* n, D3DPICKRECORD* r) override;
-        STDMETHOD(EnumTextureFormats)(LPD3DENUMTEXTUREFORMATSCALLBACK cb, void* ctx) override {
-            return o->EnumTexFormats(reinterpret_cast<void*>(cb), ctx, false);
+        STDMETHOD(EnumTextureFormats)(LPD3DENUMTEXTUREFORMATSCALLBACK cb, void* user) override {
+            return o->EnumTexFormats(reinterpret_cast<void*>(cb), user, false);
         }
         STDMETHOD(CreateMatrix)(D3DMATRIXHANDLE* h) override;
         STDMETHOD(SetMatrix)(D3DMATRIXHANDLE h, D3DMATRIX* m) override;
@@ -658,8 +658,8 @@ public:
         STDMETHOD(AddViewport)(IDirect3DViewport2* v) override;
         STDMETHOD(DeleteViewport)(IDirect3DViewport2* v) override;
         STDMETHOD(NextViewport)(IDirect3DViewport2* ref, IDirect3DViewport2** out, DWORD flags) override;
-        STDMETHOD(EnumTextureFormats)(LPD3DENUMTEXTUREFORMATSCALLBACK cb, void* ctx) override {
-            return o->EnumTexFormats(reinterpret_cast<void*>(cb), ctx, false);
+        STDMETHOD(EnumTextureFormats)(LPD3DENUMTEXTUREFORMATSCALLBACK cb, void* user) override {
+            return o->EnumTexFormats(reinterpret_cast<void*>(cb), user, false);
         }
         STDMETHOD(BeginScene)() override { return o->BeginSceneI(); }
         STDMETHOD(EndScene)() override { return o->EndSceneI(); }
@@ -697,8 +697,8 @@ public:
         STDMETHOD(AddViewport)(IDirect3DViewport3* v) override;
         STDMETHOD(DeleteViewport)(IDirect3DViewport3* v) override;
         STDMETHOD(NextViewport)(IDirect3DViewport3* ref, IDirect3DViewport3** out, DWORD flags) override;
-        STDMETHOD(EnumTextureFormats)(LPD3DENUMPIXELFORMATSCALLBACK cb, void* ctx) override {
-            return o->EnumTexFormats(reinterpret_cast<void*>(cb), ctx, true);
+        STDMETHOD(EnumTextureFormats)(LPD3DENUMPIXELFORMATSCALLBACK cb, void* user) override {
+            return o->EnumTexFormats(reinterpret_cast<void*>(cb), user, true);
         }
         STDMETHOD(BeginScene)() override { return o->BeginSceneI(); }
         STDMETHOD(EndScene)() override { return o->EndSceneI(); }

@@ -13,18 +13,14 @@
 #include <cstdio>
 #include <cstring>
 
+#include "testutil.h"
+
 namespace {
 
-FILE* g_out;
 // (ddraw.h's, the test not including it)
 constexpr DWORD DDSCL_FULLSCREEN_ = 0x1, DDSCL_NORMAL_ = 0x8, DDSCL_EXCLUSIVE_ = 0x10;
-int g_fail;
 
-void Check(bool ok, const char* what) {
-    fprintf(g_out, "%s %s\n", ok ? "PASS" : "FAIL", what);
-    fflush(g_out);
-    if (!ok) g_fail++;
-}
+void Check(bool ok, const char* what) { CHECK(ok, "%s", what); }
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_PAINT) {
@@ -36,11 +32,11 @@ LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcA(h, m, w, l);
 }
 
+// The message loop (testutil.h's), for a time: the game's window and dd2d9's frames going on.
 void Pump(DWORD ms) {
     const DWORD end = GetTickCount() + ms;
     do {
-        MSG msg;
-        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
+        ::Pump();
         Sleep(10);
     } while (int(end - GetTickCount()) > 0);
 }
@@ -83,16 +79,10 @@ void* RealExport(HMODULE m, const char* name) {
 // loading d3d9.dll itself does) and switches the display with ChangeDisplaySettings: dd2d9's
 // GDI mode isn't for it, and the change goes on to Windows. Exits 0 when the screen it is told
 // of afterwards is still the real one (whatever Windows answered), 1 when dd2d9 showed its mode.
-int OtherApiGame(HINSTANCE inst) {
+int OtherApiGame() {
     timeGetTime();
     const int realW = GetSystemMetrics(SM_CXSCREEN);
-    WNDCLASSA wc = {};
-    wc.lpfnWndProc = Proc;
-    wc.hInstance = inst;
-    wc.lpszClassName = "dd2d9gditest9";
-    RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, wc.lpszClassName, "gditest", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, nullptr, nullptr,
-                                inst, nullptr);
+    HWND hwnd = CreateTestWindow("dd2d9gditest9", "gditest", Proc, nullptr, WS_POPUP | WS_VISIBLE, 0, 0, 640, 480);
     Pump(100);
     const HMODULE d3d9 = LoadLibraryA("d3d9.dll");
     if (!d3d9 || !GetProcAddress(d3d9, "Direct3DCreate9")) return 3;
@@ -114,7 +104,7 @@ int OtherApiGame(HINSTANCE inst) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
-    if (cmd && strstr(cmd, "otherapi")) return OtherApiGame(inst);
+    if (cmd && strstr(cmd, "otherapi")) return OtherApiGame();
     g_out = fopen("gditest.txt", "w");
     if (!g_out) return 2;
     timeGetTime();  // (winmm imported, as the game does)
@@ -126,7 +116,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &desk);
     const int realW = int(desk.dmPelsWidth), realH = int(desk.dmPelsHeight);
 
-    WNDCLASSA wc = {};
+    WNDCLASSA wc = {};  // (not CreateTestWindow: its background is painted black, as the game's)
     wc.lpfnWndProc = Proc;
     wc.hInstance = inst;
     wc.lpszClassName = "dd2d9gditest";

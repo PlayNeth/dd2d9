@@ -55,6 +55,15 @@ public:
 private:
     static DWORD WINAPI ThreadProc(void* self);
     void Loop();
+    struct Frame;  // (presenter.cpp) one turn of the loop, and its steps in order:
+    int64_t WaitTurn();
+    bool LookAtWindow(Frame& f);
+    bool DeviceReady(Frame& f);
+    bool TakeFrame(Frame& f);
+    void ConvertFrame(Frame& f);
+    void ShowFrame(Frame& f, int64_t pacedPeriod);
+    void ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f);
+    void DrawIntoWindow(Gpu& gpu, IDirect3DDevice9* d, Frame& f);
     void PublishPresented(uint64_t seq);
     bool EnsureStaging(IDirect3DDevice9* d, UINT w, UINT h);
     void ReleaseGpuResources() override;     // staging surface and shader resources (Gpu lock held)
@@ -85,7 +94,7 @@ private:
     unsigned gdiSeq_ = 0;      // counts captures (the GPU path uploads a new one)
     OverlayGpu* ovGpu_ = nullptr;
     void BuildLut16(const Format& f, const uint8_t (&gamma)[3][256], DWORD gammaVersion);
-    void CountPresent(double lockSeconds, double convertSeconds, double fraction);
+    void CountPresent(const Frame& f);
 
     DDraw* dd_;
     HANDLE thread_ = nullptr;
@@ -95,6 +104,7 @@ private:
     volatile bool running_ = false;
     volatile bool active_ = false;
     PresentPacer pacer_;       // presents without vsync that wait for the refresh all the same
+    bool loggedWaits_ = false;
     bool blitted_ = false;     // the primary is blitted to, not flipped (as of the last look)
     int64_t lastPresent_ = 0;  // QueryPerformanceCounter at the last present (the presenter's thread)
 
@@ -197,6 +207,8 @@ private:
 
     // Statistics, logged every 10 s while presenting (presenter thread only).
     double statsStart_ = 0, statsLock_ = 0, statsLockMax_ = 0, statsConvert_ = 0, statsFraction_ = 0;
+    double statsDevice_ = 0, statsDeviceMax_ = 0, statsHeld_ = 0, statsHeldMax_ = 0, statsWait_ = 0, statsWaitMax_ = 0;
+    unsigned statsWaits_ = 0;  // presents statsWait_ is of
     unsigned statsPresents_ = 0;
 
     std::vector<uint32_t> lut16_;

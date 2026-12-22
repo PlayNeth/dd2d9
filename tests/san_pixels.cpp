@@ -1,7 +1,7 @@
 // Native Linux AddressSanitizer + UndefinedBehaviorSanitizer harness for dd2d9's pixel conversion,
-// software blitter (blitcore.cpp), and FourCC codecs (fourcc.cpp). Exercises tight/odd widths,
-// unaligned pitches, overlapping self-blits, colour keys/ranges, stretching, mirroring, 1/2/4/8/16/24/32-bit
-// formats, and all DXT1-5 / YUY2 / UYVY / YV12 / I420 paths so ASan catches any byte-offset overrun.
+// software blitter (blitcore.cpp), FourCC codecs (fourcc.cpp), colour transform and overlay weights
+// (convert.cpp). Exercises tight/odd widths, unaligned pitches, overlapping self-blits, colour keys/ranges,
+// stretching, mirroring, 1/2/4/8/16/24/32-bit formats, and all DXT1-5 / YUY2 / UYVY / YV12 / I420 paths so ASan catches any byte-offset overrun.
 #include "presentpacer.h"
 #include "blitint.h"
 #include "convert.h"
@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -516,6 +517,127 @@ static void TestFourCCParity(uint32_t& seed) {
     }
 }
 
+// ColorRows against the transform worked out a channel at a time: transforms as the colour
+// controls make them and beyond (all of it clamped), odd widths, a pitch and an odd start.
+static void TestColorRows(uint32_t& seed) {
+    const auto unit = [&seed] { return float(Rng(seed) >> 8) / float(1 << 24); };
+    for (int t = 0; t < 40; t++) {
+        float m[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+        const float reach = t < 20 ? 2.0f : 8.0f;
+        if (t)
+            for (auto& row : m) {
+                for (int k = 0; k < 3; k++) row[k] = (unit() * 2 - 1) * reach;
+                row[3] = unit() * 2 - 1;
+            }
+        int32_t table[3][3][256], offset[3];
+        for (int c = 0; c < 3; c++) {
+            for (int k = 0; k < 3; k++)
+                for (int v = 0; v < 256; v++) table[c][k][v] = int32_t(std::lround(double(m[c][k]) * v * 65536.0));
+            offset[c] = int32_t(std::lround(double(m[c][3]) * 255.0 * 65536.0)) + 32768;
+        }
+        for (int w : {1, 2, 3, 4, 5, 7, 8, 15, 33, 257}) {
+            const int pitch = w + int(Rng(seed) >> 24) % 4, h = 3, at = int(Rng(seed) >> 24) % 4;
+            std::vector<uint32_t> got(size_t(at + pitch * (h - 1) + w), 0);
+            for (auto& v : got) v = Rng(seed) ^ (Rng(seed) >> 16);
+            std::vector<uint32_t> want = got;
+            ColorRows(got.data() + at, pitch, w, h, m);
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++) {
+                    uint32_t& p = want[size_t(at + y * pitch + x)];
+                    const uint32_t v = p, in[3] = {(v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF};
+                    p = v & 0xFF000000u;
+                    for (int c = 0; c < 3; c++) {
+                        const int32_t sum = table[c][0][in[0]] + table[c][1][in[1]] + table[c][2][in[2]] + offset[c];
+                        p |= uint32_t(sum <= 0 ? 0 : sum >= (255 << 16) ? 255 : sum >> 16) << (16 - 8 * c);
+                    }
+                }
+            Expect(got == want, "ColorRows vs scalar", 32, w, t);
+        }
+    }
+}
+
+// AlphaRow against PixelToARGB, KeyRow against KeyHits: every kind of format, odd widths, odd
+// addresses, nothing written past the row.
+static void TestAlphaAndKeyRows(uint32_t& seed) {
+    Format a8, a8l8, a4l4, l8;
+    a8.alphaOnly = true, a8.bpp = 8, a8.a = 0xFF;
+    a8l8.lum = true, a8l8.bpp = 16, a8l8.r = 0xFF, a8l8.a = 0xFF00;
+    a4l4.lum = true, a4l4.bpp = 8, a4l4.r = 0x0F, a4l4.a = 0xF0;
+    l8.lum = true, l8.bpp = 8, l8.r = 0xFF;
+    const Format fmts[] = {
+        a8, a8l8, a4l4, l8, MakePal(8), MakeRgb(8, 0xE0, 0x1C, 0x03),
+        MakeRgb(16, 0xF800, 0x07E0, 0x001F),
+        MakeRgb(16, 0x7C00, 0x03E0, 0x001F, 0x8000),
+        MakeRgb(16, 0x0F00, 0x00F0, 0x000F, 0xF000),
+        MakeRgb(16, 0x00E0, 0x001C, 0x0003, 0xFF00),
+        MakeRgb(16, 0x001F, 0x03E0, 0, 0xFC00),
+        MakeRgb(16, 0xF800, 0x07C0, 0x0001, 0x003E),
+        MakeRgb(16, 0x001F, 0x03E0, 0, 0x5400),  // (bits apart, and more of them than the format has)
+        MakeRgb(16, 0x001F, 0x03E0, 0, 0xFF000),
+        MakeRgb(24, 0x3F000, 0x00FC0, 0x0003F, 0xFC0000),
+        MakeRgb(32, 0xFF0000, 0x00FF00, 0x0000FF),
+        MakeRgb(32, 0xFF0000, 0x00FF00, 0x0000FF, 0xFF000000u),
+        MakeRgb(32, 0xFF000000u, 0xFF0000, 0x00FF00, 0x0000FF),
+        MakeRgb(32, 0x3FF, 0xFFC00, 0x3FF00000, 0xC0000000u),
+    };
+    for (const Format& f : fmts) {
+        const DWORD bytes = f.Bytes();
+        for (int w : {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 67, 130})
+            for (int at = 0; at < 4; at++) {
+                std::vector<uint8_t> src(size_t(at) + size_t(w) * bytes);
+                for (auto& b : src) b = uint8_t(Rng(seed) >> 24);
+                const uint8_t* const row = src.data() + at;
+                std::vector<uint32_t> alpha(size_t(at + w), 0x5A5A5A5Au), wantAlpha = alpha;
+                AlphaRow(f, row, alpha.data() + at, w);
+                for (int x = 0; x < w; x++)
+                    wantAlpha[size_t(at + x)] = PixelToARGB(f, ReadPixel(row + size_t(x) * bytes, bytes), nullptr) & 0xFF000000u;
+                Expect(alpha == wantAlpha, "AlphaRow vs PixelToARGB", f.bpp, w, at);
+                // One of the row's own pixels, a range up from it, any range.
+                const uint32_t one = ReadPixel(row + size_t(w / 2) * bytes, bytes);
+                const KeyRange ranges[] = {{true, one, one}, {true, one, one | Rng(seed)}, {true, Rng(seed), Rng(seed)}};
+                for (const KeyRange& r : ranges) {
+                    const BlitKey key = Masked(r, f);
+                    std::vector<uint8_t> keyed(size_t(at + w), 0x5A), wantKeyed = keyed;
+                    KeyRow(key, row, bytes, w, keyed.data() + at);
+                    for (int x = 0; x < w; x++)
+                        wantKeyed[size_t(at + x)] = KeyHits(key, ReadPixel(row + size_t(x) * bytes, bytes)) ? 0xFF : 0;
+                    Expect(keyed == wantKeyed, "KeyRow vs KeyHits", f.bpp, w, at);
+                }
+            }
+    }
+}
+
+// WeightRow against an overlay's weight worked out a texel at a time.
+static void TestWeightRow(uint32_t& seed) {
+    const float scales[][2] = {{1, 0}, {-1, 1}, {0, 1}, {0, 0.37f}, {1.7f, -0.3f}, {-2.5f, 2.1f}};
+    for (const auto& s : scales)
+        for (float edge : {-1.0f, 0.0f, 0.5f, 128.0f / 255.0f, 1.0f})
+            for (int w : {1, 2, 3, 4, 5, 6, 7, 8, 9, 31, 64, 259})
+                for (int own = 0; own < 2; own++) {
+                    const int at = int(Rng(seed) >> 24) % 4;
+                    std::vector<uint32_t> got(size_t(at + w), 0), alpha(size_t(w), 0);
+                    for (auto& v : got) v = Rng(seed) ^ (Rng(seed) >> 16);
+                    for (auto& v : alpha) v = Rng(seed) & 0xFF000000u;
+                    std::vector<uint8_t> keys[3];
+                    const uint8_t* keyed[3];
+                    for (int k = 0; k < 3; k++) {
+                        keys[k].assign(size_t(w + 2), 0);  // (none before the first and after the last)
+                        for (int x = 1; x <= w; x++) keys[k][size_t(x)] = (Rng(seed) >> 24) < 40 ? 0xFF : 0;
+                        keyed[k] = keys[k].data() + 1;
+                    }
+                    std::vector<uint32_t> want = got;
+                    WeightRow(got.data() + at, w, own ? nullptr : alpha.data(), s[0], s[1], edge >= 0 ? keyed : nullptr, edge);
+                    for (int x = 0; x < w; x++) {
+                        uint32_t& p = want[size_t(at + x)];
+                        float weight = float((own ? p : alpha[size_t(x)]) >> 24) / 255.0f * s[0] + s[1];
+                        if (edge >= 0 && (keyed[0][x] || keyed[1][x - 1] || keyed[1][x + 1] || keyed[2][x])) weight = edge;
+                        weight = std::min(std::max(weight, 0.0f), 1.0f);
+                        p = (p & 0xFFFFFFu) | uint32_t(weight * 255.0f + 0.5f) << 24;
+                    }
+                    Expect(got == want, "WeightRow vs scalar", 32, w, own);
+                }
+}
+
 // PresentPacer against a queue that takes one frame a refresh and makes a present wait while
 // `depth` are in it: how many refreshes had no new frame, and how long the presents waited.
 // With the clock's idea of the refresh a little off, work of uneven length before each present
@@ -525,40 +647,66 @@ static void TestPresentPacer(uint32_t& seed) {
         seed = seed * 1664525u + 1013904223u;
         return lo + int64_t((uint64_t(seed) * uint64_t(hi - lo)) >> 32);
     };
+    // The game's drawing a present waits behind, in microseconds; whether that is told from the
+    // wait for the screen (Gpu::PresentWaited: 0), never (a game that holds the device: 1), or
+    // every other time or so (2).
+    static constexpr struct { int64_t least, most; int hidden; } kDrawing[] = {
+        {20, 60, 0}, {20, 60, 1}, {1000, 1200, 1}, {100, 3000, 0}, {1000, 1200, 2}, {100, 3000, 2},
+    };
     for (const int64_t period : {16667, 11765, 6944})  // (60, 85 and 144 Hz, in microseconds)
         for (const int offBy : {-2, 0, 2})             // thousandths
-            for (const int depth : {1, 2})
-                for (const int64_t gpu : {0, 2000}) {
+            for (const int depth : {1, 2, 3})
+                for (const auto& g : kDrawing) {
+                    const bool calls = depth == 2;  // (the wait is Present's own, not after it)
                     const int64_t told = period + period * offBy / 1000;
                     PresentPacer pacer;
                     int64_t t = 0, shown = 0, last = 0, waited = 0, missed = 0, from = 0;
                     int noticed = -1;
                     for (int i = 0; i < 20000; i++) {
                         t = std::max(t, pacer.Waits() ? pacer.Next(t, told) : last + told / 2);
-                        t += between(300, 1500) + (i % 200 == 199 ? between(5000, 20000) : 0);
-                        const int64_t start = t;
-                        t += gpu;
+                        t += between(200, 900) + (i % 200 == 199 ? between(5000, 20000) : 0);
+                        const int64_t asked = t;
+                        t += between(g.least, g.most);
+                        const bool hidden = g.hidden == 1 || (g.hidden == 2 && between(0, 2));
+                        const int64_t start = hidden ? asked : t;
                         const int64_t late = t > shown + period ? (t - shown - 1) / period : 0;
                         shown += period * (late + 1);
-                        t = std::max(t, shown - depth * period);
-                        if (noticed < 0 && pacer.Presented(start, t, told)) noticed = i, from = t;
-                        else if (noticed >= 0) {
-                            pacer.Presented(start, t, told);
+                        const int64_t wait = std::max<int64_t>(shown - depth * period - t, 0);
+                        t += wait;
+                        const bool found = pacer.Presented(calls ? wait : 0, std::min(t + between(0, 250) - start, told * 3 / 4), told);
+                        if (noticed >= 0) {
                             missed += late;
-                            waited += t - start - gpu;
+                            waited += wait;
+                        } else if (found) {
+                            noticed = i, from = t;
                         }
                         last = t;
                     }
                     const int64_t refreshes = (t - from) / period;
-                    if (noticed < 0 || noticed > 100 || missed * 100 > refreshes || waited * 100 > (t - from) * 3) {
-                        fprintf(stderr, "PresentPacer: period %d, %d thousandths off, depth %d, gpu %d: noticed at %d, %d of %d "
-                                "refreshes without a new frame, waited %d%% of the time\n",
-                                int(period), offBy, depth, int(gpu), noticed, int(missed), int(refreshes),
-                                int(waited * 100 / (t - from)));
+                    if (noticed < 0 || noticed > 200 || missed * 100 > refreshes * 2 || waited * 100 > (t - from) * 12) {
+                        fprintf(stderr, "PresentPacer: period %d, %d thousandths off, depth %d, drawing %d to %d (%d): noticed at "
+                                "%d, %d of %d refreshes without a new frame, waited %d%% of the time\n",
+                                int(period), offBy, depth, int(g.least), int(g.most), g.hidden, noticed, int(missed),
+                                int(refreshes), int(waited * 100 / (t - from)));
                         abort();
                     }
                     g_checks++;
                 }
+    // Presents that take a while now and then, or a little each time, don't wait for the refresh.
+    PresentPacer pacer;
+    for (int i = 0; i < 20000; i++) {
+        if (pacer.Presented(0, i % 50 ? between(0, 1200) : 30000, 11765)) abort();
+    }
+    g_checks++;
+    // A GPU that takes most of a refresh over every frame: taken for the refresh's wait for a
+    // moment, once in a while.
+    int paced = 0;
+    for (int i = 0; i < 20000; i++) {
+        pacer.Presented(0, between(5000, 11000), 11765);
+        paced += pacer.Waits();
+    }
+    if (paced > 20000 / 20) abort();
+    g_checks++;
 }
 
 }  // namespace dd2d9
@@ -570,6 +718,9 @@ int main() {
     dd2d9::TestFourCC(seed);
     dd2d9::TestPaletteSearch(seed);
     dd2d9::TestFourCCParity(seed);
+    dd2d9::TestColorRows(seed);
+    dd2d9::TestAlphaAndKeyRows(seed);
+    dd2d9::TestWeightRow(seed);
     dd2d9::TestPresentPacer(seed);
     printf("dd2d9 native ASan + UBSan pixel/blit/FourCC suite: %d checks passed\n", dd2d9::g_checks);
     return 0;

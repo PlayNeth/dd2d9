@@ -65,7 +65,7 @@ void Surface::KeptDcWritten() {
 }
 
 // IDirectDrawSurface 1 and 2 take any DC (even null) and release the surface's own.
-HRESULT Surface::ReleaseDC(HDC dc, int version) {
+HRESULT Surface::ReleaseDC(HDC dc, int ifaceVer) {
     Guard l;
     if (dcKept && buf->dc) {
         if (dc != buf->dc) return DDERR_INVALIDPARAMS;
@@ -75,7 +75,7 @@ HRESULT Surface::ReleaseDC(HDC dc, int version) {
         return DD_OK;
     }
     if (!dcOut) return DDERR_NODC;
-    if (dc != dcOut && version >= 3) return DDERR_INVALIDPARAMS;
+    if (dc != dcOut && ifaceVer >= 3) return DDERR_INVALIDPARAMS;
     GdiFlush();
     buf->EndDC();
     dcOut = nullptr;
@@ -238,7 +238,7 @@ HRESULT Surface::Lock(RECT* r, void* outDesc, DWORD flags) {
 
 // Checks in ddraw.dll's order (spec section 2): with rectangle locks out, the one to undo
 // is named by its rectangle (4, 7) or pointer (1-3); no name, only if it's the one lock.
-HRESULT Surface::Unlock(void* pointer, const RECT* rect, int version) {
+HRESULT Surface::Unlock(void* pointer, const RECT* rect, int ifaceVer) {
     Guard l;
     DD2D9_TRACE("Unlock %p%s", static_cast<void*>(this), isPrimary ? " (primary)" : "");
     bool readOnly = false;
@@ -251,7 +251,7 @@ HRESULT Surface::Unlock(void* pointer, const RECT* rect, int version) {
         if (lockCount <= 0) return DDERR_NOTLOCKED;
         const bool named = pointer || rect;
         if (lockCount > 1 && !named) return DDERR_INVALIDRECT;
-        if (dcOut && version >= 3) return DDERR_GENERIC;
+        if (dcOut && ifaceVer >= 3) return DDERR_GENERIC;
         if (rectLocks.empty()) {
             if (wholeLocked) {  // whatever is named
                 wholeLocked = false;
@@ -268,7 +268,7 @@ HRESULT Surface::Unlock(void* pointer, const RECT* rect, int version) {
             } else {
                 for (size_t i = 0; i < rectLocks.size(); i++) {
                     const LockRec& lr = rectLocks[i];
-                    if (version <= 3 ? lr.ptr == pointer : (rect && EqualRect(&lr.r, rect))) {
+                    if (ifaceVer <= 3 ? lr.ptr == pointer : (rect && EqualRect(&lr.r, rect))) {
                         k = i;
                         break;
                     }

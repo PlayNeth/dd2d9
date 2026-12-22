@@ -1,5 +1,6 @@
-// gpu2d: DirectDraw 2D blits, YUV video blits and colour fills batched on the GPU (see gpures.h, gpuint.h).
-#include "gpuint.h"
+// gpu2d: DirectDraw 2D blits, YUV video blits and colour fills batched on the GPU (see gpures.h, gpusurf.h, gputex.h).
+#include "gpusurf.h"
+#include "gputex.h"
 
 #include "blitint.h"
 #include "fourcc.h"

@@ -17,13 +17,13 @@
 #include <string>
 #include <vector>
 
+#include "testutil_dd.h"
+
 extern "C" {
 extern volatile LONG g_badTicks;
 void CALLBACK BadTimeProc(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
 }
 
-extern FILE* g_out;
-extern int g_fail;
 extern int g_userMsgs, g_screensaverMsgs;
 extern LPARAM g_lastMouseMove;
 extern LPARAM g_lastSize;
@@ -39,19 +39,6 @@ extern int g_appMsgs;
 extern WPARAM g_appWp;
 extern LPARAM g_appLp;
 extern int g_powerAt;
-
-#define CHECK(cond, ...)                                    \
-    do {                                                    \
-        if (cond) {                                         \
-            fprintf(g_out, "PASS ");                        \
-        } else {                                            \
-            fprintf(g_out, "FAIL ");                        \
-            g_fail++;                                       \
-        }                                                   \
-        fprintf(g_out, __VA_ARGS__);                        \
-        fputc('\n', g_out);                                 \
-        fflush(g_out);                                      \
-    } while (0)
 
 // What ReadMouseMoves read (ddtest.cpp).
 struct MouseRead {
@@ -70,7 +57,6 @@ struct EnumEntry {
 LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l);
 void* RealExport(HMODULE m, const char* name);
 HWND MakeWindow(DWORD style, int w, int h);
-void Pump();
 DWORD RunChild(const char* mode);
 int RunHookedModules();
 DWORD WINAPI EndLogIdle(void*);

@@ -37,20 +37,9 @@
 #include <cstdio>
 #include <cstring>
 
+#include "testutil_dd.h"
+
 namespace {
-
-FILE* g_out;
-int g_fail;
-
-#define CHECK(cond, ...)                               \
-    do {                                               \
-        const bool ok_ = (cond);                       \
-        if (!ok_) g_fail++;                            \
-        fprintf(g_out, ok_ ? "PASS " : "FAIL ");       \
-        fprintf(g_out, __VA_ARGS__);                   \
-        fprintf(g_out, "\n");                          \
-        fflush(g_out);                                 \
-    } while (0)
 
 // dfshim.dll's (tests/dfshim.cpp).
 struct Counts {
@@ -73,37 +62,12 @@ Counts Count() {
     return c;
 }
 
-LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
-
-void Pump() {
-    MSG msg;
-    while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
-    }
-}
-
 HWND MakeWindow() {
-    static bool registered;
-    if (!registered) {
-        WNDCLASSA wc = {};
-        wc.lpfnWndProc = WndProc;
-        wc.hInstance = GetModuleHandleA(nullptr);
-        wc.lpszClassName = "losstest";
-        RegisterClassA(&wc);
-        registered = true;
-    }
-    const HWND h = CreateWindowA("losstest", "losstest", WS_POPUP | WS_VISIBLE, 0, 0, 640, 480, nullptr, nullptr,
-                                 GetModuleHandleA(nullptr), nullptr);
+    const HWND h = CreateTestWindow("losstest", "losstest", PlainWndProc, nullptr, WS_POPUP | WS_VISIBLE, 0, 0, 640, 480);
     SetForegroundWindow(h);
     Pump();
     return h;
 }
-
-struct Vertex {
-    float x, y, z, rhw;
-    DWORD color;
-};
 
 // A game's DirectDraw and Direct3D 7: an exclusive 32-bit mode, a flip chain to draw into
 // with a Z buffer, a HAL device (or none: `d3d` false, a game that only blits).
@@ -804,12 +768,7 @@ DWORD WINAPI TextureThread(void* param) {
         d.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
         d.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
         d.dwWidth = d.dwHeight = 64;
-        d.ddpfPixelFormat.dwSize = sizeof(DDPIXELFORMAT);
-        d.ddpfPixelFormat.dwFlags = DDPF_RGB;
-        d.ddpfPixelFormat.dwRGBBitCount = 32;
-        d.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-        d.ddpfPixelFormat.dwGBitMask = 0xFF00;
-        d.ddpfPixelFormat.dwBBitMask = 0xFF;
+        SetFormat(&d.ddpfPixelFormat, 32);
         IDirectDrawSurface7* t = nullptr;
         o->setup = o->g->dd->CreateSurface(&d, &t, nullptr);
         return t;
@@ -1138,10 +1097,7 @@ int RunCpus(int cpus) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
-    char path[MAX_PATH];
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    strcpy(strrchr(path, '\\') + 1, "losstest.txt");
-    g_out = fopen(path, "w");
+    g_out = OpenResults("losstest.txt", "w");
     if (!g_out) return 2;
     int failed;
     if (!strncmp(cmd, "loss", 4)) failed = RunLoss();

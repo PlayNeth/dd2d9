@@ -14,17 +14,6 @@ namespace {
 
 constexpr int kW = 64, kH = 64, kS = 16;
 
-void Format(DDPIXELFORMAT* pf, int bpp) {
-    memset(pf, 0, sizeof(*pf));
-    pf->dwSize = sizeof(*pf);
-    pf->dwFlags = DDPF_RGB | (bpp == 8 ? DDPF_PALETTEINDEXED8 : 0);
-    pf->dwRGBBitCount = DWORD(bpp);
-    if (bpp == 8) return;
-    pf->dwRBitMask = bpp == 16 ? 0xF800 : 0xFF0000;
-    pf->dwGBitMask = bpp == 16 ? 0x07E0 : 0x00FF00;
-    pf->dwBBitMask = bpp == 16 ? 0x001F : 0x0000FF;
-}
-
 // A D3D colour (pure channels only: exact in 16 bits) as the target's pixel value.
 DWORD Pixel(DWORD argb, int bpp) {
     if (bpp == 32) return argb & 0xFFFFFF;
@@ -97,7 +86,7 @@ void RunBpp(IDirectDraw7* dd, int bpp) {
     sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
     sd.dwWidth = kW;
     sd.dwHeight = kH;
-    Format(&sd.ddpfPixelFormat, bpp);
+    SetFormat(&sd.ddpfPixelFormat, bpp);
     IDirectDrawSurface7* rt = nullptr;
     IDirectDrawSurface7* src = nullptr;
     IDirect3D7* d3d = nullptr;
@@ -216,7 +205,7 @@ void RunStretch(IDirectDraw7* dd, int bpp) {
     sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
     sd.dwWidth = kW;
     sd.dwHeight = kH;
-    Format(&sd.ddpfPixelFormat, bpp);
+    SetFormat(&sd.ddpfPixelFormat, bpp);
     DDSURFACEDESC2 md = sd;
     md.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;
     DDSURFACEDESC2 ss = sd;
@@ -371,7 +360,7 @@ void RunFlip(IDirectDraw7* dd, HWND hwnd, int bpp) {
     ss.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
     ss.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;
     ss.dwWidth = ss.dwHeight = kS;
-    Format(&ss.ddpfPixelFormat, bpp);
+    SetFormat(&ss.ddpfPixelFormat, bpp);
     if (SUCCEEDED(hr)) hr = dd->CreateSurface(&ss, &src, nullptr);
     CHECK(SUCCEEDED(hr), "gpu2d flip %d-bit: a 640x480 mode, a flip chain, a source (0x%08lx)", bpp, hr);
     if (SUCCEEDED(hr)) {
@@ -546,7 +535,7 @@ void RunGpuSourceAndOptVb(IDirectDraw7* dd) {
         sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
         sd.dwWidth = DWORD(w);
         sd.dwHeight = DWORD(h);
-        Format(&sd.ddpfPixelFormat, 32);
+        SetFormat(&sd.ddpfPixelFormat, 32);
         IDirectDrawSurface7* s = nullptr;
         dd->CreateSurface(&sd, &s, nullptr);
         return s;

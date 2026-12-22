@@ -300,12 +300,9 @@ void WINAPI HookLeaveCriticalSection(CRITICAL_SECTION* cs) {
     // stale pointer here: only memory given back to the system could fault, and a section
     // freed while another thread uses it is the game's own error.)
     const DWORD lastError = GetLastError();  // (the game's, as LeaveCriticalSection leaves it)
-    LARGE_INTEGER freq, start, now;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+    const int64_t start = QpcNow();
     for (int sleeps = 0; slot->threads && slot->cs == cs && !cs->OwningThread;) {
-        QueryPerformanceCounter(&now);
-        if ((now.QuadPart - start.QuadPart) * 1000 < freq.QuadPart) {
+        if ((QpcNow() - start) * 1000 < QpcFreq()) {
             SwitchToThread();
         } else if (sleeps++ < 3) {
             Sleep(1);
@@ -522,13 +519,8 @@ JoyGetPosExFn g_joyGetPosEx;
 JoyGetPosFn g_joyGetPos;
 
 // Milliseconds, from the performance counter: GetTickCount moves every 15.6 ms or so, which
-// would have the poller read every 16 ms, not 4. (The frequency is read with the hooks.)
-LONGLONG g_joyFreq = 1;
-DWORD JoyMs() {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return static_cast<DWORD>(c.QuadPart * 1000 / g_joyFreq);
-}
+// would have the poller read every 16 ms, not 4.
+DWORD JoyMs() { return static_cast<DWORD>(QpcNow() * 1000 / QpcFreq()); }
 
 // One joystick read with one set of flags (a game may ask with more than one: raw or
 // calibrated, with or without the POV), the poller's answer kept twice over: it writes the
@@ -842,8 +834,6 @@ void InstallCompatHooks(bool inLoaderLock) {
     // (joypoll: its thread started here, so that a read on a thread of the game's takes no
     // lock; it sleeps until the game reads a joystick.)
     if (g_config.joyPoll && !g_joyWake) {
-        LARGE_INTEGER f;
-        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) g_joyFreq = f.QuadPart;
         g_joyWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (HANDLE t = g_joyWake ? CreateThread(nullptr, 0, JoyPoller, nullptr, 0, nullptr) : nullptr) {
             SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);

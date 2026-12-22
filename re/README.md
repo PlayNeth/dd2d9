@@ -18,7 +18,8 @@ PDB: ddraw.pdb, key DF483A833685447F9F96D93012393C342
 
 ## Where the notes in `spec/` are behind dd2d9
 The notes compare `ddraw.dll` with dd2d9 as it was when each was written; their line numbers
-and their lists of differences are of that time. Since then (the CHANGELOG has each):
+and their lists of differences are of that time. Since then (the CHANGELOG has each,
+`docs/CHANGELOG-1.x.md` those before 2.0.0):
 
 - dd2d9 has colour-key ranges, overlays, the video port container, `IDirectDrawColorControl`,
   the gamma calibrator, `DDSCAPS_OWNDC`, the PrintScreen copy, GDI's palette of the screen,

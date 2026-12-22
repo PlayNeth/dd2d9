@@ -16,20 +16,14 @@
 #include <cstring>
 #include <vector>
 
-static FILE* g_out;
+#include "testutil_dd.h"
+
 static char g_dir[MAX_PATH];
 static double g_seconds = 2.0;
 // Time inside the Direct3D calls that draw (the CPU's part: Wine's own thread and the GPU
 // may take longer, and then decide the frame rate instead).
 static double g_callTime;
 constexpr int kW = 256, kH = 256;
-
-static double Now() {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return double(c.QuadPart) / double(f.QuadPart);
-}
 
 static uint32_t Fnv(const void* p, size_t n, uint32_t h = 2166136261u) {
     const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -411,12 +405,7 @@ static int RunD3D6(IDirectDraw4* dd, IDirectDrawSurface4* rt) {
         td.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
         td.dwWidth = td.dwHeight = 8;
         td.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
-        td.ddpfPixelFormat.dwSize = sizeof(td.ddpfPixelFormat);
-        td.ddpfPixelFormat.dwFlags = DDPF_RGB;
-        td.ddpfPixelFormat.dwRGBBitCount = 32;
-        td.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-        td.ddpfPixelFormat.dwGBitMask = 0xFF00;
-        td.ddpfPixelFormat.dwBBitMask = 0xFF;
+        SetFormat(&td.ddpfPixelFormat, 32);
         IDirectDrawSurface4* ts = nullptr;
         IDirect3DTexture2* tex = nullptr;
         if (SUCCEEDED(dd->CreateSurface(&td, &ts, nullptr))) {
@@ -479,12 +468,7 @@ static int RunD3D6(IDirectDraw4* dd, IDirectDrawSurface4* rt) {
         td.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
         td.dwWidth = td.dwHeight = 256;
         td.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
-        td.ddpfPixelFormat.dwSize = sizeof(td.ddpfPixelFormat);
-        td.ddpfPixelFormat.dwFlags = DDPF_RGB;
-        td.ddpfPixelFormat.dwRGBBitCount = 16;
-        td.ddpfPixelFormat.dwRBitMask = 0xF800;
-        td.ddpfPixelFormat.dwGBitMask = 0x07E0;
-        td.ddpfPixelFormat.dwBBitMask = 0x001F;
+        SetFormat(&td.ddpfPixelFormat, 16);
         IDirectDrawSurface4* ts = nullptr;
         IDirect3DTexture2* tex = nullptr;
         if (SUCCEEDED(dd->CreateSurface(&td, &ts, nullptr))) {
@@ -816,24 +800,14 @@ static int RunExecute(IDirectDraw* dd1, IDirectDrawSurface* rt1, IDirectDrawSurf
     return fails;
 }
 
-static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
-
-int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     GetModuleFileNameA(nullptr, g_dir, MAX_PATH);
     strrchr(g_dir, '\\')[1] = 0;
-    char path[MAX_PATH];
-    snprintf(path, sizeof(path), "%sd3dimbench.txt", g_dir);
-    g_out = fopen(path, "a");
+    g_out = OpenResults("d3dimbench.txt", "a");
     if (!g_out) return 1;
     sscanf(cmd, "%lf", &g_seconds);
     Log("== d3dimbench");
-    WNDCLASSA wc = {};
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = inst;
-    wc.lpszClassName = "d3dimbench";
-    RegisterClassA(&wc);
-    HWND hwnd = CreateWindowExA(0, "d3dimbench", "d3dimbench", WS_OVERLAPPEDWINDOW, 0, 0, 320, 320, nullptr, nullptr, inst,
-                                nullptr);
+    HWND hwnd = CreateTestWindow("d3dimbench", "d3dimbench", PlainWndProc, nullptr, WS_OVERLAPPEDWINDOW, 0, 0, 320, 320);
     IDirectDraw* dd1 = nullptr;
     if (FAILED(DirectDrawCreate(nullptr, &dd1, nullptr))) return Log("FAIL DirectDrawCreate"), 1;
     dd1->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
@@ -845,12 +819,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     d.dwWidth = kW;
     d.dwHeight = kH;
     d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
-    d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
-    d.ddpfPixelFormat.dwFlags = DDPF_RGB;
-    d.ddpfPixelFormat.dwRGBBitCount = 32;
-    d.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-    d.ddpfPixelFormat.dwGBitMask = 0xFF00;
-    d.ddpfPixelFormat.dwBBitMask = 0xFF;
+    SetFormat(&d.ddpfPixelFormat, 32);
     IDirectDrawSurface4* rt = nullptr;
     HRESULT hr = dd->CreateSurface(&d, &rt, nullptr);
     if (FAILED(hr)) return Log("FAIL render target 0x%08lx", hr), 1;

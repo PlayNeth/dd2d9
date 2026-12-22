@@ -119,13 +119,7 @@ IDirectDrawSurface7* OneColour(IDirectDraw7* dd, DWORD argb) {
     sd.ddsCaps.dwCaps = DDSCAPS_TEXTURE;
     sd.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
     sd.dwWidth = sd.dwHeight = 4;
-    sd.ddpfPixelFormat.dwSize = sizeof(sd.ddpfPixelFormat);
-    sd.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
-    sd.ddpfPixelFormat.dwRGBBitCount = 32;
-    sd.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
-    sd.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-    sd.ddpfPixelFormat.dwGBitMask = 0xFF00;
-    sd.ddpfPixelFormat.dwBBitMask = 0xFF;
+    SetFormat(&sd.ddpfPixelFormat, 32, true);
     IDirectDrawSurface7* t = nullptr;
     if (FAILED(dd->CreateSurface(&sd, &t, nullptr))) return nullptr;
     DDSURFACEDESC2 ld = {};
@@ -150,13 +144,7 @@ int RunTexOps() {
     sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
     sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY;
     sd.dwWidth = sd.dwHeight = 128;
-    sd.ddpfPixelFormat.dwSize = sizeof(sd.ddpfPixelFormat);
-    sd.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
-    sd.ddpfPixelFormat.dwRGBBitCount = 32;
-    sd.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
-    sd.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-    sd.ddpfPixelFormat.dwGBitMask = 0xFF00;
-    sd.ddpfPixelFormat.dwBBitMask = 0xFF;
+    SetFormat(&sd.ddpfPixelFormat, 32, true);
     IDirectDrawSurface7* rt = nullptr;
     IDirect3D7* d3d = nullptr;
     IDirect3DDevice7* dev = nullptr;
@@ -283,9 +271,7 @@ int RunTexOps() {
         pd.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
         pd.dwWidth = 2;
         pd.dwHeight = 1;
-        pd.ddpfPixelFormat.dwSize = sizeof(pd.ddpfPixelFormat);
-        pd.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
-        pd.ddpfPixelFormat.dwRGBBitCount = 8;
+        SetFormat(&pd.ddpfPixelFormat, 8);
         IDirectDrawSurface7* p8 = nullptr;
         IDirectDrawPalette* pal = nullptr;
         PALETTEENTRY e[256] = {};
@@ -377,12 +363,7 @@ int RunTexOps() {
             DDSURFACEDESC2 td = bd;
             td.dwWidth = 2;
             td.dwHeight = 1;
-            td.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_ALPHAPIXELS;
-            td.ddpfPixelFormat.dwRGBBitCount = 32;
-            td.ddpfPixelFormat.dwRGBAlphaBitMask = 0xFF000000;
-            td.ddpfPixelFormat.dwRBitMask = 0xFF0000;
-            td.ddpfPixelFormat.dwGBitMask = 0xFF00;
-            td.ddpfPixelFormat.dwBBitMask = 0xFF;
+            SetFormat(&td.ddpfPixelFormat, 32, true);
             if (SUCCEEDED(dd->CreateSurface(&td, &two, nullptr)) && SUCCEEDED(two->Lock(nullptr, &bl, DDLOCK_WAIT, nullptr))) {
                 static_cast<DWORD*>(bl.lpSurface)[0] = 0xFF102030;
                 static_cast<DWORD*>(bl.lpSurface)[1] = 0xFFC0D0E0;

@@ -1,7 +1,8 @@
 // Untransformed vertices transformed, lit and fogged by a vertex
 // shader with XP's lighting models (Direct3D 3/5, 6 and 7), and transformed vertices' fix-ups
 // in another; for the fixed pixel pipeline.
-#include "gpuint.h"
+#include "gpucontextimpl.h"
+#include "gpusurf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -62,37 +63,37 @@ VsCache& CacheFor(IDirect3DDevice9* dev) {
 }  // namespace
 
 void GpuContext::Impl::UseVs(IDirect3DVertexShader9* vs) {
-    VsCache& k = CacheFor(dev);
-    if (k.vs == vs) return;
+    VsCache& had = CacheFor(dev);
+    if (had.vs == vs) return;
     dev->SetVertexShader(vs);
-    k.vs = vs;
+    had.vs = vs;
 }
 
 void GpuContext::Impl::VsConstF(UINT start, const float* data, UINT count) {
-    VsCache& k = CacheFor(dev);
+    VsCache& had = CacheFor(dev);
     if (start + count > 256) return;
     bool same = true;
-    for (UINT i = 0; i < count && same; i++) same = k.cSet[start + i] && !memcmp(k.c[start + i], data + i * 4, 16);
+    for (UINT i = 0; i < count && same; i++) same = had.cSet[start + i] && !memcmp(had.c[start + i], data + i * 4, 16);
     if (same) return;
     dev->SetVertexShaderConstantF(start, data, count);
-    memcpy(k.c[start], data, size_t(count) * 16);
-    for (UINT i = 0; i < count; i++) k.cSet[start + i] = true;
+    memcpy(had.c[start], data, size_t(count) * 16);
+    for (UINT i = 0; i < count; i++) had.cSet[start + i] = true;
 }
 
 void GpuContext::Impl::VsConstB(const BOOL* data) {
-    VsCache& k = CacheFor(dev);
-    if (k.bSet && !memcmp(k.b, data, sizeof k.b)) return;
+    VsCache& had = CacheFor(dev);
+    if (had.bSet && !memcmp(had.b, data, sizeof had.b)) return;
     dev->SetVertexShaderConstantB(0, data, 16);
-    memcpy(k.b, data, sizeof k.b);
-    k.bSet = true;
+    memcpy(had.b, data, sizeof had.b);
+    had.bSet = true;
 }
 
 void GpuContext::Impl::VsConstI0(const int* data) {
-    VsCache& k = CacheFor(dev);
-    if (k.iSet && !memcmp(k.i0, data, sizeof k.i0)) return;
+    VsCache& had = CacheFor(dev);
+    if (had.iSet && !memcmp(had.i0, data, sizeof had.i0)) return;
     dev->SetVertexShaderConstantI(0, data, 1);
-    memcpy(k.i0, data, sizeof k.i0);
-    k.iSet = true;
+    memcpy(had.i0, data, sizeof had.i0);
+    had.iSet = true;
 }
 
 bool GpuContext::Impl::TlVs() {
@@ -132,12 +133,10 @@ static void PlaneToSentClip(const float* p, const SentClip& k, float* out) {
 }
 
 IDirect3DVertexShader9* GpuContext::Impl::LitVariant(const LitKey& key) {
-    const std::string k(reinterpret_cast<const char*>(&key), sizeof key);
-    const auto it = litVariants.find(k);
-    if (it != litVariants.end()) return it->second;
+    if (IDirect3DVertexShader9* const* const known = litVariants.Find(key)) return *known;
     std::vector<DWORD> code;
     IDirect3DVertexShader9* vs = nullptr;
-    auto& slot = litVariants[k];
+    IDirect3DVertexShader9*& slot = litVariants.Add(key, nullptr);
     if (BuildLitVariant(kLitVs, key, &code)) SetVs(code.data(), &vs);
     DD2D9_LOG("Direct3D: a lighting vertex shader for %d blended matrices and %d texture stages (0x%04x): %s",
               key.blend ? key.blend + 1 : 0, key.stages, key.on, vs ? "made" : "none, drawn without it");
@@ -191,16 +190,9 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) p.ClampCutouts(fvf, verts, stride, vertexCount);
     IDirect3DVertexDeclaration9* decl = p.Decl(fvf);
     if (!decl) return true;
-    if (decl != p.gpu.lastDecl || p.gpu.lastDeclEpoch != g_deviceStateEpoch) {
-        p.dev->SetVertexDeclaration(decl);
-        p.gpu.lastDecl = decl;
-        p.gpu.lastDeclEpoch = g_deviceStateEpoch;
-    }
+    p.UseDecl(decl);
     p.DepthStates(zEnabled);
-    if (p.gameClipping != p.clippingSet) {
-        p.dev->SetRenderState(D3DRS_CLIPPING, p.gameClipping);
-        p.clippingSet = p.gameClipping;
-    }
+    p.SetClipping(p.gameClipping);
     float c[23][4];
     const float vpRect[4] = {float(p.vp.X), float(p.vp.Y), float(p.vp.Width), float(p.vp.Height)};
     const SentClip sent(lp.rectFromVp ? vpRect : lp.rect, p.vpSent, p.PixelShift());

@@ -3,7 +3,10 @@
 // includes d3d.h, which conflicts with d3d9.h, so this interface uses dd2d9's own types and
 // passes Direct3D 9 enumeration values as plain numbers (the device files and d3dxlate.cpp
 // map the Direct3D 3-7 ones).
-// Implemented in the files gpuint.h lists. See re/d3d-design.md.
+// Implemented by gpusurf.cpp (render targets), gpudepth.cpp (Z buffers), gputex.cpp (textures),
+// gpuformat.cpp (formats and pixel conversion), gpu2d.cpp (2D blits), gpucontext.cpp, gpudraw.cpp,
+// gpulit.cpp and gpupsctx.cpp (the drawing context); what they share is in gpusurf.h, gputex.h,
+// gpuvb.h, gpuformat.h and gpucontextimpl.h, private to them. See re/d3d-design.md.
 //
 // Locking: g_lock first (surfaces are read), then the Gpu lock, for every call here.
 #pragma once
