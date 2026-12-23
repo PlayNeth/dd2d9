@@ -1,5 +1,4 @@
-// The vertical blank and frame pacing: WaitForVerticalBlank, GetScanLine, Flip's pacing,
-// fpslimit=.
+// The vertical blank and frame pacing: WaitForVerticalBlank, GetScanLine, Flip's pacing.
 #include "ddint.h"
 
 namespace dd2d9 {
@@ -51,43 +50,6 @@ double DDraw::VBlankPhase() const {
     const int64_t now = QpcNow();
     const int64_t off = ((now - vblank) % period + period) % period;
     return double(off) / double(period);
-}
-
-// Sleeps until QueryPerformanceCounter reaches `target`: a high-resolution waitable timer
-// (Windows 10 1803 and later) for all but the last half millisecond, which is spun; without
-// one, Sleep for all but the last ~1.5 ms. (Spinning the last 2 ms on Sleep(0) cost the game
-// its only core with cpus=1.)
-void SleepUntilQpc(int64_t target) {
-    // A timer for this wait only, made when there is a wait long enough for it. A timer kept
-    // per thread (thread_local) was never closed: DllMain turns thread notifications off, and
-    // with them the thread-exit callbacks that would have run its destructor.
-    struct Timer {
-        HANDLE h = nullptr;
-        ~Timer() {
-            if (h) CloseHandle(h);
-        }
-    } waitable;
-    bool tried = false;
-    for (;;) {
-        const int64_t left = target - QpcNow();
-        if (left <= 0) return;
-        const double ms = double(left) * 1000.0 / double(QpcFreq());
-        if (!tried && ms > 0.6) {
-            tried = true;
-            waitable.h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-        }
-        const HANDLE timer = waitable.h;
-        if (timer && ms > 0.6) {
-            LARGE_INTEGER due;
-            due.QuadPart = -int64_t((ms - 0.5) * 10000.0);  // relative, in 100 ns
-            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-                WaitForSingleObject(timer, INFINITE);
-                continue;
-            }
-        }
-        if (!timer && ms > 2.0) Sleep(DWORD(ms - 1.5));
-        else YieldProcessor();
-    }
 }
 
 void DDraw::SleepUntilVBlank(int count) {
@@ -160,21 +122,6 @@ void DDraw::CountFlip(bool noVsync) {
         return;
     }
     flipRun_ = 0;
-}
-
-// fpslimit=N: frames spaced 1/N s apart. A frame later than a whole period starts the
-// count again (no burst of frames to catch up).
-void LimitFrame() {
-    if (g_config.fpsLimit <= 0) return;
-    static SRWLOCK lock = SRWLOCK_INIT;
-    static int64_t next;
-    AcquireSRWLockExclusive(&lock);
-    const int64_t period = QpcFreq() / g_config.fpsLimit;
-    const int64_t now = QpcNow();
-    if (!next || now > next + period) next = now;
-    SleepUntilQpc(next);
-    next += period;
-    ReleaseSRWLockExclusive(&lock);
 }
 
 HRESULT DDraw::GetMonitorFrequency(DWORD* freq) {

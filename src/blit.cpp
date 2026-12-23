@@ -141,7 +141,7 @@ HRESULT Surface::Blt(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DD
             whole = int64_t(c.right - c.left) * (c.bottom - c.top);
         const int64_t area = dstRect ? int64_t(dstRect->right - dstRect->left) * (dstRect->bottom - dstRect->top)
                                      : int64_t(buf->w) * buf->h;
-        if (whole > 0 && area * 2 >= whole) RunWhenUnlocked([](void*) { LimitFrame(); }, nullptr);
+        if (whole > 0 && area * 2 >= whole) RunWhenUnlocked([](void*) { LimitFrame(g_config.fpsLimit); }, nullptr);
     }
     return hr;
 }

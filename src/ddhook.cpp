@@ -274,7 +274,7 @@ void CALLBACK RestoreTick(void*, BOOLEAN) {
     // but under i3 Wine still gave it no keyboard focus, and Need for Speed III's mouse stood
     // still until the game's workspace was switched away and back. Only under Wine, and only
     // where the user had switched away (on Windows nothing leaves a window minimized in front).
-    if (UnderWine() && g_foregroundLeft.load() && g_config.minimize == kMinimizeAuto && !g_tilingWm) {
+    if (OnWine() && g_foregroundLeft.load() && g_config.minimize == kMinimizeAuto && !g_tilingWm) {
         g_tilingWm = "a window manager that left the window minimized";  // (one aligned pointer: read whole)
         DD2D9_LOG("minimize=auto: the fullscreen window isn't minimized from now on, under %s", g_tilingWm);
     }
@@ -617,7 +617,7 @@ void DDraw::HookWindow() {
     // A new window has been told nothing yet: what an earlier one was told doesn't count.
     InterlockedExchange(&g_toldSize, -1);
     static bool foregroundEvents;
-    if (!foregroundEvents && UnderWine()) {
+    if (!foregroundEvents && OnWine()) {
         foregroundEvents = true;
         if (!SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, ForegroundEvent,
                              GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT))

@@ -18,6 +18,10 @@ using HWND = void*;
 using HDC = void*;
 using HRGN = void*;
 using HMODULE = void*;
+using DWORD_PTR = uintptr_t;
+struct IMAGE_NT_HEADERS;
+using FARPROC = void (*)();
+inline FARPROC GetProcAddress(HMODULE, const char*) { return nullptr; }
 using HBITMAP = void*;
 
 #ifndef TRUE

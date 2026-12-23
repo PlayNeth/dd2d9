@@ -10,6 +10,8 @@
 // d3d9.h is only included by the Direct3D 9 side (gpu.cpp and the gpu*.h but gpu.h, gpures.h, the presenter, quadpass.h,
 // devstate.h, main.cpp): it conflicts with d3d.h.
 
+#include "../shared/shared.h"
+
 #include <cstdint>
 #include <cstring>
 #include <new>
@@ -17,6 +19,8 @@
 #include <vector>
 
 namespace dd2d9 {
+
+using namespace shared;  // (the log, settings files, clock, ...: shared/shared.h)
 
 // ---------------------------------------------------------------- config
 // (DD2D9_VERSION: the project's version, from meson.build.)
@@ -44,7 +48,7 @@ struct Config {
     int vsync = kVSyncAuto;        // auto: Flip() follows the game's flags (DDFLIP_NOVSYNC); on / off: forced
     int d3d = kD3DAuto;            // dd2d9's Direct3D (3-7): auto / on = offered, off = none (2D only)
     bool systemD3D9 = true;        // present through Windows' own d3d9.dll, not one in the game folder (DXVK)
-    bool dpiAware = true;          // dpiaware=on: the process handles the display's scaling, window mode scaled (dpi.cpp)
+    bool dpiAware = true;          // dpiaware=on: the process handles the display's scaling, window mode scaled (shared/dpi.cpp)
     int gdiFullscreen = kMinimizeAuto;  // gdifullscreen=: a GDI game's display switch shown by dd2d9 (gdiscreen.cpp): auto (when the loader loaded dd2d9), on, off
     // inputdevices=: DirectInput's list of devices as a game is given it (dinputmouse.cpp).
     // 0 all: every device, the list kept 2 s and given again when the game asks again;
@@ -118,20 +122,9 @@ inline bool MinimizeOnFocusLoss() {
 }
 // dd2d9 was loaded under another name than ddraw.dll (behind a wrapper).
 bool LoadedBehindWrapper();
-// The process runs under Wine (its ntdll.dll says so).
-bool UnderWine();
 
 // ---------------------------------------------------------------- logging
 void LogInit();
-extern int g_logLevel;  // (log.cpp) read at every log and trace site: inline
-inline int LogLevel() { return g_logLevel; }
-void Log(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
-void LogFlush(bool processExit);
-void CrashLoggerRemove();  // before the DLL is unloaded (FreeLibrary)
-// "module+0xoffset" for an address in a module (else the address), and the modules found on a
-// stack from an address in it (log.cpp).
-void DescribeAddress(const void* addr, char* out, size_t size);
-void LogStack(const void* from);
 const char* GuidName(REFIID riid);
 // The game was handed an interface of DirectDraw's or Direct3D's that came with DirectX
 // `directx`: logged when it is newer than any before it, so that the log says which
@@ -236,7 +229,6 @@ struct DisplayGuard {
 // false on timeout.
 bool WaitPumping(HANDLE h, DWORD timeoutMs, HANDLE other = nullptr);
 bool HoldsLoaderLock();  // this thread is inside a DllMain (util.cpp)
-_TEB* CurrentTeb();      // NtCurrentTeb without the compiler's warning (util.cpp)
 
 // Every COM object we hand out starts with { vtable, kMagic, impl* } so an
 // incoming interface pointer can be validated and mapped back to its object.
@@ -330,11 +322,6 @@ extern ImportHook kMouseMergeHooks[];
 extern const size_t kMouseMergeHookCount;
 void MouseMergeInit();
 void MouseMergeRestore();
-// dpiaware= (dpi.cpp): set from DllMain, before the game makes a window. A window's DPI (96
-// when Windows scales the process itself), and its frame for a client area at a DPI.
-void MakeDpiAware();
-UINT WindowDpi(HWND h);
-void AdjustWindowRectForDpi(RECT* r, DWORD style, bool menu, DWORD exStyle, UINT dpi);
 // Videos that Windows' player (MCI) draws into the game's window, placed where the image is
 // (video.cpp): installed with the mouse's.
 ImportHook* VideoHooks(size_t* n);
@@ -388,15 +375,6 @@ bool GdiFullscreenYield(const DDraw* taker);
 // The game's GetProcAddress on module `m` (compat.cpp): one of another graphics API's (OpenGL,
 // Glide, Direct3D 8 or later, Vulkan) tells gdifullscreen= the game doesn't draw with GDI.
 void GdiFullscreenProcLookup(HMODULE m);
-// fpslimit=: waits until the next frame is due (the game shows a frame: Flip, or a blit
-// covering most of the primary). Called without g_lock.
-void LimitFrame();
-// Sleeps until QueryPerformanceCounter reaches `target` (ddtiming.cpp).
-void SleepUntilQpc(int64_t target);
-// QueryPerformanceCounter now, and how many of it make a second (asked for once). dd2d9's own
-// clock: Windows' functions, through dd2d9's own imports. Any thread, no lock taken (util.cpp).
-int64_t QpcNow();
-int64_t QpcFreq();
 // The game's view of a point on the real screen and back; false when 1:1.
 bool MouseToGame(POINT* p, bool wait = true);
 bool MouseFromGame(POINT* p);

@@ -155,6 +155,7 @@ run threads3d-allcpus 'cpus=0'            b   losstest.txt losstest.exe threads3
 SHIM=fifo
 run stall            $'display=window\nfilter=point' b losstest.txt losstest.exe stall
 SHIM=
+run logtest          'log=1'              b   logtest.txt  logtest.exe
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2
 run cpus-all         'cpus=0'             b   losstest.txt losstest.exe cpus 0

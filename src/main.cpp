@@ -98,7 +98,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void* reserved) {
         LoadConfig(inst);
         ReadGammaCalibrator();
         LogInit();
-        MakeDpiAware();  // (before the game makes its first window)
+        MakeDpiAware(g_config.dpiAware);  // (before the game makes its first window)
         InstallCompatHooks(true);
         if (!PinsThreads()) DisableThreadLibraryCalls(inst);  // (threads announced only for cpus=)
     }

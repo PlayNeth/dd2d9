@@ -3,7 +3,6 @@
 
 #include <winternl.h>
 
-#include <atomic>
 #include <vector>
 
 namespace dd2d9 {
@@ -33,13 +32,6 @@ bool WaitPumping(HANDLE h, DWORD timeoutMs, HANDLE other) {
         PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);  // dispatches the sent messages
     }
 }
-
-// NtCurrentTeb, out of line: inlined, the compiler's bounds check takes its read of fs:[0x18]
-// for one of address 0x18 and warns at every use.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Warray-bounds"
-__attribute__((noinline)) _TEB* CurrentTeb() { return NtCurrentTeb(); }
-#pragma GCC diagnostic pop
 
 // Whether this thread holds the loader lock (it is in some DLL's DllMain): the PEB's
 // LoaderLock, a critical section, names its owner. No thread can start or end meanwhile.
@@ -80,25 +72,6 @@ void RunDeferred() {
         delete t_deferred;
         t_deferred = nullptr;
     }
-}
-
-int64_t QpcNow() {
-    LARGE_INTEGER c;
-    QueryPerformanceCounter(&c);
-    return c.QuadPart;
-}
-
-int64_t QpcFreq() {
-    // (Not a static initialized by the call, whose guard may wait for another thread: the hooks ask
-    // from inside the game's locks and timer callbacks. Two threads asking first store the same.)
-    static std::atomic<int64_t> freq{0};
-    int64_t f = freq.load(std::memory_order_relaxed);
-    if (!f) {
-        LARGE_INTEGER q;
-        f = QueryPerformanceFrequency(&q) && q.QuadPart > 0 ? q.QuadPart : 1;
-        freq.store(f, std::memory_order_relaxed);
-    }
-    return f;
 }
 
 void MakeVtblWritable(const void* obj) {

@@ -354,7 +354,7 @@ int DDraw::GameWindowInFront(HWND fg) const {
 // opened from another one doesn't activate or deactivate the game's window, and a window
 // manager may take the topmost state away again. With g_displayLock held.
 void DDraw::DialogTopmost(bool async) {
-    if (!UnderWine() || !Exclusive() || !alive || !hwnd_) return;
+    if (!OnWine() || !Exclusive() || !alive || !hwnd_) return;
     const HWND d = GetForegroundWindow();
     if (!d || d == hwnd_) return;
     HWND owner = GetWindow(d, GW_OWNER);
@@ -679,7 +679,7 @@ bool DDraw::FitCover(HWND h, WINDOWPOS* wp) {
     // game's own move: CrazyHook shows the menu from inside one of the game's window calls),
     // and the game's window, covering the screen again each time, hid the menu and took the
     // front back. Covered again once the game's window is back in front (OnWindowActivate).
-    if (UnderWine() && GameWindowInFront(GetForegroundWindow()) == 0) {
+    if (OnWine() && GameWindowInFront(GetForegroundWindow()) == 0) {
         if (!coverAfterDialog_)
             DD2D9_LOG("the window is sized to %ldx%ld at %ld,%ld with a dialog of the game's in front: left so until the "
                       "game's window is back in front",
@@ -695,7 +695,7 @@ bool DDraw::FitCover(HWND h, WINDOWPOS* wp) {
         // Wine only: on Windows nothing but the game sizes its window, and a change that comes
         // from a Windows module on the game's behalf (MFC's, a runtime's: not through the
         // game's own imports) is the game going windowed all the same.
-        if (!UnderWine() || GameSizingWindow()) return false;
+        if (!OnWine() || GameSizingWindow()) return false;
         const DWORD now = GetTickCount();
         if (now - recoverStart_ > 2000) recoverCount_ = 0;
         recoverStart_ = now;

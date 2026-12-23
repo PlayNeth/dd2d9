@@ -3,6 +3,20 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## Unreleased
+- **A game that runs out of stack leaves a line in the log.** A call that goes round in a loop
+  (Need for Speed: High Stakes' window procedure) ended the game with nothing in the log about
+  it: too little stack was left to write the line with. It is now written with what is left, and
+  on Windows Vista and later some is kept back for it (`logtest`).
+- **An error the game handles over and over takes one entry in the log.** The same one at one place
+  used up all five the log has room for, and a crash after it left nothing.
+- **`cpus` leaves a recorder's capture on any processor** (OBS Studio's `graphics-hook`), as it
+  does the display driver's threads.
+- **Source:** the settings files, the log, the crash log, `cpus`, `dpiaware` and the clock were
+  the same code twice, here and in gl2d9, and had begun to differ. They are now one, in
+  `shared/`, the same in both repositories. `src/gpuint.h`, which nothing included any more, is
+  gone.
+
 ## 2.3.1
 - **Fixed occasional hitches of about two refreshes in games that flip without vsync and read
   their frame back (DXVK on X11).** Where the Vulkan driver has no immediate mode, presents

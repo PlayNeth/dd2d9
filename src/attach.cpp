@@ -413,7 +413,7 @@ HRESULT Surface::Flip(Surface* target, DWORD flags, bool own) {
         for (int i = 1; i < intervals; i++) dd->PaceFlip();
     }
     if (ahead) RunWhenUnlocked([](void* g) { static_cast<Gpu*>(g)->KeepUp(); }, &dd->GetGpu());
-    if (isPrimary && !own) RunWhenUnlocked([](void*) { LimitFrame(); }, nullptr);  // not under a game's thread lock
+    if (isPrimary && !own) RunWhenUnlocked([](void*) { LimitFrame(g_config.fpsLimit); }, nullptr);  // not under a game's thread lock
     return DD_OK;
 }
 

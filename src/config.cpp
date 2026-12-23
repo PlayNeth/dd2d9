@@ -1,5 +1,5 @@
 // Configuration: dd2d9.ini files and the DD2D9_INI / DD2D9_LOG environment variables.
-#include "configint.h"
+#include "common.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -9,49 +9,6 @@ namespace dd2d9 {
 
 Config g_config;
 const char* g_tilingWm = nullptr;
-std::wstring g_dllPath;
-std::vector<std::wstring> g_iniLoaded;
-std::vector<std::wstring> g_iniErrors;
-
-std::wstring ModulePath(HMODULE m) {
-    std::wstring s(kPathMax, L'\0');
-    DWORD n = GetModuleFileNameW(m, &s[0], DWORD(s.size()));
-    s.resize(n < s.size() ? n : 0);
-    return s;
-}
-
-std::wstring DirOf(const std::wstring& path) {
-    size_t slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1);
-}
-
-std::wstring BaseName(const std::wstring& path) {
-    size_t slash = path.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? path : path.substr(slash + 1);
-}
-
-static std::wstring Env(const wchar_t* name) {
-    DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
-    if (n <= 1) return std::wstring();
-    std::wstring v(n, L'\0');
-    n = GetEnvironmentVariableW(name, &v[0], n);
-    v.resize(n);
-    return v;
-}
-
-static std::wstring FromUtf8(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-    std::wstring w(size_t(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), &w[0], n);
-    return w;
-}
-
-std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(size_t(n > 0 ? n : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), &s[0], n, nullptr, nullptr);
-    return s;
-}
 
 // A variable of the Unix environment: Wine hands the XDG_ ones on renamed, as WINE_HOST_XDG_...
 // (XDG_RUNTIME_DIR, XDG_CURRENT_DESKTOP, ...: measured under Wine 11.22); others as they are.
@@ -138,22 +95,6 @@ static const char* TilingWmBySocket() {
 
 // ---------------------------------------------------------------- config parsing
 
-static std::string Lower(std::string s) {
-    for (char& c : s) c = char(tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-static std::string Trim(const std::string& s) {
-    size_t b = s.find_first_not_of(" \t\r\n"), e = s.find_last_not_of(" \t\r\n");
-    return b == std::string::npos ? std::string() : s.substr(b, e - b + 1);
-}
-
-static bool ParseBool(const std::string& v, int* out) {
-    if (v == "1" || v == "true" || v == "yes" || v == "on") { *out = 1; return true; }
-    if (v == "0" || v == "false" || v == "no" || v == "off") { *out = 0; return true; }
-    return false;
-}
-
 static void Apply(const std::string& key, const std::string& rawVal, const std::wstring& where) {
     const std::string v = Lower(rawVal);
     bool ok = true;
@@ -192,7 +133,7 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         if (key != b.key) continue;
         int on;
         if (ParseBool(v, &on)) *b.field = on != 0;
-        else g_iniErrors.push_back(where + L": ignored " + FromUtf8(key + "=" + rawVal));
+        else SettingIgnored(where, key, rawVal);
         return;
     }
     if (key == "display") {
@@ -387,74 +328,11 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
     } else {
         ok = false;
     }
-    if (!ok) g_iniErrors.push_back(where + L": ignored " + FromUtf8(key + "=" + rawVal));
-}
-
-// Reads one ini file. Keys outside any section, in [dd2d9] and in [default]
-// apply to every game; a [<game>.exe] section applies to that executable only.
-// gameSections: this pass reads the game's own sections only, else only the general ones
-// (LoadConfig reads every file for the general ones first, so a game's section overrides
-// them wherever they are).
-static bool LoadIni(const std::wstring& path, const std::string& exeName, bool gameSections) {
-    FILE* f = _wfopen(path.c_str(), L"rb");
-    if (!f) return false;
-    std::string data;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) data.append(buf, n);
-    fclose(f);
-    if (data.size() >= 3 && data.compare(0, 3, "\xEF\xBB\xBF") == 0) data.erase(0, 3);  // UTF-8 BOM
-
-    bool active = !gameSections;  // keys before any section: general
-    size_t pos = 0, lineNo = 0;
-    while (pos < data.size()) {
-        size_t eol = data.find('\n', pos);
-        if (eol == std::string::npos) eol = data.size();
-        std::string line = Trim(data.substr(pos, eol - pos));
-        pos = eol + 1;
-        lineNo++;
-        if (line.empty() || line[0] == ';' || line[0] == '#') continue;
-        if (line[0] == '[') {
-            std::string name = Lower(Trim(line.substr(1, line.find(']') - 1)));
-            active = gameSections ? name == exeName : name == "dd2d9" || name == "default";
-            continue;
-        }
-        if (!active) continue;
-        size_t eq = line.find('=');
-        if (eq == std::string::npos) {
-            g_iniErrors.push_back(BaseName(path) + L":" + std::to_wstring(lineNo) + L": ignored " + FromUtf8(line));
-            continue;
-        }
-        std::string val = Trim(line.substr(eq + 1));
-        // "key=value ; comment" (a space or tab before the ;), "key= ; comment" (no value).
-        for (size_t i = 0; i < val.size(); i++)
-            if (val[i] == ';' && (i == 0 || val[i - 1] == ' ' || val[i - 1] == '\t')) {
-                val = Trim(val.substr(0, i));
-                break;
-            }
-        Apply(Lower(Trim(line.substr(0, eq))), val, BaseName(path) + L":" + std::to_wstring(lineNo));
-    }
-    return true;
+    if (!ok) SettingIgnored(where, key, rawVal);
 }
 
 void LoadConfig(HMODULE self) {
-    g_dllPath = ModulePath(self);
-    const std::wstring exe = ModulePath(nullptr);
-    const std::string exeName = Lower(Utf8(BaseName(exe)));
-
-    // Lowest to highest priority.
-    std::vector<std::wstring> files;
-    std::wstring win(MAX_PATH + 1, L'\0');
-    UINT n = GetWindowsDirectoryW(&win[0], UINT(win.size()));
-    if (n && n < win.size()) files.push_back(win.substr(0, n) + L"\\dd2d9.ini");
-    const std::wstring dllIni = DirOf(g_dllPath) + L"dd2d9.ini", exeIni = DirOf(exe) + L"dd2d9.ini";
-    if (_wcsicmp(dllIni.c_str(), exeIni.c_str()) != 0) files.push_back(dllIni);
-    files.push_back(exeIni);
-    std::wstring envIni = Env(L"DD2D9_INI");
-    if (!envIni.empty()) files.push_back(envIni);
-    for (const auto& f : files)
-        if (LoadIni(f, exeName, false)) g_iniLoaded.push_back(f);
-    for (const auto& f : g_iniLoaded) LoadIni(f, exeName, true);
+    ReadSettings(self, Apply);
 
     // i3 gives the programs it starts its IPC socket's path in I3SOCK; sway in SWAYSOCK, and in
     // I3SOCK too, for i3's tools (Wine passes both on to the game).
@@ -479,21 +357,7 @@ void LoadConfig(HMODULE self) {
     }
     if (!g_tilingWm && g_config.minimize == kMinimizeAuto) g_tilingWm = TilingWmBySocket();  // (only auto reads it)
 
-    // DD2D9_LOG=0/1/2 sets the level; any other value is a log file path (and enables logging).
-    std::wstring envLog = Env(L"DD2D9_LOG");
-    if (!envLog.empty()) {
-        if (envLog == L"0" || envLog == L"1" || envLog == L"2") {
-            g_config.log = envLog[0] - L'0';
-        } else {
-            g_config.log = g_config.log ? g_config.log : 1;
-            g_config.logFile = envLog;
-        }
-    }
-}
-
-bool UnderWine() {
-    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
-    return wine;
+    LogSettingFromEnv(&g_config.log, &g_config.logFile);
 }
 
 bool LoadedBehindWrapper() {

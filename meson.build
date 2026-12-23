@@ -20,8 +20,9 @@ if cpp.get_id() == 'clang'
   add_project_arguments('-Wno-missing-exception-spec', '-Wno-missing-braces', language : 'cpp')
   add_project_arguments(cpp.get_supported_arguments('-Wno-unnecessary-virtual-specifier'), language : 'cpp')
 endif
-# The version the log's first line gives: the project's, above.
-add_project_arguments('-DDD2D9_VERSION="' + meson.project_version() + '"', language : 'cpp')
+# The version the log's first line gives: the project's, above. And its name, for shared/.
+add_project_arguments('-DDD2D9_VERSION="' + meson.project_version() + '"',
+  '-DSHARED_NAME="' + meson.project_name() + '"', language : 'cpp')
 
 win_deps = []
 foreach lib : ['d3d9', 'dxguid', 'uuid', 'gdi32', 'user32', 'ole32', 'winmm']
@@ -43,9 +44,12 @@ ddraw = shared_library('ddraw',
     'src/ddmode.cpp', 'src/ddraw.cpp', 'src/ddscreen.cpp', 'src/ddtiming.cpp', 'src/ddvideoport.cpp',
     'src/ddwindow.cpp', 'src/format.cpp', 'src/fourcc.cpp', 'src/gpu.cpp', 'src/gpu2d.cpp', 'src/gpucontext.cpp',
     'src/gpudepth.cpp', 'src/gpudraw.cpp', 'src/gpulit.cpp', 'src/gpulitx.cpp', 'src/gpups.cpp', 'src/gpupsctx.cpp', 'src/gpuformat.cpp', 'src/gpusurf.cpp', 'src/gputex.cpp',
-    'src/dinputmouse.cpp', 'src/dpi.cpp', 'src/hooks.cpp', 'src/input.cpp', 'src/inputpaint.cpp', 'src/lock.cpp', 'src/log.cpp',
+    'src/dinputmouse.cpp', 'src/hooks.cpp', 'src/input.cpp', 'src/inputpaint.cpp', 'src/lock.cpp', 'src/log.cpp',
     'src/overlay.cpp', 'src/overlaygpu.cpp', 'src/palette.cpp', 'src/presentconv.cpp', 'src/presenter.cpp', 'src/presentpass.cpp',
     'src/quadpass.cpp', 'src/surface.cpp', 'src/util.cpp', 'src/video.cpp',
+  # (The same in gl2d9: shared/README.md.)
+  'shared/clock.cpp', 'shared/crashlog.cpp', 'shared/dpi.cpp', 'shared/logfile.cpp', 'shared/settings.cpp',
+    'shared/system.cpp', 'shared/threads.cpp',
   name_prefix : '',
   vs_module_defs : 'src/ddraw.def',
   dependencies : win_deps,
@@ -151,6 +155,9 @@ executable('losstest', 'tests/losstest.cpp',
                   cpp.find_library('user32')],
   link_args : static_link + ['-mwindows'],
   install : false)
+
+# logtest: crashes on purpose, and what the log says of them (shared/).
+executable('logtest', 'tests/logtest.cpp', link_args : static_link + ['-mwindows'], install : false)
 
 # A Direct3D 9 with DF24 and DF16 but no INTZ (tests/dfshim.cpp), for dd2d9's Z buffers there.
 shared_library('dfshim', 'tests/dfshim.cpp',
