@@ -148,12 +148,18 @@ Set `log=1` in `dd2d9.ini` and start the game. `dd2d9.log` appears next to the g
 - **The process handles the display's scaling itself** (`dpiaware=on`): `ddraw.dll` left that to Windows, which on a scaled display tells the game a smaller screen and stretches its picture.
 - **Direct3D 3–6 checks what `d3dim.dll` used blindly:** unknown handles, a draw with no viewport, bad vertex types, execute-buffer offsets past the buffer and NULL pointers give errors instead of crashes.
 
-### Not implemented (yet)
+### The same as in XP
 
-- **`BltBatch`** checks its arguments and fails with `DDERR_UNSUPPORTED`, as in `ddraw.dll`.
-- **FourCC surfaces** are limited to DXT1–5, YUY2, UYVY and YV12, what `GetFourCCCodes` lists, made where XP made them. They blit to and from any surface through a decoding to 32-bit colour, encoded again when written (YUV as BT.601 video levels); their colour keys are compared as the colour they decode to.
-- **Overlays** take no alpha from their destination's own (`DDOVER_ALPHADEST`): the primary has no alpha in its format, and no alpha channel can be attached to it (`DDSCAPS_ALPHA` surfaces, which `CreateSurface` refuses as `ddraw.dll` does); no video port can be made (there is nothing to capture from).
-- **Direct3D:** where the GPU samples no depth textures (for a Z buffer with stencil: no `INTZ`), or with `zaccess=off`, DirectDraw doesn't see what Direct3D drew into a Z buffer: it can clear one (`DDBLT_DEPTHFILL`), and a lock shows Direct3D's clears, not its triangles.
+These look like gaps, and are how XP's `ddraw.dll` behaves:
+
+- **`BltBatch`** checks its arguments and fails with `DDERR_UNSUPPORTED`.
+- **FourCC surfaces** are DXT1–5, YUY2, UYVY and YV12, what `GetFourCCCodes` lists, made where XP made them (measured with a Voodoo3's driver). They blit to and from any surface through a decoding to 32-bit colour, encoded again when written (YUV as BT.601 video levels); their colour keys are compared as the colour they decode to.
+- **Overlays** take no alpha from their destination's own (`DDOVER_ALPHADEST`): the primary has no alpha in its format, and `CreateSurface` refuses the `DDSCAPS_ALPHA` surface that would give it one. An alpha surface named in `UpdateOverlay` works.
+- **Video ports** can't be made: there is nothing to capture from, and the Voodoo3's driver refused one too.
+
+### Known limit
+
+- **Direct3D's Z buffer on GPUs without depth textures** (for a Z buffer with stencil: no `INTZ`), or with `zaccess=off`: DirectDraw doesn't see what Direct3D drew into it. It can clear one (`DDBLT_DEPTHFILL`), and a lock shows Direct3D's clears, not its triangles.
 
 ---
 
