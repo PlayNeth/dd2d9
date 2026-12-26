@@ -133,9 +133,10 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
     }
     struct Busy {
         bool& b;
-        explicit Busy(bool& f) : b(f) { b = true; }
-        ~Busy() { b = false; }
-    } busy(inCoop_);
+        volatile bool& taking;
+        Busy(bool& f, volatile bool& t) : b(f), taking(t) { b = true; }
+        ~Busy() { b = taking = false; }
+    } busy(inCoop_, taking_);
     // Validation as in ddraw.dll.
     if (flags & ~0x3FFFu) return DDERR_INVALIDPARAMS;
     if ((flags & DDSCL_FPUSETUP) && (flags & DDSCL_FPUPRESERVE)) return DDERR_INVALIDPARAMS;
@@ -302,6 +303,7 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
         GameImageChanged();
         ApplyGamma();
     }
+    taking_ = acquire;
     if (Exclusive()) HookWindow();
     if (acquire) {
         ActivationTaken();  // as ddraw.dll, taking exclusive mode counts as an activation

@@ -51,6 +51,7 @@ struct HookView {
     int front = -1;          // which of the game's windows the foreground is (GameWindowInFront)
     HWND lastPopup = nullptr;  // the popup that was active when the focus went (LastPopup)
     bool away = false;       // in the background, not coming back yet (Away)
+    bool taking = false;     // SetCooperativeLevel is taking exclusive mode
 };
 HookView ViewHook(HWND h) {
     HookView v;
@@ -67,6 +68,7 @@ HookView ViewHook(HWND h) {
         v.front = o->GameWindowInFront(fg);
         v.lastPopup = o->LastPopup();
         v.away = o->Away();
+        v.taking = o->TakingExclusive();
     }
     ReleaseSRWLockShared(&g_windowHookLock);
     return v;
@@ -361,8 +363,12 @@ LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             // Activated with another of its windows in front (a dialog), it's told it isn't, and
             // set aside, as ddraw.dll does: a fullscreen game owns the screen only from its own
-            // window. (Not in display=window, an ordinary window.)
-            if (view.fullscreen && view.front == 0) {
+            // window. (Not in display=window, an ordinary window.) Nor while SetCooperativeLevel
+            // takes exclusive mode: ddraw.dll's hook does nothing before that is done, the window
+            // in the foreground. Windows sends this before it changes the foreground window: Nerf
+            // ArenaBlast's splash window still was, and the game, set aside as it started, gave up
+            // on fullscreen.
+            if (view.fullscreen && view.front == 0 && !view.taking) {
                 DD2D9_LOG("WM_ACTIVATEAPP(TRUE) with another of the game's windows in front (%p): passed on as FALSE",
                           static_cast<void*>(GetForegroundWindow()));
                 wp = FALSE;
@@ -515,6 +521,8 @@ LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int mw, mh;
         if (ShownDisplaySize(&mw, &mh)) lp = msg == WM_SIZE ? MAKELPARAM(mw, mh) : 0;
     }
+    if (msg == WM_SIZE && wp != SIZE_MINIMIZED && view.owned && view.away && view.front != 1 && !view.ownWork)
+        DD2D9_LOG("the game's window restored in the background, by %s", InSendMessage() ? "another thread or program" : "its own thread");
     // (What the game was last told: see ApplyWindow. A window restored in the background, before
     // the game is back (see WM_ACTIVATEAPP above), isn't in the game's mode yet: once back, the
     // game is told the mode's size again, as ddraw.dll's mode switch told it. Heroes of the Three

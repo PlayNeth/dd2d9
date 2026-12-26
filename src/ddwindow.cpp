@@ -251,17 +251,10 @@ void DDraw::OnActivate(bool active, DWORD thread) {
             FlipToGDISurface(true);
             suspended_ = true;      // the presenter must not create a new device from here on
             GameImageChanged();
-            if (switched_) {
-                ChangeDisplay(nullptr, 0);
-                switched_ = false;
-                UpdateRefreshRate();
-            }
-            ExclusiveSettings(false);
             if (windowChanges) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        // From here on (as in ddraw.dll, once the desktop mode is back) the surfaces are
-        // lost and can't be restored; back in front they can (see UpdateLostSurfaces).
-        // Window mode stays an ordinary, visible window: the game keeps running.
+        // From here on the surfaces are lost and can't be restored; back in front they can (see
+        // UpdateLostSurfaces). Window mode stays an ordinary, visible window: the game keeps running.
         if (display != kDisplayWindow) {
             InterlockedExchange(&deviceState_, kDevLost);
             focusLossOnly_ = true;  // unless a mode change comes on top (InvalidateSurfaces)
@@ -269,13 +262,23 @@ void DDraw::OnActivate(bool active, DWORD thread) {
         // Minimizing takes the keyboard focus away (WM_KILLFOCUS): the game sees it lost. As
         // ddraw.dll, the popup of the game's that was active is noted first: back in front, it
         // gets the focus again.
+        // Unlike ddraw.dll, before the desktop's mode is back, which can take a quarter of a second
+        // and more: a game that takes the foreground back while its window isn't minimized (Need for
+        // Speed III) did so meanwhile, and Alt+Tab led straight back into it.
         if (cover && minimize && IsWindowVisible(hwnd_)) {  // a hidden one stays so
             lastPopup_ = GetLastActivePopup(hwnd_);
             if (lastPopup_ == hwnd_) lastPopup_ = nullptr;
             MinimizeGameWindow();
         }
-        if (cover) UpdateDeviceWindow();  // hidden
-        if (cover) LogFocusThief(thread, GetForegroundWindow());
+        if (!cover) return;
+        if (switched_) {
+            ChangeDisplay(nullptr, 0);
+            switched_ = false;
+            UpdateRefreshRate();
+        }
+        ExclusiveSettings(false);
+        UpdateDeviceWindow();  // hidden
+        LogFocusThief(thread, GetForegroundWindow());
         return;
     }
     InterlockedCompareExchange(&deviceState_, kDevNotRestored, kDevLost);

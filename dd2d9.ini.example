@@ -89,6 +89,14 @@ d3d=auto
 ;   game   - the one the game loads (the game folder's, if there is one)
 d3d9=system
 
+; Direct3D 9Ex (Windows Vista and later) in place of Direct3D 9:
+;   on  - a Direct3D 9Ex device, which Windows leaves alone at Alt+Tab and at a change of the
+;         display mode (default). Where there is none, or it can't be made, Direct3D 9.
+;   off - a Direct3D 9 device, as before 2.4.0. Windows takes it away then; dd2d9 resets it and
+;         uploads everything again.
+; The game sees no difference: DirectDraw's surfaces are lost and restored as before.
+d3d9ex=on
+
 ; Compatibility: what the game is told about the machine, as a PC of its era would answer.
 ; Memory in MB (GlobalMemoryStatus). Windows tells programs that aren't large-address-aware
 ; there are 2 GB of memory and 4 GB of page file, and games of the era overflow adding to

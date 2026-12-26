@@ -4,6 +4,7 @@
 #include "presentpacer.h"
 #include "common.h"
 #include "gpu.h"
+#include "gpukept.h"
 
 #include <vector>
 
@@ -118,8 +119,7 @@ private:
     UINT rawW_ = 0, rawH_ = 0;
     int rawBpp_ = 0;
     // GPU 8-bit palettized present: L8 indices + 256x1 X8R8G8B8 palette+gamma LUT drawn into convOut_.
-    IDirect3DTexture9* palIdxTex_ = nullptr;
-    IDirect3DTexture9* palLutTex_ = nullptr;
+    KeptTexture2D palIdxTex_, palLutTex_;
     IDirect3DPixelShader9* pal8Ps_ = nullptr;
     IDirect3DSurface9* convOut_ = nullptr;
     UINT palIdxW_ = 0, palIdxH_ = 0, convOutW_ = 0, convOutH_ = 0;
@@ -156,7 +156,7 @@ private:
     bool DrawSharp(IDirect3DDevice9* d, IDirect3DSurface9* src, const RECT& r, IDirect3DSurface9* bb, const RECT& dst);
     // The gamma ramp on frames presented from a render target: the frame copied into a
     // texture, drawn through a pixel shader that looks each channel up in a 256x1 ramp.
-    IDirect3DTexture9* gammaLutTex_ = nullptr;
+    KeptTexture2D gammaLutTex_;
     IDirect3DPixelShader9* gammaPs_ = nullptr;
     DWORD gammaTexVersion_ = 0;
     bool gammaFailed_ = false;     // no pixel shaders: GPU frames read back, the CPU applies it

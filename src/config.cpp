@@ -100,6 +100,7 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
     bool ok = true;
     // On or off.
     static const struct { const char* key; bool* field; } kBools[] = {
+        {"d3d9ex", &g_config.d3d9Ex},
         {"antialias2d", &g_config.aa2d},
         {"aa2d", &g_config.aa2d},
         {"palettizedtextures", &g_config.palTextures},

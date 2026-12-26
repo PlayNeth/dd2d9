@@ -26,10 +26,14 @@ HRESULT SetTexture9(IDirect3DDevice9* d, DWORD stage, IDirect3DBaseTexture9* t) 
 // such as D7VK the game folder holds DXVK's d3d9.dll, whose Vulkan presentation can let
 // the driver take the display over in a window that covers it, and switch the display mode
 // back to the desktop's when it lets go.
-IDirect3D9* CreateD3D9() {
-    using Create = IDirect3D9*(WINAPI*)(UINT);
-    static const Create create = [] {
-        Create fn = &Direct3DCreate9;  // whichever d3d9.dll the process loaded
+struct D3D9Dll {
+    IDirect3D9*(WINAPI* create)(UINT) = &Direct3DCreate9;  // whichever d3d9.dll the process loaded
+    HRESULT(WINAPI* createEx)(UINT, IDirect3D9Ex**) = nullptr;
+};
+
+static const D3D9Dll& TheD3D9Dll() {
+    static const D3D9Dll dll = [] {
+        D3D9Dll r;
         HMODULE m = GetModuleHandleW(L"d3d9.dll");
         if (g_config.systemD3D9) {
             bool loaded = false;
@@ -38,8 +42,8 @@ IDirect3D9* CreateD3D9() {
             if (n && n < MAX_PATH - 10) {
                 lstrcatW(path, L"\\d3d9.dll");
                 if (HMODULE sys = LoadLibraryW(path)) {
-                    if (auto f = reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(sys, "Direct3DCreate9")))) {
-                        fn = f;
+                    if (auto f = reinterpret_cast<decltype(r.create)>(reinterpret_cast<void*>(GetProcAddress(sys, "Direct3DCreate9")))) {
+                        r.create = f;
                         m = sys;
                         loaded = true;
                     }
@@ -47,12 +51,21 @@ IDirect3D9* CreateD3D9() {
             }
             if (!loaded) DD2D9_LOG("Windows' d3d9.dll could not be loaded: using the game's");
         }
+        if (m) r.createEx = reinterpret_cast<decltype(r.createEx)>(reinterpret_cast<void*>(GetProcAddress(m, "Direct3DCreate9Ex")));
         char name[MAX_PATH] = "?";
         if (m) GetModuleFileNameA(m, name, MAX_PATH);
         DD2D9_LOG("presenting through %s", name);
-        return fn;
+        return r;
     }();
-    return create(D3D_SDK_VERSION);
+    return dll;
+}
+
+IDirect3D9* CreateD3D9() { return TheD3D9Dll().create(D3D_SDK_VERSION); }
+
+IDirect3D9Ex* CreateD3D9Ex() {
+    IDirect3D9Ex* ex = nullptr;
+    const auto create = TheD3D9Dll().createEx;
+    return create && SUCCEEDED(create(D3D_SDK_VERSION, &ex)) ? ex : nullptr;
 }
 
 // The largest monitor's size, current or as the registry has it (the device may be made
@@ -195,34 +208,76 @@ HWND Gpu::MakeWindow() {
     return t.hwnd;
 }
 
+// Mixed vertex processing: hardware, with software available for ProcessVertices; else software
+// alone. FPU_PRESERVE: games rely on the FPU state they set. NOWINDOWCHANGES: windows are dd2d9's
+// to manage. d3d9ex=on: a 9Ex one, where there is 9Ex and it makes one.
+bool Gpu::MakeDevice() {
+    const SIZE size = LargestMonitor();
+    devW_ = UINT(size.cx);
+    devH_ = UINT(size.cy);
+    const HWND shown = DeviceWindow();
+    auto make = [&] {
+        HRESULT hr = E_FAIL;
+        for (const DWORD vertices : {D3DCREATE_MIXED_VERTEXPROCESSING, D3DCREATE_SOFTWARE_VERTEXPROCESSING}) {
+            const DWORD flags = D3DCREATE_FPU_PRESERVE | D3DCREATE_MULTITHREADED | D3DCREATE_NOWINDOWCHANGES | vertices;
+            D3DPRESENT_PARAMETERS pp = DeviceParams(shown, devW_, devH_);
+            IDirect3DDevice9Ex* ex = nullptr;
+            if (ex_)
+                hr = static_cast<IDirect3D9Ex*>(d3d_)->CreateDeviceEx(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window_, flags, &pp, nullptr, &ex);
+            else hr = d3d_->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window_, flags, &pp, &dev_);
+            if (SUCCEEDED(hr)) {
+                if (ex_) dev_ = ex;
+                return true;
+            }
+        }
+        DD2D9_LOG("CreateDevice%s failed: 0x%08lx", ex_ ? "Ex" : "", hr);
+        dev_ = nullptr;
+        return false;
+    };
+    auto drop = [&] {
+        d3d_->Release();
+        d3d_ = nullptr;
+        ex_ = false;
+        return false;
+    };
+    exGone_ = exPresents_ = S_OK;
+    if (!d3d_ && g_config.d3d9Ex) {
+        d3d_ = CreateD3D9Ex();
+        ex_ = d3d_ != nullptr;
+        if (!ex_) DD2D9_LOG("d3d9ex: no Direct3D 9Ex here: Direct3D 9");
+    }
+    if (ex_) {
+        if (make()) return true;
+        drop();  // (Direct3D 9 then, for as long as this DirectDraw object lives)
+    }
+    if (!d3d_) d3d_ = CreateD3D9();
+    if (!d3d_) {
+        DD2D9_LOG("no Direct3D 9 (Direct3DCreate9 failed)");
+        return false;
+    }
+    // (No device at all, while the driver restarts: tried again with a new object, which sees the
+    // adapter once it is back, 9Ex first.)
+    return make() || drop();
+}
+
+void Gpu::DropDevice() {
+    ReleaseResources();
+    dev_->Release();
+    dev_ = nullptr;
+    if (!ex_) return;
+    // (An adapter that was removed is found again by a new object only.)
+    d3d_->Release();
+    d3d_ = nullptr;
+    ex_ = false;
+}
+
 IDirect3DDevice9* Gpu::Ensure() {
     if (!dev_) {
         if (failed_ && GetTickCount() - failedAt_ < 2000) return nullptr;  // not every frame
         failed_ = false;
         if (!window_) window_ = MakeWindow();
-        if (!d3d_) d3d_ = CreateD3D9();
-        if (!window_ || !d3d_) {
-            DD2D9_LOG("no Direct3D 9 (%s)", window_ ? "Direct3DCreate9 failed" : "no window");
-            failed_ = true;
-            failedAt_ = GetTickCount();
-            return nullptr;
-        }
-        const SIZE size = LargestMonitor();
-        devW_ = UINT(size.cx);
-        devH_ = UINT(size.cy);
-        D3DPRESENT_PARAMETERS pp = DeviceParams(DeviceWindow(), devW_, devH_);
-        // Mixed vertex processing: hardware, with software available for ProcessVertices.
-        // FPU_PRESERVE: games rely on the FPU state they set. NOWINDOWCHANGES: windows
-        // are dd2d9's to manage.
-        const DWORD common = D3DCREATE_FPU_PRESERVE | D3DCREATE_MULTITHREADED | D3DCREATE_NOWINDOWCHANGES;
-        HRESULT hr = d3d_->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window_,
-                                        common | D3DCREATE_MIXED_VERTEXPROCESSING, &pp, &dev_);
-        if (FAILED(hr))
-            hr = d3d_->CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, window_,
-                                    common | D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &dev_);
-        if (FAILED(hr)) {
-            DD2D9_LOG("CreateDevice failed: 0x%08lx", hr);
-            dev_ = nullptr;
+        if (!window_ || !MakeDevice()) {
+            if (!window_) DD2D9_LOG("no Direct3D 9 (no window)");
             failed_ = true;
             failedAt_ = GetTickCount();
             return nullptr;
@@ -232,7 +287,7 @@ IDirect3DDevice9* Gpu::Ensure() {
             D3DADAPTER_IDENTIFIER9 id = {};
             dev_->GetDeviceCaps(&caps);
             d3d_->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &id);
-            DD2D9_LOG("D3D9 device created: %s (%s), pixel shaders %lu.%lu, back buffer %ux%u", id.Description, id.Driver,
+            DD2D9_LOG("D3D9%s device created: %s (%s), pixel shaders %lu.%lu, back buffer %ux%u", ex_ ? "Ex" : "", id.Description, id.Driver,
                       static_cast<unsigned long>((caps.PixelShaderVersion >> 8) & 0xFF),
                       static_cast<unsigned long>(caps.PixelShaderVersion & 0xFF), devW_, devH_);
         }
@@ -251,6 +306,14 @@ IDirect3DDevice9* Gpu::Ensure() {
     }
     const DWORD thread = GetCurrentThreadId();
     if (thread == creatorId_) creatorSeenAt_ = GetTickCount();
+    if (ex_) {
+        // Not lost at a mode change or Alt+Tab, so nothing to reset; hung or removed (the driver
+        // restarted or updated), it is made again, by whichever thread finds it so.
+        if (exGone_ == S_OK) return dev_;
+        DD2D9_LOG("the 9Ex device is gone (0x%08lx): making a new one", exGone_);
+        DropDevice();
+        return Ensure();
+    }
     const HRESULT coop = dev_->TestCooperativeLevel();
     if (coop != D3DERR_DEVICENOTRESET) resetWaiting_ = false;
     if (coop == D3DERR_DEVICELOST) return nullptr;  // until Windows gives it back
@@ -281,9 +344,7 @@ IDirect3DDevice9* Gpu::Ensure() {
                       static_cast<unsigned long>(creatorId_),
                       gone ? "has ended" : idle ? "isn't drawing" : "hasn't reset it");
             resetWaiting_ = false;
-            ReleaseResources();
-            dev_->Release();
-            dev_ = nullptr;
+            DropDevice();
             return Ensure();
         }
         resetWaiting_ = false;
@@ -305,9 +366,7 @@ IDirect3DDevice9* Gpu::Ensure() {
     }
     if (FAILED(coop)) {  // D3DERR_DRIVERINTERNALERROR: start over
         DD2D9_LOG("device unusable (0x%08lx): making a new one", coop);
-        ReleaseResources();
-        dev_->Release();
-        dev_ = nullptr;
+        DropDevice();
         return nullptr;
     }
     return dev_;
@@ -392,6 +451,19 @@ IDirect3DSurface9* Gpu::TargetBackBuffer() {
     return SUCCEEDED(hr) ? bb : nullptr;
 }
 
+// 9Ex says of a device that is of no more use when it presents; its other calls go on as if
+// nothing had happened. Ensure makes a new one.
+static bool DeviceGone(HRESULT hr) { return hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICEHUNG || hr == D3DERR_DEVICEREMOVED; }
+void Gpu::NotePresented(HRESULT hr) {
+    if (!ex_) return;
+    if (DeviceGone(hr)) exGone_ = hr;
+    // (Other display mode, window covered: it goes on presenting. Told once each time it changes.)
+    if (SUCCEEDED(hr) && hr != exPresents_) {
+        exPresents_ = hr;
+        DD2D9_LOG("9Ex: Present answers %s", hr == S_PRESENT_OCCLUDED ? "S_PRESENT_OCCLUDED" : hr == S_PRESENT_MODE_CHANGED ? "S_PRESENT_MODE_CHANGED" : "S_OK");
+    }
+}
+
 HRESULT Gpu::PresentTarget() {
     // Overlay and capture tools that hook Present may draw with their own vertex format and
     // not put ours back: Draw sets its declaration again after every frame.
@@ -399,9 +471,10 @@ HRESULT Gpu::PresentTarget() {
     drew_ = false;
     if (swap_) {
         const HRESULT hr = swap_->Present(nullptr, nullptr, nullptr, nullptr, 0);
+        NotePresented(hr);
         // A swap chain made only to present at once that can't present (other than a lost
         // device): the device's own from the next frame on, at vblanks.
-        if (FAILED(hr) && hr != D3DERR_DEVICELOST && hr != D3DERR_DEVICENOTRESET && swapInterval_ != PresentInterval()) {
+        if (FAILED(hr) && !DeviceGone(hr) && hr != D3DERR_DEVICENOTRESET && swapInterval_ != PresentInterval()) {
             DD2D9_LOG("an immediate swap chain's Present failed (0x%08lx): presenting at vblanks", hr);
             immediateRefused_ = true;
             DropSwapChain();
@@ -410,7 +483,9 @@ HRESULT Gpu::PresentTarget() {
     }
     if (!dev_ || !targetWnd_) return E_FAIL;
     const RECT src = {0, 0, LONG(targetW_), LONG(targetH_)};
-    return dev_->Present(&src, nullptr, targetWnd_, nullptr);
+    const HRESULT hr = dev_->Present(&src, nullptr, targetWnd_, nullptr);
+    NotePresented(hr);
+    return hr;
 }
 
 void Gpu::OpenScene() {
@@ -561,6 +636,8 @@ void Gpu::Release() {
     resetWaiting_ = false;
     if (d3d_) d3d_->Release();
     d3d_ = nullptr;
+    ex_ = false;
+    exGone_ = S_OK;
     if (window_) {
         // Destroyed by its own thread, which then ends. Not waited for: the thread holds
         // dd2d9 loaded until it is out of its code (MakeWindow). A wait would take its whole

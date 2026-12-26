@@ -144,11 +144,13 @@ public:
     // What the window procedure reads of the object without the display lock (ddhook.cpp):
     // dd2d9 itself moving, sizing or showing the window; the game's display isn't a window
     // (display=window); a focus loss minimizes the window (see OnActivate); the popup that was
-    // active when it did (ddraw.dll gives it the focus back).
+    // active when it did (ddraw.dll gives it the focus back); SetCooperativeLevel is taking
+    // exclusive mode.
     bool OwnWindowWork() const { return applying_ || covering_ || restoring_ || quietMove_ || windowWork_; }
     bool FullscreenDisplay() const { return DisplayKind() != kDisplayWindow; }
     bool FocusLossMinimizes() const;
     HWND LastPopup() const { return lastPopup_; }
+    bool TakingExclusive() const { return taking_; }
     void TakeOverExclusive(DDraw* prev, HWND hwnd);  // g_displayLock held
     void SleepUntilVBlank(int count);
     void PaceFlip();  // never let Flip() run faster than the refresh rate
@@ -272,6 +274,7 @@ private:
     bool windowWork_ = false;   // inside RestoreSavedWindow (see OwnWindowWork)
     HWND lastPopup_ = nullptr;  // the game's last active popup when the focus went (OnActivate)
     bool inCoop_ = false;       // inside SetCooperativeLevel (g_displayLock)
+    volatile bool taking_ = false;  // inside it, exclusive mode being taken (see HookProc's WM_ACTIVATEAPP)
     int activeDisplay_ = kDisplaySwitch;  // the display mode ApplyWindow actually used
     HWND savedHwnd_ = nullptr;  // window whose style / position are saved
     bool windowSaved_ = false;  // window style / position saved before taking it over

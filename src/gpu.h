@@ -17,6 +17,7 @@
 #include <vector>
 
 struct IDirect3D9;
+struct IDirect3D9Ex;
 struct IDirect3DDevice9;
 struct IDirect3DQuery9;
 struct IDirect3DSwapChain9;
@@ -28,7 +29,9 @@ struct IDirect3DIndexBuffer9;
 
 namespace dd2d9 {
 
-IDirect3D9* CreateD3D9();  // Windows' d3d9.dll or the game's, as configured
+// Windows' d3d9.dll or the game's, as configured.
+IDirect3D9* CreateD3D9();
+IDirect3D9Ex* CreateD3D9Ex();  // null where that d3d9.dll has none
 
 // The lowest and highest of n 16-bit indices (none: 0xFFFF and 0), sixteen at a time: a mesh
 // draw's indices are gone through for their range by the front end and again by
@@ -164,6 +167,9 @@ public:
     }
     // The game's window: the device's window when it is made (see Ensure). Any thread.
     void SetWindowHint(HWND h) { InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&hint_), h); }
+    // The device is a Direct3D 9Ex one (d3d9ex=on): it has no managed textures (gpukept.h) and is
+    // never lost, only hung or removed (Ensure makes another then). Lock held.
+    bool Ex() const { return ex_; }
     // The device as it is, not made, reset or checked (it may be lost): for calls that must
     // not reset it. Lock held.
     IDirect3DDevice9* CurrentDevice() const { return dev_; }
@@ -232,11 +238,17 @@ public:
 private:
     void ReleaseResources();  // owners' resources and the swap chain
     HWND MakeWindow();
+    bool MakeDevice();  // dev_ (and d3d_), as Ensure needs it
+    void DropDevice();  // dev_ gone, with everything made on it
+    void NotePresented(HRESULT hr);
 
     CRITICAL_SECTION lock_;
     int lockDepth_ = 0;  // (the owning thread's Lock calls in, Lock held)
     IDirect3D9* d3d_ = nullptr;
     IDirect3DDevice9* dev_ = nullptr;
+    bool ex_ = false;  // both are 9Ex's
+    HRESULT exPresents_ = S_OK;  // 9Ex: Present's last answer, of those it goes on with
+    HRESULT exGone_ = S_OK;      // 9Ex: what Present said of a device that is of no more use
     HWND window_ = nullptr;  // the device's own (hidden) window, on a thread of its own
     HANDLE windowThread_ = nullptr;
     bool windowThreadHolds_ = false;  // that thread keeps dd2d9 loaded while it runs (MakeWindow)

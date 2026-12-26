@@ -91,15 +91,14 @@ static IDirect3DCubeTexture9* EnsureCube(Gpu& gpu, IDirect3DDevice9* d, Surface*
     const bool keyed = look.keyed;
     const DWORD key = look.key;
     bool all = false;
-    if (!t->cube || t->levels != levels || keyed != t->keyed || t->w != s->buf->w || !(t->made == s->buf->fmt)) {
+    if (!t->cube.tex || t->levels != levels || keyed != t->keyed || t->w != s->buf->w || !(t->made == s->buf->fmt)) {
         t->Drop();
         t->PickFormat(s->buf->fmt, keyed);
-        HRESULT hr = d->CreateCubeTexture(s->buf->w, levels, 0, t->fmt, D3DPOOL_MANAGED, &t->cube, nullptr);
+        HRESULT hr = MakeKept(gpu, d, s->buf->w, levels, t->fmt, &t->cube);
         if (FAILED(hr) && t->FallBack(s->buf->fmt))
-            hr = d->CreateCubeTexture(s->buf->w, levels, 0, t->fmt, D3DPOOL_MANAGED, &t->cube, nullptr);
+            hr = MakeKept(gpu, d, s->buf->w, levels, t->fmt, &t->cube);
         if (FAILED(hr)) {
             DD2D9_LOG("Direct3D: cube texture %d, %u levels (format %d) failed: 0x%08lx", s->buf->w, levels, int(t->fmt), hr);
-            t->cube = nullptr;
             return nullptr;
         }
         static bool logged;  // Gpu lock
@@ -117,6 +116,8 @@ static IDirect3DCubeTexture9* EnsureCube(Gpu& gpu, IDirect3DDevice9* d, Surface*
     t->levelBufs.resize(size_t(6) * levels, nullptr);
     t->levelSerials.resize(size_t(6) * levels, 0);
     const PALETTEENTRY* entries = look.pal ? look.pal->entries : s->dd->defaultPalette;
+    IDirect3DCubeTexture9* const to = t->cube.Written();
+    bool wrote = false;
     for (int f = 0; f < 6; f++)
         for (UINT i = 0; i < levels && chains[f][0]; i++) {
             Buffer* b = chains[f][i]->buf;
@@ -124,18 +125,21 @@ static IDirect3DCubeTexture9* EnsureCube(Gpu& gpu, IDirect3DDevice9* d, Surface*
             const size_t k = size_t(f) * levels + i;
             if (!all && t->levelBufs[k] == b && t->levelSerials[k] == b->cpuSerial) continue;
             D3DSURFACE_DESC ld;
-            if (FAILED(t->cube->GetLevelDesc(i, &ld)) || UINT(b->w) > ld.Width || UINT(b->h) > ld.Height ||
+            if (FAILED(to->GetLevelDesc(i, &ld)) || UINT(b->w) > ld.Width || UINT(b->h) > ld.Height ||
                 !(b->fmt == s->buf->fmt))
                 continue;
             D3DLOCKED_RECT lr;
-            if (FAILED(t->cube->LockRect(D3DCUBEMAP_FACES(f), i, &lr, nullptr, 0))) continue;
+            if (FAILED(to->LockRect(D3DCUBEMAP_FACES(f), i, &lr, nullptr, 0))) continue;
             WriteLevel(b, lr, entries, t->convert, keyed, key, PaletteHasAlpha(look.pal));
-            t->cube->UnlockRect(D3DCUBEMAP_FACES(f), i);
+            to->UnlockRect(D3DCUBEMAP_FACES(f), i);
+            if (i) to->AddDirtyRect(D3DCUBEMAP_FACES(f), nullptr);  // (a smaller level's writing isn't noticed)
+            wrote = true;
             t->levelBufs[k] = b;
             t->levelSerials[k] = b->cpuSerial;
         }
+    if (wrote && !t->cube.Send(d)) t->levelBufs.assign(t->levelBufs.size(), nullptr);  // (sent again next time)
     look.Record(t);
-    return t->cube;
+    return t->cube.tex;
 }
 
 // ps_2_0: the texel transparent black where its colour, in the texture's own format, is the
@@ -199,13 +203,13 @@ bool PalettePass::Shader(IDirect3DDevice9* d) {
 }
 
 // The colour lookups for palette `m`: made again when it changed.
-bool PalettePass::Tables(IDirect3DDevice9* d, PaletteMap& m) {
+bool PalettePass::Tables(const Gpu& gpu, IDirect3DDevice9* d, PaletteMap& m) {
     if (madeOk && !memcmp(made, m.pal, sizeof(made))) return true;
     madeOk = false;
-    if (!colors && FAILED(d->CreateTexture(1024, 32, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &colors, nullptr))) colors = nullptr;
-    if (!exact && FAILED(d->CreateTexture(512, 256, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED, &exact, nullptr))) exact = nullptr;
+    if (!colors.tex) MakeKept(gpu, d, 1024, 32, 1, false, D3DFMT_A8R8G8B8, &colors);
+    if (!exact.tex) MakeKept(gpu, d, 512, 256, 1, false, D3DFMT_L8, &exact);
     D3DLOCKED_RECT ex, co;
-    if (!colors || !exact || FAILED(exact->LockRect(0, &ex, nullptr, 0))) return false;
+    if (!colors.tex || !exact.tex || FAILED(exact.Written()->LockRect(0, &ex, nullptr, 0))) return false;
     m.FillNearest();
     // The 15-bit colours the palette has colours in, a row each (at most 256): their nearest
     // entry, the palette's colours their entry, from the top (the lowest of a colour last).
@@ -223,8 +227,8 @@ bool PalettePass::Tables(IDirect3DDevice9* d, PaletteMap& m) {
         }
         line[(e.peRed & 7) << 6 | (e.peGreen & 7) << 3 | (e.peBlue & 7)] = uint8_t(i);
     }
-    exact->UnlockRect(0);
-    if (FAILED(colors->LockRect(0, &co, nullptr, 0))) return false;
+    exact.Written()->UnlockRect(0);
+    if (FAILED(colors.Written()->LockRect(0, &co, nullptr, 0))) return false;
     for (uint32_t b = 0; b < 32; b++) {
         uint32_t* line = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(co.pBits) + b * co.Pitch);
         for (uint32_t x = 0; x < 1024; x++) line[x] = 0xFF000000u | uint32_t(m.nearest[(x & 31) << 10 | (x >> 5) << 5 | b]) << 16;
@@ -234,35 +238,33 @@ bool PalettePass::Tables(IDirect3DDevice9* d, PaletteMap& m) {
         reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(co.pBits) + (c & 31) * co.Pitch)[c >> 10 | ((c >> 5) & 31) << 5] |=
             uint32_t(row) << 8 | 0xFF;
     }
-    colors->UnlockRect(0);
+    colors.Written()->UnlockRect(0);
+    if (!exact.Send(d) || !colors.Send(d)) return false;
     memcpy(made, m.pal, sizeof(made));
     madeOk = true;
     return true;
 }
 
 // The texels: each entry's as WriteLevel makes it in `fmt`.
-bool PalettePass::Texels(IDirect3DDevice9* d, const Format& fmt, const PALETTEENTRY* entries, bool keyed, DWORD key,
-                         bool palAlpha) {
-    if (!texels && FAILED(d->CreateTexture(256, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texels, nullptr))) {
-        texels = nullptr;
-        return false;
-    }
+bool PalettePass::Texels(const Gpu& gpu, IDirect3DDevice9* d, const Format& fmt, const PALETTEENTRY* entries, bool keyed,
+                         DWORD key, bool palAlpha) {
+    if (!texels.tex && FAILED(MakeKept(gpu, d, 256, 1, 1, false, D3DFMT_A8R8G8B8, &texels))) return false;
     D3DLOCKED_RECT lr;
-    if (FAILED(texels->LockRect(0, &lr, nullptr, 0))) return false;
+    if (FAILED(texels.Written()->LockRect(0, &lr, nullptr, 0))) return false;
     uint8_t all[256];
     for (int i = 0; i < 256; i++) all[i] = uint8_t(i);
     RowConverter(fmt, entries, keyed, key, palAlpha).Run(all, static_cast<uint32_t*>(lr.pBits), 256);
-    texels->UnlockRect(0);
-    return true;
+    texels.Written()->UnlockRect(0);
+    return texels.Send(d);
 }
 
 bool PalettePass::Draw(Gpu& gpu, IDirect3DDevice9* d, IDirect3DTexture9* src, IDirect3DSurface9* target, UINT w, UINT h) {
     QuadPass pass(gpu, d, ps);
     pass.Target(target);
     pass.Texture(0, src);
-    pass.Texture(1, colors);
-    pass.Texture(2, exact);
-    pass.Texture(3, texels);
+    pass.Texture(1, colors.tex);
+    pass.Texture(2, exact.tex);
+    pass.Texture(3, texels.tex);
     const RECT all = {0, 0, LONG(w), LONG(h)};
     const bool ok = pass.Draw(all, all, w, h);
     gpu.CloseScene();
@@ -328,9 +330,9 @@ static IDirect3DSurface9* MakePaletteFrame(Gpu& gpu, IDirect3DDevice9* d, Palett
         f->fmt = rd.Format;
     }
     f->map.Set(entries);  // (nothing done for the same palette)
-    if (!f->pass.Tables(d, f->map)) return nullptr;
+    if (!f->pass.Tables(gpu, d, f->map)) return nullptr;
     if (f->texelsVersion != f->map.version) {
-        if (!f->pass.Texels(d, Format::ForDisplayBpp(8), entries, false, 0, false)) return nullptr;
+        if (!f->pass.Texels(gpu, d, Format::ForDisplayBpp(8), entries, false, 0, false)) return nullptr;
         f->texelsVersion = f->map.version;
     }
     IDirect3DSurface9* level = nullptr;
@@ -407,7 +409,7 @@ static IDirect3DTexture9* RtTexture(Gpu& gpu, IDirect3DDevice9* d, GpuTex* t, Su
         t->rtKey = key;
         t->rtPal = look.pal;
         t->rtPalVersion = look.pal ? look.pal->version : 0;
-        if (pal8 && !t->palPass.Texels(d, fmt, entries, keyed, key, PaletteHasAlpha(look.pal))) {
+        if (pal8 && !t->palPass.Texels(gpu, d, fmt, entries, keyed, key, PaletteHasAlpha(look.pal))) {
             t->rtLevelSrc.clear();  // (tried again next time)
             return nullptr;
         }
@@ -425,7 +427,7 @@ static IDirect3DTexture9* RtTexture(Gpu& gpu, IDirect3DDevice9* d, GpuTex* t, Su
             PaletteMap* m = pal8 ? g->pal : nullptr;
             if (pal8 && !m) return nullptr;
             if (t->rtLevelSrc[i] == g && t->rtLevelSerial[i] == g->serial && (!m || t->rtLevelMap[i] == m->version)) continue;
-            if (m && !t->palPass.Tables(d, *m)) return nullptr;
+            if (m && !t->palPass.Tables(gpu, d, *m)) return nullptr;
             Resolve(gpu, d, g);
             if (FAILED(t->rtTex->GetSurfaceLevel(UINT(i), &level))) return nullptr;
             gpu.CloseScene();  // StretchRect: outside a scene
@@ -527,7 +529,7 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
     const DWORD key = look.key;
     // Levels rendered into by Direct3D and not touched by the CPU since: copied on the GPU.
     if (IDirect3DTexture9* rt = RtTexture(gpu, d, t, chain.l, chain.n, s->buf->fmt, look)) {
-        t->levelBufs.assign(chain.size(), nullptr);  // the managed copies are behind now
+        t->levelBufs.assign(chain.size(), nullptr);  // the copies from the CPU are behind now
         t->alt.levelBufs.assign(t->alt.levelBufs.size(), nullptr);
         t->shownKeyed = keyed;
         return rt;
@@ -535,12 +537,12 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
     bool all = false;
     // The colour key turned on or off since: the other copy, made now if there is none (or
     // none for this state); the one in use kept for the next change back.
-    if (t->tex && keyed != t->keyed) {
-        if (t->alt.tex && t->alt.keyed != keyed) t->DropAlt();
+    if (t->tex.tex && keyed != t->keyed) {
+        if (t->alt.tex.tex && t->alt.keyed != keyed) t->DropAlt();
         t->SwapAlt();
     }
     // (Made with GPU mipmaps and given alpha since, by a palette with alpha: made again without.)
-    if (!t->tex || t->levels != chain.size() || keyed != t->keyed || t->w != s->buf->w || t->h != s->buf->h ||
+    if (!t->tex.tex || t->levels != chain.size() || keyed != t->keyed || t->w != s->buf->w || t->h != s->buf->h ||
         !(t->made == s->buf->fmt) || (t->autogen && TextureHasAlpha(s))) {
         t->Drop();
         t->PickFormat(s->buf->fmt, keyed);
@@ -553,7 +555,7 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
         if (g_config.mipmaps && chain.size() == 1 && !keyed && !TextureHasAlpha(s) && !s->buf->fmt.fourcc && !s->buf->fmt.bump &&
             (s->buf->w > 1 || s->buf->h > 1) &&
             CanAutogen(d, t->fmt)) {
-            hr = d->CreateTexture(s->buf->w, s->buf->h, 0, D3DUSAGE_AUTOGENMIPMAP, t->fmt, D3DPOOL_MANAGED, &t->tex, nullptr);
+            hr = MakeKept(gpu, d, s->buf->w, s->buf->h, 1, true, t->fmt, &t->tex);
             t->autogen = SUCCEEDED(hr);
             static bool logged;  // Gpu lock
             if (t->autogen && !logged) {
@@ -562,16 +564,14 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
             }
         }
         if (!t->autogen)
-            hr = d->CreateTexture(s->buf->w, s->buf->h, UINT(chain.size()), 0, t->fmt, D3DPOOL_MANAGED, &t->tex, nullptr);
+            hr = MakeKept(gpu, d, s->buf->w, s->buf->h, UINT(chain.size()), false, t->fmt, &t->tex);
         if (FAILED(hr) && t->FallBack(s->buf->fmt)) {
             t->autogen = false;
-            hr = d->CreateTexture(s->buf->w, s->buf->h, UINT(chain.size()), 0, t->fmt, D3DPOOL_MANAGED, &t->tex,
-                                  nullptr);
+            hr = MakeKept(gpu, d, s->buf->w, s->buf->h, UINT(chain.size()), false, t->fmt, &t->tex);
         }
         if (FAILED(hr)) {
             DD2D9_LOG("Direct3D: texture %dx%d, %u levels (format %d) failed: 0x%08lx", s->buf->w, s->buf->h,
                       unsigned(chain.size()), int(t->fmt), hr);
-            t->tex = nullptr;
             return nullptr;
         }
         t->levels = UINT(chain.size());
@@ -584,6 +584,8 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
     t->levelBufs.resize(chain.size(), nullptr);
     t->levelSerials.resize(chain.size(), 0);
     const PALETTEENTRY* entries = look.pal ? look.pal->entries : s->dd->defaultPalette;
+    IDirect3DTexture9* const to = t->tex.Written();
+    bool wrote = false;
     for (UINT i = 0; i < chain.size(); i++) {
         Buffer* b = chain[i]->buf;
         // Rendered into by Direct3D (a render target used as a texture): read back first.
@@ -592,19 +594,24 @@ IDirect3DBaseTexture9* EnsureTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool
         D3DSURFACE_DESC ld;
         // A level given another size since (SetSurfaceDesc on a lower level): not written
         // past the GPU level's rows.
-        if (FAILED(t->tex->GetLevelDesc(i, &ld)) || UINT(b->w) > ld.Width || UINT(b->h) > ld.Height ||
+        if (FAILED(to->GetLevelDesc(i, &ld)) || UINT(b->w) > ld.Width || UINT(b->h) > ld.Height ||
             !(b->fmt == s->buf->fmt))
             continue;
         D3DLOCKED_RECT lr;
-        if (FAILED(t->tex->LockRect(i, &lr, nullptr, 0))) continue;
+        if (FAILED(to->LockRect(i, &lr, nullptr, 0))) continue;
         WriteLevel(b, lr, entries, t->convert, keyed, key, PaletteHasAlpha(look.pal));
-        t->tex->UnlockRect(i);
+        to->UnlockRect(i);
+        if (i) to->AddDirtyRect(nullptr);  // (Direct3D 9 notices the first level's writing only)
+        wrote = true;
         t->levelBufs[i] = b;
         t->levelSerials[i] = b->cpuSerial;
-        if (t->autogen) t->tex->GenerateMipSubLevels();
+    }
+    if (wrote) {
+        if (!t->tex.Send(d)) t->levelBufs.assign(t->levelBufs.size(), nullptr);  // (sent again next time)
+        if (t->autogen) t->tex.tex->GenerateMipSubLevels();
     }
     look.Record(t);
-    return t->tex;
+    return t->tex.tex;
 }
 
 IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, bool colorKey, IDirect3DTexture9** palette) {
@@ -616,12 +623,10 @@ IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, boo
     if (!s->gpuTex) s->gpuTex = NewOwner<GpuTex>(gpu, s);
     GpuTex* t = s->gpuTex;
     D3DSURFACE_DESC ld;
-    if (t->idx && (FAILED(t->idx->GetLevelDesc(0, &ld)) || ld.Width != UINT(b->w) || ld.Height != UINT(b->h))) t->DropIdx();
-    if (!t->idx) {
-        if (FAILED(d->CreateTexture(b->w, b->h, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED, &t->idx, nullptr))) t->idx = nullptr;
-        if (t->idx && FAILED(d->CreateTexture(256, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &t->idxPal, nullptr)))
-            t->idxPal = nullptr;
-        if (!t->idx || !t->idxPal) {
+    if (t->idx.tex && (FAILED(t->idx.tex->GetLevelDesc(0, &ld)) || ld.Width != UINT(b->w) || ld.Height != UINT(b->h))) t->DropIdx();
+    if (!t->idx.tex) {
+        if (FAILED(MakeKept(gpu, d, b->w, b->h, 1, false, D3DFMT_L8, &t->idx)) ||
+            FAILED(MakeKept(gpu, d, 256, 1, 1, false, D3DFMT_A8R8G8B8, &t->idxPal))) {
             t->DropIdx();
             return nullptr;
         }
@@ -634,9 +639,10 @@ IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, boo
     }
     if (t->idxBuf != b || t->idxSerial != b->cpuSerial) {
         D3DLOCKED_RECT lr;
-        if (FAILED(t->idx->LockRect(0, &lr, nullptr, 0))) return nullptr;
+        if (FAILED(t->idx.Written()->LockRect(0, &lr, nullptr, 0))) return nullptr;
         for (int y = 0; y < b->h; y++) memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, b->Row(y), size_t(b->w));
-        t->idx->UnlockRect(0);
+        t->idx.Written()->UnlockRect(0);
+        if (!t->idx.Send(d)) return nullptr;
         t->idxBuf = b;
         t->idxSerial = b->cpuSerial;
     }
@@ -644,12 +650,13 @@ IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, boo
     if (!t->idxPalMade || look.pal != t->idxPalOf || (look.pal && look.pal->version != t->idxPalVersion) ||
         look.keyed != t->idxKeyed || look.key != t->idxKey) {
         D3DLOCKED_RECT lr;
-        if (FAILED(t->idxPal->LockRect(0, &lr, nullptr, 0))) return nullptr;
+        if (FAILED(t->idxPal.Written()->LockRect(0, &lr, nullptr, 0))) return nullptr;
         uint8_t all[256];
         for (int i = 0; i < 256; i++) all[i] = uint8_t(i);
         const PALETTEENTRY* entries = look.pal ? look.pal->entries : s->dd->defaultPalette;
         RowConverter(f, entries, look.keyed, look.key, PaletteHasAlpha(look.pal)).Run(all, static_cast<uint32_t*>(lr.pBits), 256);
-        t->idxPal->UnlockRect(0);
+        t->idxPal.Written()->UnlockRect(0);
+        if (!t->idxPal.Send(d)) return nullptr;
         t->idxPalOf = look.pal;
         t->idxPalVersion = look.pal ? look.pal->version : 0;
         t->idxKeyed = look.keyed;
@@ -657,8 +664,8 @@ IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, boo
         t->idxPalMade = true;
     }
     t->shownKeyed = look.keyed;
-    *palette = t->idxPal;
-    return t->idx;
+    *palette = t->idxPal.tex;
+    return t->idx.tex;
 }
 
 bool EnsureYuvTex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, IDirect3DTexture9* out[3]) {

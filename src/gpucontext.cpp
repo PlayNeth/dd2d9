@@ -478,7 +478,7 @@ void GpuContext::Impl::BindTextures() {
             }
         }
         if (!g_config.mipmaps) continue;
-        const bool autogen = t && tex[i]->gpuTex && tex[i]->gpuTex->autogen && t == tex[i]->gpuTex->tex;
+        const bool autogen = t && tex[i]->gpuTex && tex[i]->gpuTex->autogen && t == tex[i]->gpuTex->tex.tex;
         const DWORD want = autogen && mipFilter[i] == D3DTEXF_NONE ? DWORD(D3DTEXF_LINEAR) : mipFilter[i];
         if (want != mipFilterSet[i]) {
             dev->SetSamplerState(i, D3DSAMP_MIPFILTER, want);

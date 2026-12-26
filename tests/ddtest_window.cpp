@@ -1186,6 +1186,40 @@ struct DialogResult {
     const DLGTEMPLATE* tmpl = nullptr;
     struct DialogResult* nested = nullptr;
 };
+// (Audit M's splash window, on a thread of its own.)
+struct Splash {
+    HWND hwnd = nullptr;
+    HANDLE up = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+};
+DWORD WINAPI SplashThread(void* p) {
+    auto* s = static_cast<Splash*>(p);
+    s->hwnd = CreateWindowExA(0, "#32770", "splash", WS_POPUP | WS_VISIBLE, 100, 100, 200, 100, nullptr, nullptr,
+                              GetModuleHandleA(nullptr), nullptr);
+    SetForegroundWindow(s->hwnd);
+    MSG msg;
+    PeekMessageA(&msg, nullptr, 0, 0, PM_NOREMOVE);
+    SetEvent(s->up);
+    while (GetMessageA(&msg, nullptr, 0, 0) > 0) DispatchMessageA(&msg);
+    DestroyWindow(s->hwnd);
+    return 0;
+}
+
+// (The game's window in audit M: Windows sends WM_ACTIVATEAPP while the window activated isn't
+// the foreground window yet, Wine only once it is. Sent here as Windows does.)
+struct Activated {
+    WNDPROC orig = nullptr;
+    int early = 0, away = 0;  // sent so; WM_ACTIVATEAPP(FALSE) the game got
+} g_activated;
+LRESULT CALLBACK ActivatedProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_WINDOWPOSCHANGING && !(reinterpret_cast<WINDOWPOS*>(lp)->flags & SWP_NOACTIVATE) &&
+        GetForegroundWindow() != h) {
+        g_activated.early++;
+        SendMessageA(h, WM_ACTIVATEAPP, TRUE, 0);
+    }
+    if (msg == WM_ACTIVATEAPP && !wp) g_activated.away++;
+    return CallWindowProcA(g_activated.orig, h, msg, wp, lp);
+}
+
 INT_PTR CALLBACK DialogProc(HWND d, UINT msg, WPARAM, LPARAM lp) {
     auto* r = reinterpret_cast<DialogResult*>(GetWindowLongPtrA(d, DWLP_USER));
     if (msg == WM_INITDIALOG) {
@@ -1431,6 +1465,38 @@ int RunAudit(bool borderless) {
                   nested.topmost, static_cast<void*>(nested.at), static_cast<void*>(nested.dialog));
         SetForegroundWindow(h);
         Settle(3);
+        Done(dd, prim, h);
+    }
+    // M. Exclusive mode taken with a splash window of another of the game's threads in front (Nerf
+    //    ArenaBlast): the activation this brings the game's window isn't the user switching away.
+    {
+        HWND h = MakeWindow(WS_POPUP, sw, sh);
+        Splash s;
+        HANDLE thread = CreateThread(nullptr, 0, SplashThread, &s, 0, nullptr);
+        WaitForSingleObject(s.up, 5000);
+        Settle(3);
+        const bool splashFront = GetForegroundWindow() == s.hwnd;
+        g_activated = {};
+        g_activated.orig = reinterpret_cast<WNDPROC>(SetWindowLongPtrA(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(ActivatedProc)));
+        IDirectDraw7* dd = Make();
+        const HRESULT coop = dd->SetCooperativeLevel(h, fs);
+        const bool iconic = IsIconic(h) != FALSE, front = GetForegroundWindow() == h;
+        const HRESULT level = dd->TestCooperativeLevel();
+        const HRESULT mode = dd->SetDisplayMode(640, 480, 16, 0, 0);
+        FillGreen(dd, &prim);
+        if (!splashFront || !front || !g_activated.early)
+            fprintf(g_out, "SKIP audit M: the splash window (%d) or the game's (%d) didn't come in front, or no activation (%d)\n",
+                    splashFront, front, g_activated.early);
+        else {
+            CHECK(coop == DD_OK && !iconic && !g_activated.away && level == DD_OK && mode == DD_OK && prim && prim->IsLost() == DD_OK,
+                  "audit M: exclusive mode taken from behind a splash window of the game's: minimized %d, told it's "
+                  "away %d times, TestCooperativeLevel 0x%08lx, SetDisplayMode 0x%08lx, a primary %d", iconic, g_activated.away, level, mode, prim != nullptr);
+            Expect(h, 640, 480, "M in front of the splash window");
+        }
+        PostThreadMessageA(GetThreadId(thread), WM_QUIT, 0, 0);
+        WaitForSingleObject(thread, 5000);
+        CloseHandle(thread);
+        CloseHandle(s.up);
         Done(dd, prim, h);
     }
     return 0;

@@ -441,18 +441,20 @@ int RunWindowed() {
         fx.dwSize = sizeof(fx);
         fx.dwFillColor = d.ddpfPixelFormat.dwBBitMask;
         const HRESULT hr = prim2->Blt(&cr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
-        int blue = 0, other = 0;
-        for (int i = 0; i < 70; i++) {
+        // (Shown once its presenter's device is made: awaited, 5 s at most. Then it stays.)
+        int blue = 0, other = 0, waited = 0;
+        while (blue + other < 50) {
             Pump();
             Sleep(25);
-            if (i < 20) continue;  // (shown by then: its presenter's device made)
             HDC sdc = GetDC(nullptr);
             const COLORREF c = GetPixel(sdc, (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2) & 0xFFFFFF;
             ReleaseDC(nullptr, sdc);
+            if (c != 0xFF0000 && !blue && ++waited < 200) continue;
             (c == 0xFF0000 ? blue : other)++;
         }
         CHECK(SUCCEEDED(hr) && blue == 50 && !other,
-              "two objects' primaries in one window: the newer frame stays (blue %d, other %d)", blue, other);
+              "two objects' primaries in one window: the newer frame stays (blue %d, other %d; shown after %d ms)", blue, other,
+              waited * 25);
         clip2->Release();
         prim2->Release();
         dd2->Release();

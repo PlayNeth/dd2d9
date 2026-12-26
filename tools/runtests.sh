@@ -154,11 +154,29 @@ run threads3d        'log=1'              b   losstest.txt losstest.exe threads3
 run loss-allcpus     'cpus=0'             b   losstest.txt losstest.exe loss
 run threads-allcpus  'cpus=0'             b   losstest.txt losstest.exe threads
 run threads3d-allcpus 'cpus=0'            b   losstest.txt losstest.exe threads3d
+# d3d9ex=off: the device lost and reset. (Above, a 9Ex one hung and made anew.)
+run dx9-loss         $'log=1\nd3d9ex=off' b   losstest.txt losstest.exe loss
+run dx9-threads      $'log=1\nd3d9ex=off' b   losstest.txt losstest.exe threads
+run dx9-threads3d    $'log=1\nd3d9ex=off' b   losstest.txt losstest.exe threads3d
+run dx9-loss-allcpus $'cpus=0\nd3d9ex=off' b  losstest.txt losstest.exe loss
+run dx9-threads3d-allcpus $'cpus=0\nd3d9ex=off' b losstest.txt losstest.exe threads3d
+SHIM=noex
+run noex-texops      'log=1'              b   ddtest.txt   ddtest.exe texops
 SHIM=fifo
 run stall            $'display=window\nfilter=point' b losstest.txt losstest.exe stall
 SHIM=
+# d3d9ex=off: a Direct3D 9 device, with managed textures.
+run dx9-default      $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe
+run dx9-overlay      $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe overlay
+run dx9-mesh         $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe mesh
+run dx9-texops       $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe texops
+run dx9-gpu2d        $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe gpu2d
+run dx9-d3d7-16      $'log=1\nd3d9ex=off' b   d3d7test.txt d3d7test.exe 640 480 16
+run dx9-d3d7-32      $'log=1\nd3d9ex=off\nmipmaps=on' b d3d7test.txt d3d7test.exe 640 480 32
+run mipmaps          $'log=1\nmipmaps=on' b   d3d7test.txt d3d7test.exe 640 480 32
 run statetest        'display=borderless' b   statetest.txt statetest.exe
 run statetest-ffp    $'display=borderless\ngpups=off' b statetest.txt statetest.exe
+run statetest-dx9    $'display=borderless\nd3d9ex=off' b statetest.txt statetest.exe
 run logtest          'log=1'              b   logtest.txt  logtest.exe
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2

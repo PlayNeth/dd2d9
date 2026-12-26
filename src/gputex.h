@@ -4,6 +4,7 @@
 #include "gpures.h"
 
 #include "gpuformat.h"
+#include "gpukept.h"
 #include "objects.h"
 
 #include <d3d9.h>
@@ -18,31 +19,30 @@ namespace dd2d9 {
 // the palette in `made`), shown as that entry's texel (`texels`). For a palettized texture
 // Direct3D drew into (GpuTex) and a palettized primary (the presenter). Gpu lock held.
 struct PalettePass {
-    IDirect3DTexture9* colors = nullptr;  // 1024x32: a texel per 15-bit colour
-    IDirect3DTexture9* exact = nullptr;   // 512x256 L8: the palette's own colours' entries
-    IDirect3DTexture9* texels = nullptr;  // 256x1: each entry's texel
+    KeptTexture2D colors;  // 1024x32: a texel per 15-bit colour
+    KeptTexture2D exact;   // 512x256 L8: the palette's own colours' entries
+    KeptTexture2D texels;  // 256x1: each entry's texel
     IDirect3DPixelShader9* ps = nullptr;
     PALETTEENTRY made[256] = {};
     bool madeOk = false;
     bool Shader(IDirect3DDevice9* d);
-    bool Tables(IDirect3DDevice9* d, PaletteMap& m);  // made again when the palette changed
+    bool Tables(const Gpu& gpu, IDirect3DDevice9* d, PaletteMap& m);  // made again when the palette changed
     // Each entry's texel as WriteLevel makes it in `fmt` (keyed, key and palAlpha: RowConverter's).
-    bool Texels(IDirect3DDevice9* d, const Format& fmt, const PALETTEENTRY* entries, bool keyed, DWORD key, bool palAlpha);
+    bool Texels(const Gpu& gpu, IDirect3DDevice9* d, const Format& fmt, const PALETTEENTRY* entries, bool keyed, DWORD key,
+                bool palAlpha);
     // `src` (the colours, w x h) through it into `target` (its size).
     bool Draw(Gpu& gpu, IDirect3DDevice9* d, IDirect3DTexture9* src, IDirect3DSurface9* target, UINT w, UINT h);
     void Release() {
-        for (IUnknown** u : {reinterpret_cast<IUnknown**>(&colors), reinterpret_cast<IUnknown**>(&exact),
-                             reinterpret_cast<IUnknown**>(&texels), reinterpret_cast<IUnknown**>(&ps)}) {
-            if (*u) (*u)->Release();
-            *u = nullptr;
-        }
+        for (KeptTexture2D* t : {&colors, &exact, &texels}) t->Release();
+        if (ps) ps->Release();
+        ps = nullptr;
         madeOk = false;
     }
 };
 
-// A texture's managed GPU copy and what it was made from.
+// A texture's GPU copy, written from the CPU's, and what it was made from.
 struct GpuTexCopy {
-    IDirect3DTexture9* tex = nullptr;
+    KeptTexture2D tex;
     UINT levels = 0;
     D3DFORMAT fmt = D3DFMT_UNKNOWN;
     bool convert = false;
@@ -75,8 +75,8 @@ struct GpuTexCopy {
 struct GpuTex final : Gpu::Owner, GpuTexCopy {
     Gpu* gpu;
     Surface* top;
-    IDirect3DCubeTexture9* cube = nullptr;  // a cube map: its six faces (levelBufs: face by face)
-    bool shownKeyed = false;  // the texture last handed out (managed or rtTex) has the key as alpha
+    KeptCube cube;            // a cube map: its six faces (levelBufs: face by face)
+    bool shownKeyed = false;  // the texture last handed out (`tex` or rtTex) has the key as alpha
     // A texture whose levels Direct3D drew into (render targets used as textures) while the
     // GPU has their newest pixels: a copy made on the GPU (no read back through the CPU), each
     // level from its render target (`rtLevelSrc` the GpuSurf as its serial was) or, for one
@@ -109,31 +109,29 @@ struct GpuTex final : Gpu::Owner, GpuTexCopy {
         rtLevelMap.clear();
     }
 
-    // The other managed copy of a texture drawn with the colour key on and off by turns: the
+    // The other copy of a texture drawn with the colour key on and off by turns: the
     // key made alpha in one and not in the other, both kept and switched (SwapAlt) instead of
     // made again at every change. N.I.C.E. 2 draws two of its race textures so, several
     // times a frame: a new texture and a whole upload each time cost it 4-8 ms a frame.
     GpuTexCopy alt;
     void SwapAlt() { std::swap(static_cast<GpuTexCopy&>(*this), alt); }
     void DropAlt() {
-        if (alt.tex) alt.tex->Release();
+        alt.tex.Release();
         alt = GpuTexCopy();
     }
 
     // gpups: an 8-bit texture of one level as its indices (L8, `idx`) and its palette's 256
     // texels (`idxPal`, as WriteLevel makes each entry): a palette change sends 1 KB, not the
     // whole texture converted again; the pixel shader looks each index up (EnsurePalIndex).
-    IDirect3DTexture9* idx = nullptr;
-    IDirect3DTexture9* idxPal = nullptr;
+    KeptTexture2D idx, idxPal;
     const Buffer* idxBuf = nullptr;
     unsigned idxSerial = 0;
     const Palette* idxPalOf = nullptr;
     DWORD idxPalVersion = 0, idxKey = 0;
     bool idxKeyed = false, idxPalMade = false;
     void DropIdx() {
-        if (idx) idx->Release();
-        if (idxPal) idxPal->Release();
-        idx = idxPal = nullptr;
+        idx.Release();
+        idxPal.Release();
         idxBuf = nullptr;
         idxPalMade = false;
     }
@@ -161,10 +159,8 @@ struct GpuTex final : Gpu::Owner, GpuTexCopy {
         DropYuv();
     }
     void Drop() {
-        if (tex) tex->Release();
-        tex = nullptr;
-        if (cube) cube->Release();
-        cube = nullptr;
+        tex.Release();
+        cube.Release();
         levelBufs.clear();
         levelSerials.clear();
         DropRt();

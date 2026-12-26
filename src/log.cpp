@@ -12,9 +12,10 @@ void LogInit() {
     static const char* kStretch[] = {"aspect", "fill", "integer"};
     static const char* kAutoOnOff[] = {"auto", "on", "off"};  // (minimize=, vsync=, d3d=, flipcopy=)
     static const char* kFilter[] = {"point", "linear", "sharp"};
-    Log(1, "settings: display=%s minimize=%s stretch=%s filter=%s vsync=%s d3d=%s d3d9=%s dpiaware=%s mousemerge=%s log=%d",
+    Log(1, "settings: display=%s minimize=%s stretch=%s filter=%s vsync=%s d3d=%s d3d9=%s d3d9ex=%s dpiaware=%s mousemerge=%s log=%d",
         kDisplay[g_config.display], kAutoOnOff[g_config.minimize], kStretch[g_config.stretch], kFilter[g_config.filter],
         kAutoOnOff[g_config.vsync], kAutoOnOff[g_config.d3d], g_config.systemD3D9 ? "system" : "game",
+        g_config.d3d9Ex ? "on" : "off",
         g_config.dpiAware ? "on" : "off", g_config.mouseMerge ? "on" : "off", g_config.log);
     if (g_config.minimize == kMinimizeAuto && g_tilingWm)
         Log(1, "minimize=auto: the fullscreen window isn't minimized under %s, which doesn't minimize windows",

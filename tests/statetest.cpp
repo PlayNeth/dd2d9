@@ -4,6 +4,7 @@
 // - Direct3D 7: a device's lights and the next device; TEXTUREFACTOR changed before a draw
 //   without a pixel shader; table fog from w, then from z; a Z buffer larger than a target
 //   cleared with it.
+// - Direct3D 7: a texture's smaller level written again, and not its first.
 // - Direct3D 6: ProcessVertices again into an optimized vertex buffer.
 // - Direct3D 1: one TRIANGLE instruction over the vertices of two PROCESSVERTICES, the world
 //   matrix changed between them.
@@ -209,6 +210,57 @@ void LargeZ(IDirectDraw7* dd, IDirect3D7* d3d) {
     if (small && z) small->DeleteAttachedSurface(0, z);
     for (auto* s : {big, small, z})
         if (s) s->Release();
+}
+
+// Two levels, 64x64 and 32x32, drawn at the second's size: that level written again alone.
+void SmallerLevel(IDirectDraw7* dd, IDirect3D7* d3d, IDirectDrawSurface7* rt) {
+    DDSURFACEDESC2 sd = {};
+    sd.dwSize = sizeof(sd);
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_MIPMAPCOUNT;
+    sd.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP;
+    sd.ddsCaps.dwCaps2 = DDSCAPS2_TEXTUREMANAGE;
+    sd.dwWidth = sd.dwHeight = 64;
+    sd.dwMipMapCount = 2;
+    SetFormat(&sd.ddpfPixelFormat, 32);
+    IDirectDrawSurface7 *top = nullptr, *small = nullptr;
+    HRESULT hr = dd->CreateSurface(&sd, &top, nullptr);
+    DDSCAPS2 caps = {};
+    caps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_MIPMAP;
+    if (SUCCEEDED(hr)) hr = top->GetAttachedSurface(&caps, &small);
+    IDirect3DDevice7* dev = SUCCEEDED(hr) ? Device(d3d, rt, 64) : nullptr;
+    DWORD seen[2] = {0xBAD, 0xBAD};
+    if (dev) {
+        auto fill = [](IDirectDrawSurface7* s, DWORD color) {
+            DDBLTFX fx = {};
+            fx.dwSize = sizeof(fx);
+            fx.dwFillColor = color;
+            s->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        };
+        struct Textured {
+            float x, y, z, rhw;
+            DWORD color;
+            float u, v;
+        };
+        const Textured v[4] = {{0, 0, 0.5f, 1, 0xFFFFFFFF, 0, 0}, {32, 0, 0.5f, 1, 0xFFFFFFFF, 1, 0},
+                               {0, 32, 0.5f, 1, 0xFFFFFFFF, 0, 1}, {32, 32, 0.5f, 1, 0xFFFFFFFF, 1, 1}};
+        fill(top, 0x000000FF);
+        dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+        dev->SetTexture(0, top);
+        dev->SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTFP_POINT);
+        for (int k = 0; k < 2; k++) {
+            fill(small, k ? 0x0000FF00 : 0x00FF0000);
+            dev->BeginScene();
+            dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1, const_cast<Textured*>(v), 4, 0);
+            dev->EndScene();
+            seen[k] = Pixel(rt, 16, 16);
+        }
+        dev->SetTexture(0, nullptr);
+        dev->Release();
+    }
+    CHECK(seen[0] == 0xFF0000 && seen[1] == 0x00FF00,
+          "a texture's second level drawn (0x%08lx): 0x%06lx (red), written again alone 0x%06lx (green)", hr, seen[0], seen[1]);
+    if (small) small->Release();
+    if (top) top->Release();
 }
 
 void VertexBuffer(IDirectDraw* dd1) {
@@ -502,6 +554,7 @@ int main() {
         Constants(d3d, rt);
         Fog(d3d, rt);
         LargeZ(dd, d3d);
+        SmallerLevel(dd, d3d, rt);
         ClippedAway(dd);
     }
     if (rt) rt->Release();

@@ -59,8 +59,7 @@ IDirect3DSurface9* Presenter::ApplyGammaGpu(IDirect3DDevice9* d, IDirect3DSurfac
         DD2D9_LOG("gamma: no pixel shader (the CPU applies the ramp, Direct3D frames read back for it)");
         return nullptr;
     }
-    if (!gammaLutTex_ && FAILED(d->CreateTexture(256, 1, 1, 0, D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &gammaLutTex_, nullptr))) {
-        gammaLutTex_ = nullptr;
+    if (!gammaLutTex_.tex && FAILED(MakeKept(dd_->GetGpu(), d, 256, 1, 1, false, D3DFMT_X8R8G8B8, &gammaLutTex_))) {
         gammaLutFailed_ = true;
         DD2D9_LOG("gamma: no ramp texture (the CPU applies the ramp, Direct3D frames read back for it)");
         return nullptr;
@@ -69,12 +68,12 @@ IDirect3DSurface9* Presenter::ApplyGammaGpu(IDirect3DDevice9* d, IDirect3DSurfac
     EnterCriticalSection(&gammaLock_);
     if (gammaTexVersion_ != gammaVersion_) {
         D3DLOCKED_RECT lr;
-        if (SUCCEEDED(gammaLutTex_->LockRect(0, &lr, nullptr, 0))) {
+        if (SUCCEEDED(gammaLutTex_.Written()->LockRect(0, &lr, nullptr, 0))) {
             auto* t = static_cast<uint32_t*>(lr.pBits);
             for (int i = 0; i < 256; i++)
                 t[i] = 0xFF000000u | (uint32_t(gammaLut_[0][i]) << 16) | (uint32_t(gammaLut_[1][i]) << 8) | gammaLut_[2][i];
-            gammaLutTex_->UnlockRect(0);
-            gammaTexVersion_ = gammaVersion_;
+            gammaLutTex_.Written()->UnlockRect(0);
+            if (gammaLutTex_.Send(d)) gammaTexVersion_ = gammaVersion_;
         }
     }
     LeaveCriticalSection(&gammaLock_);
@@ -82,7 +81,7 @@ IDirect3DSurface9* Presenter::ApplyGammaGpu(IDirect3DDevice9* d, IDirect3DSurfac
     QuadPass pass(gpu, d, gammaPs_);
     pass.Target(gammaCopy_.out);
     pass.Texture(0, gammaCopy_.src);
-    pass.Texture(1, gammaLutTex_);
+    pass.Texture(1, gammaLutTex_.tex);
     const bool drawn = pass.Draw(RECT{0, 0, r.right - r.left, r.bottom - r.top}, 0, 0, 1, 1);
     gpu.CloseScene();
     return drawn ? gammaCopy_.out : nullptr;
@@ -291,19 +290,16 @@ IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Buffer* 
         DD2D9_LOG("presenter: no pixel shader for 8-bit conversion (converting on the CPU instead)");
         return nullptr;
     }
-    if (!palLutTex_ && FAILED(d->CreateTexture(256, 1, 1, 0, D3DFMT_X8R8G8B8, D3DPOOL_MANAGED, &palLutTex_, nullptr))) {
-        palLutTex_ = nullptr;
+    if (!palLutTex_.tex && FAILED(MakeKept(dd_->GetGpu(), d, 256, 1, 1, false, D3DFMT_X8R8G8B8, &palLutTex_))) {
         pal8Failed_ = true;
         return nullptr;
     }
-    if (!palIdxTex_ || palIdxW_ != w || palIdxH_ != h) {
-        if (palIdxTex_) palIdxTex_->Release();
-        palIdxTex_ = nullptr;
+    if (!palIdxTex_.tex || palIdxW_ != w || palIdxH_ != h) {
+        palIdxTex_.Release();
         palIdxW_ = palIdxH_ = 0;
         palIdxBuf_ = nullptr;
         palIdxSerial_ = 0;
-        if (FAILED(d->CreateTexture(w, h, 1, 0, D3DFMT_L8, D3DPOOL_MANAGED, &palIdxTex_, nullptr))) {
-            palIdxTex_ = nullptr;
+        if (FAILED(MakeKept(dd_->GetGpu(), d, w, h, 1, false, D3DFMT_L8, &palIdxTex_))) {
             pal8Fail_.Set(w, h);
             return nullptr;
         }
@@ -321,24 +317,26 @@ IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Buffer* 
         const RECT dst = {up.left - src.left, up.top - src.top, up.right - src.left, up.bottom - src.top};
         if (!IsRectEmpty(&dst)) {
             D3DLOCKED_RECT lr;
-            if (FAILED(palIdxTex_->LockRect(0, &lr, (fullUpload || newBuf) ? nullptr : &dst, 0))) return nullptr;
+            if (FAILED(palIdxTex_.Written()->LockRect(0, &lr, (fullUpload || newBuf) ? nullptr : &dst, 0))) return nullptr;
             const LONG cw = up.right - up.left, ch = up.bottom - up.top;
             const uint8_t* const from = raw + size_t(up.top - src.top) * rawPitch + size_t(up.left - src.left);
             for (LONG y = 0; y < ch; y++)
                 memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, from + size_t(y) * rawPitch, size_t(cw));
-            palIdxTex_->UnlockRect(0);
+            palIdxTex_.Written()->UnlockRect(0);
+            if (!palIdxTex_.Send(d)) return nullptr;
         }
         palIdxBuf_ = bufId;
         palIdxSerial_ = serial;
     }
     if (!palLutValid_ || palLutGammaVer_ != gammaVersion || memcmp(palLutShown_, pal, sizeof(pal)) != 0) {
         D3DLOCKED_RECT lr;
-        if (FAILED(palLutTex_->LockRect(0, &lr, nullptr, 0))) return nullptr;
+        if (FAILED(palLutTex_.Written()->LockRect(0, &lr, nullptr, 0))) return nullptr;
         auto* t = static_cast<uint32_t*>(lr.pBits);
         for (int i = 0; i < 256; i++)
             t[i] = 0xFF000000u | (uint32_t(gamma[0][pal[i].peRed]) << 16) |
                    (uint32_t(gamma[1][pal[i].peGreen]) << 8) | gamma[2][pal[i].peBlue];
-        palLutTex_->UnlockRect(0);
+        palLutTex_.Written()->UnlockRect(0);
+        if (!palLutTex_.Send(d)) return nullptr;
         memcpy(palLutShown_, pal, sizeof(pal));
         palLutGammaVer_ = gammaVersion;
         palLutValid_ = true;
@@ -347,8 +345,8 @@ IDirect3DSurface9* Presenter::PresentPal8Gpu(IDirect3DDevice9* d, const Buffer* 
     const bool wasDrew = gpu.DrewSincePresent();
     QuadPass pass(gpu, d, pal8Ps_);
     pass.Target(convOut_);
-    pass.Texture(0, palIdxTex_, D3DTEXF_POINT);
-    pass.Texture(1, palLutTex_, D3DTEXF_POINT);
+    pass.Texture(0, palIdxTex_.tex, D3DTEXF_POINT);
+    pass.Texture(1, palLutTex_.tex, D3DTEXF_POINT);
     const bool drawn = pass.Draw(RECT{0, 0, LONG(w), LONG(h)}, 0, 0, 1, 1);
     gpu.CloseScene();
     gpu.RestoreDrew(wasDrew);

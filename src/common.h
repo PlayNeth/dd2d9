@@ -47,6 +47,7 @@ struct Config {
     int filter = 2;                // 0 point, 1 linear, 2 sharp (integer point prescale, then linear; default)
     int vsync = kVSyncAuto;        // auto: Flip() follows the game's flags (DDFLIP_NOVSYNC); on / off: forced
     int d3d = kD3DAuto;            // dd2d9's Direct3D (3-7): auto / on = offered, off = none (2D only)
+    bool d3d9Ex = true;            // d3d9ex=on: a Direct3D 9Ex device, not lost at Alt+Tab or a mode change (gpu.cpp)
     bool systemD3D9 = true;        // present through Windows' own d3d9.dll, not one in the game folder (DXVK)
     bool dpiAware = true;          // dpiaware=on: the process handles the display's scaling, window mode scaled (shared/dpi.cpp)
     int gdiFullscreen = kMinimizeAuto;  // gdifullscreen=: a GDI game's display switch shown by dd2d9 (gdiscreen.cpp): auto (when the loader loaded dd2d9), on, off

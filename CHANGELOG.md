@@ -3,6 +3,37 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.4.0
+- **dd2d9 draws through a Direct3D 9Ex device** (`d3d9ex=on`, the default). Windows takes a
+  Direct3D 9 device away at Alt+Tab and at a change of the display mode, and dd2d9 then had to
+  reset it, on the one thread allowed to, and upload everything again. A 9Ex one stays. Hung or
+  removed (the driver restarted or updated), it is made anew by whichever thread finds it so.
+  Where there is no 9Ex, or it makes no device, dd2d9 goes on with Direct3D 9; `d3d9ex=off`
+  uses that always. DirectDraw's own lost surfaces are as before: games expect them.
+  - 9Ex has no managed textures. The ones dd2d9 writes from the CPU are there a copy in system
+    memory and one in video memory, brought up to date by Direct3D (`src/gpukept.h`): what a
+    managed texture does itself.
+  - The log says `D3D9Ex device created`, and when `Present` answers that the display mode
+    changed or the window is covered.
+  - `dfshim.dll` offers 9Ex too, and hangs its devices; `tools/runtests.sh` has the `dx9-` runs for `d3d9ex=off`.
+- **Alt+Tab minimizes the game before the desktop's display mode is restored,** not after it as
+  `ddraw.dll` does. Restoring it can take a quarter of a second and more, and a game that takes
+  the foreground back while its window isn't minimized did so meanwhile: Need for Speed III at
+  800x600 came back in front half a second after each Alt+Tab. The log also says when a game's
+  window is restored in the background, and whether its own thread did it.
+- **A game whose splash window is in front as it takes exclusive mode stays in fullscreen.** Windows
+  sends `WM_ACTIVATEAPP` before it changes the foreground window, which was still Nerf
+  ArenaBlast's splash window: dd2d9 took that for a dialog of the game's in front, told the game it
+  was in the background and minimized it, and the game went on in its software window, behind the
+  others. As with `ddraw.dll`, an activation counts for nothing until `SetCooperativeLevel` has
+  the window in the foreground (`ddtest audit`, M).
+- **No device could be made: tried again from the start.** While a graphics driver restarts no kind
+  of device can be made, and the next try, two seconds later, used the same Direct3D 9 object,
+  which doesn't see an adapter that went away come back. It is a new one now, 9Ex first.
+- **A texture's smaller mipmap level written alone is shown.** Direct3D 9 only notices writing to
+  a texture's first level by itself, so the change stayed on the CPU until the first level was
+  written too (`statetest`).
+
 ## 2.3.2
 - **Direct3D fixes**, each shown by a new check in `statetest`, `ddtest texops` or `di8mouse`:
   - The lights a game left on in one device lit the next one's scene too.

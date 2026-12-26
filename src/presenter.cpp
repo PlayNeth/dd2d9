@@ -232,16 +232,14 @@ void Presenter::ReleaseGpuResources() {
     ReleasePaletteFrame(palFrame_);
     if (staging_) staging_->Release();
     staging_ = nullptr;
-    if (palIdxTex_) palIdxTex_->Release();
-    if (palLutTex_) palLutTex_->Release();
+    palIdxTex_.Release();
+    palLutTex_.Release();
     if (pal8Ps_) pal8Ps_->Release();
     if (convOut_) convOut_->Release();
     for (int s = 0; s < kStaging16; s++) {
         if (staging16_[s]) staging16_[s]->Release();
         staging16_[s] = nullptr;
     }
-    palIdxTex_ = nullptr;
-    palLutTex_ = nullptr;
     pal8Ps_ = nullptr;
     convOut_ = nullptr;
     st16Cur_ = 0;
@@ -256,9 +254,8 @@ void Presenter::ReleaseGpuResources() {
     conv16Support_[0] = conv16Support_[1] = -1;
     pal8Failed_ = false;
     gammaCopy_.Release();
-    if (gammaLutTex_) gammaLutTex_->Release();
+    gammaLutTex_.Release();
     if (gammaPs_) gammaPs_->Release();
-    gammaLutTex_ = nullptr;
     gammaPs_ = nullptr;
     gammaTexVersion_ = 0;
     colorCopy_.Release();

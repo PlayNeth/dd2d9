@@ -45,21 +45,38 @@ namespace {
 struct Counts {
     LONG devicesMade, resets, resetsRefused, resetsFailed, waitMs;
 };
-void(WINAPI* g_lose)(int);
+void(WINAPI* g_shimLose)(int);
+bool g_ex;  // d3d9ex=on: the shim's losses are devices hung, and what they ask for is a new one
+void Lose(int stage) {
+    // (A 9Ex device is hung from the first on: at the second it is, or will be, made anew.)
+    static int last;
+    const bool done = g_ex && stage == 2 && last == 1;
+    last = stage;
+    if (done) return;
+    g_shimLose(stage);
+}
 void(WINAPI* g_counts)(void*);
 
 bool Shim() {
     const HMODULE m = GetModuleHandleA("d3d9.dll");
     if (!m) return false;
-    g_lose = reinterpret_cast<void(WINAPI*)(int)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimLose")));
+    g_shimLose = reinterpret_cast<void(WINAPI*)(int)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimLose")));
     g_counts = reinterpret_cast<void(WINAPI*)(void*)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimCounts")));
-    return g_lose && g_counts;
+    char ex[8];
+    GetPrivateProfileStringA("dd2d9", "d3d9ex", "on", ex, sizeof(ex), ".\\dd2d9.ini");
+    g_ex = !strcmp(ex, "on");
+    return g_shimLose && g_counts;
 }
 
 Counts Count() {
     Counts c = {};
     g_counts(&c);
     return c;
+}
+
+// A lost device came back once, as it should: reset, or a 9Ex one made anew.
+bool BackOnce(const Counts& c) {
+    return c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets == (g_ex ? 0 : 1) && c.devicesMade == (g_ex ? 1 : 0);
 }
 
 HWND MakeWindow() {
@@ -206,6 +223,15 @@ int FramesUntilGood(Game& g, int most, DWORD* ms) {
     return -1;
 }
 
+// A 9Ex device goes on drawing here while it hangs (only its Present says so): frames until
+// the new one is made.
+void AwaitNewDevice(Game& g) {
+    for (int i = 0; g_ex && i < 240 && !Count().devicesMade; i++) {
+        Pump();
+        g.Frame(0x00202020, kColors[i % 6]);
+    }
+}
+
 // The device lost for 5 frames, then ready for its reset: frames until the picture is right
 // again, and what Direct3D 9 was asked for meanwhile.
 struct Loss {
@@ -215,13 +241,14 @@ struct Loss {
 };
 Loss LoseAndRecover(Game& g) {
     Loss r = {};
-    g_lose(0);
-    g_lose(1);
+    Lose(0);
+    Lose(1);
     for (int i = 0; i < 5; i++) {
         Pump();
         g.Frame(0x00202020, kColors[i % 6]);
     }
-    g_lose(2);
+    Lose(2);
+    AwaitNewDevice(g);
     r.frames = FramesUntilGood(g, 240, &r.ms);
     r.c = Count();
     return r;
@@ -234,8 +261,8 @@ HANDLE g_setupDone, g_setupGo, g_setupQuit;
 HRESULT g_setupResult;
 bool g_setup3d;
 void LoseBeforeSurfaces() {
-    g_lose(0);
-    g_lose(2);
+    Lose(0);
+    Lose(2);
 }
 // The setup thread: DirectDraw and the device made, then parked; woken, it changes the mode
 // (the device lost by it, as on Windows) and makes everything again.
@@ -271,9 +298,9 @@ int RunLoss() {
             // (this one or dd2d9's presenter) resets it; nobody is refused and no device is made.
             for (int n = 1; n <= 2; n++) {
                 const Loss l = LoseAndRecover(g);
-                CHECK(l.frames > 0 && l.c.resetsRefused == 0 && l.c.resetsFailed == 0 && l.c.resets == 1 && l.c.devicesMade == 0,
+                CHECK(l.frames > 0 && BackOnce(l.c),
                       "a game on one thread, loss %d: the picture back after %d frames (%lu ms); %ld reset(s), %ld refused on "
-                      "another thread, %ld failed, %ld device(s) made anew (1 reset, nothing else)",
+                      "another thread, %ld failed, %ld device(s) made anew (1 reset, nothing else; 9Ex: 1 made anew)",
                       n, l.frames, l.ms, l.c.resets, l.c.resetsRefused, l.c.resetsFailed, l.c.devicesMade);
                 for (int i = 0; i < 20; i++) g.Frame(0x00202020, kColors[i % 6]);
             }
@@ -295,9 +322,10 @@ int RunLoss() {
     if (SUCCEEDED(g_setupResult)) {
         // Lost at once, before a frame is drawn (a mode change's loss comes that soon): the
         // thread that made the device isn't one that draws, so nobody waits for it.
-        g_lose(0);
-        g_lose(2);
+        Lose(0);
+        Lose(2);
         DWORD ms = 0;
+        AwaitNewDevice(g_setup);
         int frames = FramesUntilGood(g_setup, 240, &ms);
         Counts c = Count();
         CHECK(frames > 0 && c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets + c.devicesMade == 1 && c.waitMs >= 0 && c.waitMs < 150,
@@ -308,9 +336,9 @@ int RunLoss() {
         for (int i = 0; i < 20; i++) g_setup.Frame(0x00202020, kColors[i % 6]);
         // Lost again while both threads live: reset by the thread that has it now.
         Loss l = LoseAndRecover(g_setup);
-        CHECK(l.frames > 0 && l.c.resetsRefused == 0 && l.c.resetsFailed == 0 && l.c.resets == 1 && l.c.devicesMade == 0,
+        CHECK(l.frames > 0 && BackOnce(l.c),
               "set up on a thread that never draws, lost later: the picture after %d frames (%lu ms); %ld reset(s), %ld refused, %ld "
-              "failed, %ld device(s) made anew (1 reset, nothing else)",
+              "failed, %ld device(s) made anew (1 reset, nothing else; 9Ex: 1 made anew)",
               l.frames, l.ms, l.c.resets, l.c.resetsRefused, l.c.resetsFailed, l.c.devicesMade);
         for (int i = 0; i < 20; i++) g_setup.Frame(0x00202020, kColors[i % 6]);
         // The setup thread changes the resolution, this one waiting (the game's options
@@ -318,11 +346,12 @@ int RunLoss() {
         // it so as it makes its surfaces, leaves the reset to the thread that has it.
         SetEvent(g_setupGo);
         while (MsgWaitForMultipleObjects(1, &g_setupDone, FALSE, 20000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) Pump();
+        if (SUCCEEDED(g_setupResult)) AwaitNewDevice(g_setup);
         frames = SUCCEEDED(g_setupResult) ? FramesUntilGood(g_setup, 240, &ms) : -1;
         c = Count();
-        CHECK(SUCCEEDED(g_setupResult) && frames > 0 && c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets == 1 && c.devicesMade == 0,
+        CHECK(SUCCEEDED(g_setupResult) && frames > 0 && BackOnce(c),
               "the setup thread changes the mode to 800x600 (0x%08lx): the picture after %d frames (%lu ms); %ld reset(s), %ld "
-              "refused, %ld failed, %ld device(s) made anew (1 reset, nothing else)",
+              "refused, %ld failed, %ld device(s) made anew (1 reset, nothing else; 9Ex: 1 made anew)",
               g_setupResult, frames, ms, c.resets, c.resetsRefused, c.resetsFailed, c.devicesMade);
     }
     SetEvent(g_setupQuit);
@@ -331,7 +360,8 @@ int RunLoss() {
     g_setup.Close();
     DestroyWindow(hwnd);
 
-    // A game that only blits and flips: the device is the presenter's alone.
+    // A game that only blits and flips: the device is the presenter's to reset, or (its thread was
+    // the first to want one, for the flip chain's buffers) the game's, and made anew.
     hwnd = MakeWindow();
     {
         Game g;
@@ -341,10 +371,10 @@ int RunLoss() {
         CHECK(first > 0, "a game that only blits: opened (0x%08lx), its square read back at frame %d", hr, first);
         if (first > 0) {
             for (int i = 0; i < 20; i++) g.Frame(0x00202020, kColors[i % 6]);
-            g_lose(0);
-            g_lose(1);
+            Lose(0);
+            Lose(1);
             for (int i = 0; i < 5; i++) g.Frame(0x00202020, kColors[i % 6]);
-            g_lose(2);
+            Lose(2);
             // (The blits never ask for the device: frames go on until the presenter has reset it.)
             Counts c = {};
             int frames = 0;
@@ -355,9 +385,9 @@ int RunLoss() {
             }
             for (int i = 0; i < 10; i++) g.Frame(0x00202020, kColors[i % 6]);
             c = Count();
-            CHECK(c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets == 1 && c.devicesMade == 0,
+            CHECK(c.resetsRefused == 0 && c.resetsFailed == 0 && c.resets + c.devicesMade == 1 && !(g_ex && c.resets),
                   "a game that only blits, its device lost: after %d frames %ld reset(s), %ld refused, %ld failed, %ld device(s) "
-                  "made anew (1 reset, nothing else)",
+                  "made anew (one of the two, once; 9Ex: made anew)",
                   frames, c.resets, c.resetsRefused, c.resetsFailed, c.devicesMade);
         }
         g.Close();
@@ -456,7 +486,7 @@ void Threads(int losses) {
         DWORD id;
         threads[i] = CreateThread(nullptr, 0, WorkerThread, &workers[i], 0, &id);
     }
-    if (losses) g_lose(0);
+    if (losses) Lose(0);
     // This thread draws and flips for 3 seconds, the sprites' surface blitted into the frame
     // too; the last 30 frames must each show their triangle.
     const DWORD start = GetTickCount();
@@ -466,9 +496,9 @@ void Threads(int losses) {
         Pump();
         const DWORD at = GetTickCount() - start;
         if (lost < losses && at > DWORD(700 + lost * 900)) {
-            g_lose(1);
+            Lose(1);
             for (int i = 0; i < 3; i++) g.Frame(0x00202020, kColors[i % 6]);
-            g_lose(2);
+            Lose(2);
             lost++;
         }
         RECT src = {0, 0, 256, 64};
@@ -833,7 +863,7 @@ void Threads3d(int how, int losses) {
     }
     const DWORD start = GetTickCount(), length = losses ? 3600 : 2500;
     g_countFrom = losses ? start + 2500 : 0;
-    if (losses) g_lose(0);
+    if (losses) Lose(0);
     Tally mine = {};
     IDirectDrawSurface7* texture = nullptr;
     int lost = 0, frames = 0;
@@ -841,9 +871,9 @@ void Threads3d(int how, int losses) {
     while (GetTickCount() - start < length && !hung) {
         Pump();
         if (lost < losses && GetTickCount() - start > DWORD(700 + lost * 900)) {
-            g_lose(1);
+            Lose(1);
             for (int i = 0; i < 3; i++) g.Frame(0x00202020, kColors[i % 6]);
-            g_lose(2);
+            Lose(2);
             lost++;
         }
         if (g.front->IsLost() == DDERR_SURFACELOST) g.dd->RestoreAllSurfaces();

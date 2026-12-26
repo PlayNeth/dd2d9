@@ -12,7 +12,8 @@
 // D3DRS_CLIPPING says, as DXVK does on most Vulkan drivers (Wine's own Direct3D, and DXVK on
 // Mesa's lavapipe, clamp it): a draw of transformed vertices (POSITIONT) with a depth outside
 // that range isn't drawn at all here, a cruder cut than the GPU's that no check can miss.
-// dfshim.txt says how many; "fifo", presents that queue for the refresh (60 a second, one
+// dfshim.txt says how many; "noex", a 9Ex that makes no device (d3d9ex=on goes on with Direct3D
+// 9); "fifo", presents that queue for the refresh (60 a second, one
 // waiting its turn at most) whatever the interval asked for, as DXVK's do on a display whose
 // Vulkan driver has no immediate mode.
 //
@@ -20,7 +21,9 @@
 // DfshimLose(1) makes every device lost (TestCooperativeLevel and Present answer
 // D3DERR_DEVICELOST), DfshimLose(2) makes them ready for a reset (D3DERR_DEVICENOTRESET)
 // until Reset, and Reset is refused with D3DERR_INVALIDCALL on any thread but the one that
-// made the device, as Windows refuses it. DfshimCounts gives what happened since the last
+// made the device, as Windows refuses it. A 9Ex device (d3d9ex=on) isn't lost so on Windows:
+// either call has it hung (Present answers D3DERR_DEVICEHUNG, the rest goes on) until it is
+// made anew. DfshimCounts gives what happened since the last
 // DfshimLose(0): tests/losstest.cpp.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -38,17 +41,19 @@ constexpr D3DFORMAT kResz = D3DFORMAT(MAKEFOURCC('R', 'E', 'S', 'Z'));
 constexpr D3DFORMAT kDf24 = D3DFORMAT(MAKEFOURCC('D', 'F', '2', '4'));
 constexpr D3DFORMAT kDf16 = D3DFORMAT(MAKEFOURCC('D', 'F', '1', '6'));
 // The methods' places in the vtables: IDirect3D9's CheckDeviceFormat and CreateDevice,
-// IDirect3DDevice9's CreateTexture.
-constexpr int kCheckDeviceFormat = 10, kGetDeviceCaps = 14, kCreateDevice = 16, kCreateTexture = 23;
+// IDirect3D9Ex's CreateDeviceEx, IDirect3DDevice9's CreateTexture.
+constexpr int kCheckDeviceFormat = 10, kGetDeviceCaps = 14, kCreateDevice = 16, kCreateDeviceEx = 20, kCreateTexture = 23;
 constexpr int kDeviceGetDeviceCaps = 7, kCreatePixelShader = 106;
 constexpr int kDrawPrimitiveUP = 83, kDrawIndexedPrimitiveUP = 84, kSetVertexDeclaration = 87;
 constexpr int kRelease = 2, kTestCooperativeLevel = 3, kCreateAdditionalSwapChain = 13, kReset = 16, kPresent = 17;
 constexpr int kSwapChainPresent = 3;
-bool g_noDepth, g_noShaders, g_clip, g_fifo;  // DFSHIM
+bool g_noDepth, g_noShaders, g_clip, g_fifo, g_noEx;  // DFSHIM
 
 using CheckFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, D3DFORMAT, DWORD, D3DRESOURCETYPE, D3DFORMAT);
 using CreateDeviceFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*,
                                         IDirect3DDevice9**);
+using CreateDeviceExFn = HRESULT(WINAPI*)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*,
+                                          IDirect3DDevice9Ex**);
 using CreateTextureFn = HRESULT(WINAPI*)(IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL,
                                          IDirect3DTexture9**, HANDLE*);
 using CapsFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, D3DCAPS9*);
@@ -56,6 +61,7 @@ using DeviceCapsFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DCAPS9*);
 using CreateShaderFn = HRESULT(WINAPI*)(IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
 CheckFn g_check;
 CreateDeviceFn g_createDevice;
+CreateDeviceExFn g_createDeviceEx;
 CreateTextureFn g_createTexture;
 CapsFn g_caps;
 DeviceCapsFn g_deviceCaps;
@@ -110,6 +116,7 @@ struct Device {
     IDirect3DDevice9* dev;
     DWORD thread;
     int state;
+    bool ex;
 };
 CRITICAL_SECTION g_cs;
 Device g_devices[8];
@@ -151,7 +158,19 @@ int StateOf(IDirect3DDevice9* d) {
     return state;
 }
 
+bool IsEx(IDirect3DDevice9* d) {
+    EnterCriticalSection(&g_cs);
+    const Device* e = Find(d);
+    const bool ex = e && e->ex;
+    LeaveCriticalSection(&g_cs);
+    return ex;
+}
+
+// What Present answers on this device (S_OK: Direct3D 9's own answer).
+HRESULT Presents(IDirect3DDevice9* d) { return !StateOf(d) ? S_OK : IsEx(d) ? D3DERR_DEVICEHUNG : D3DERR_DEVICELOST; }
+
 HRESULT WINAPI TestCooperativeLevel(IDirect3DDevice9* d) {
+    if (IsEx(d)) return g_test(d);
     const int state = StateOf(d);
     return state == 1 ? D3DERR_DEVICELOST : state == 2 ? D3DERR_DEVICENOTRESET : g_test(d);
 }
@@ -202,18 +221,19 @@ void Queue() {
 
 HRESULT WINAPI Present(IDirect3DDevice9* d, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty) {
     Queue();
-    return StateOf(d) ? D3DERR_DEVICELOST : g_present(d, src, dst, h, dirty);
+    const HRESULT hr = Presents(d);
+    return FAILED(hr) ? hr : g_present(d, src, dst, h, dirty);
 }
 
 HRESULT WINAPI SwapPresent(IDirect3DSwapChain9* s, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty, DWORD flags) {
     Queue();
     IDirect3DDevice9* d = nullptr;
-    int state = 0;
+    HRESULT hr = S_OK;
     if (SUCCEEDED(s->GetDevice(&d)) && d) {
-        state = StateOf(d);
+        hr = Presents(d);
         g_release(d);
     }
-    return state ? D3DERR_DEVICELOST : g_swapPresent(s, src, dst, h, dirty, flags);
+    return FAILED(hr) ? hr : g_swapPresent(s, src, dst, h, dirty, flags);
 }
 
 ULONG WINAPI DeviceRelease(IUnknown* d) {
@@ -295,13 +315,9 @@ HRESULT WINAPI CreateSwapChain(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp, I
     return hr;
 }
 
-HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
-                            D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
-    EnterCriticalSection(&g_cs);
-    Waited();
-    LeaveCriticalSection(&g_cs);
-    const HRESULT hr = g_createDevice(d, adapter, type, focus, flags, pp, out);
-    if (SUCCEEDED(hr)) {
+// A device made: `made` its creation's result.
+HRESULT NoteDevice(HRESULT made, IDirect3DDevice9** out, bool ex) {
+    if (SUCCEEDED(made)) {
         Patch(*out, kTestCooperativeLevel, &TestCooperativeLevel, &g_test);
         Patch(*out, kReset, &Reset, &g_reset);
         Patch(*out, kPresent, &Present, &g_present);
@@ -311,7 +327,7 @@ HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND f
         g_counts.devicesMade++;
         for (Device& e : g_devices)
             if (!e.dev) {
-                e = Device{*out, GetCurrentThreadId(), 0};
+                e = Device{*out, GetCurrentThreadId(), 0, ex};
                 break;
             }
         LeaveCriticalSection(&g_cs);
@@ -326,7 +342,26 @@ HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND f
             Patch(*out, kCreatePixelShader, &CreatePixelShader, &g_createShader);
         }
     }
-    return hr;
+    return made;
+}
+
+void Making() {
+    EnterCriticalSection(&g_cs);
+    Waited();
+    LeaveCriticalSection(&g_cs);
+}
+
+HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
+                            D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
+    Making();
+    return NoteDevice(g_createDevice(d, adapter, type, focus, flags, pp, out), out, false);
+}
+
+HRESULT WINAPI CreateDeviceEx(IDirect3D9Ex* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
+                              D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** out) {
+    if (g_noEx) return D3DERR_NOTAVAILABLE;
+    Making();
+    return NoteDevice(g_createDeviceEx(d, adapter, type, focus, flags, pp, mode, out), reinterpret_cast<IDirect3DDevice9**>(out), true);
 }
 }  // namespace
 
@@ -342,14 +377,15 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
         g_noShaders = strstr(mode, "nops") != nullptr;
         g_clip = strstr(mode, "clip") != nullptr;
         g_fifo = strstr(mode, "fifo") != nullptr;
+        g_noEx = strstr(mode, "noex") != nullptr;
         // (Said at once that it is in use: the line at the end isn't written by a process
         // that ends inside another DLL's detach before this one's turn, as some do under
         // Wine with the game's threads on several processors.)
         char path[MAX_PATH + 16];
         snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);
         if (FILE* f = fopen(path, "a")) {
-            fprintf(f, "dfshim.dll loaded%s%s%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "",
-                    g_clip ? " (clip)" : "", g_fifo ? " (fifo)" : "");
+            fprintf(f, "dfshim.dll loaded%s%s%s%s%s\n", g_noDepth ? " (nodepth)" : "", g_noShaders ? " (nops)" : "",
+                    g_clip ? " (clip)" : "", g_fifo ? " (fifo)" : "", g_noEx ? " (noex)" : "");
             fclose(f);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
@@ -399,31 +435,47 @@ extern "C" __declspec(dllexport) void WINAPI DfshimCounts(void* out) {
     LeaveCriticalSection(&g_cs);
 }
 
-// (d3d9.h declares it without dllexport, which Clang warns of here: the same function, exported.)
+// The system's d3d9.dll's `name`; null where that is this one, or has none.
+static FARPROC System(const char* name) {
+    static const HMODULE sys = [] {
+        char path[MAX_PATH + 16];
+        const UINT n = GetSystemDirectoryA(path, MAX_PATH);
+        if (!n || n >= MAX_PATH) return HMODULE(nullptr);
+        strcat(path, "\\d3d9.dll");
+        HMODULE self = nullptr;
+        const HMODULE m = LoadLibraryA(path);
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&System), &self);
+        return m != self ? m : HMODULE(nullptr);
+    }();
+    return sys ? GetProcAddress(sys, name) : nullptr;
+}
+
+static void PatchObject(IDirect3D9* d) {
+    Patch(d, kCheckDeviceFormat, &CheckDeviceFormat, &g_check);
+    Patch(d, kCreateDevice, &CreateDevice, &g_createDevice);
+    if (g_noShaders) Patch(d, kGetDeviceCaps, &GetDeviceCaps, &g_caps);
+}
+
+// (d3d9.h declares them without dllexport, which Clang warns of here: the same functions, exported.)
 #ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdll-attribute-on-redeclaration"
 #endif
 extern "C" __declspec(dllexport) IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
-    using Create = IDirect3D9*(WINAPI*)(UINT);
-    static Create create = [] {
-        char path[MAX_PATH + 16];
-        const UINT n = GetSystemDirectoryA(path, MAX_PATH);
-        if (!n || n >= MAX_PATH) return Create(nullptr);
-        strcat(path, "\\d3d9.dll");
-        HMODULE self = nullptr, sys = LoadLibraryA(path);
-        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(&Direct3DCreate9), &self);
-        return sys && sys != self ? reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(sys, "Direct3DCreate9")))
-                                  : Create(nullptr);
-    }();
+    static const auto create = reinterpret_cast<decltype(&Direct3DCreate9)>(reinterpret_cast<void*>(System("Direct3DCreate9")));
     IDirect3D9* d = create ? create(sdk) : nullptr;
-    if (d) {
-        Patch(d, kCheckDeviceFormat, &CheckDeviceFormat, &g_check);
-        Patch(d, kCreateDevice, &CreateDevice, &g_createDevice);
-        if (g_noShaders) Patch(d, kGetDeviceCaps, &GetDeviceCaps, &g_caps);
-    }
+    if (d) PatchObject(d);
     return d;
+}
+
+extern "C" __declspec(dllexport) HRESULT WINAPI Direct3DCreate9Ex(UINT sdk, IDirect3D9Ex** out) {
+    static const auto create = reinterpret_cast<decltype(&Direct3DCreate9Ex)>(reinterpret_cast<void*>(System("Direct3DCreate9Ex")));
+    const HRESULT hr = create ? create(sdk, out) : D3DERR_NOTAVAILABLE;
+    if (FAILED(hr)) return hr;
+    PatchObject(*out);
+    Patch(*out, kCreateDeviceEx, &CreateDeviceEx, &g_createDeviceEx);
+    return hr;
 }
 #ifdef __clang__
 #pragma clang diagnostic pop
