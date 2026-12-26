@@ -352,7 +352,6 @@ void BuildPaletteSearch(const PALETTEENTRY pal[256], int16_t rg[512], int16_t bz
 // _mm_madd_epi16, its blue's by another. A lane keeps the lowest of its entries (4n + lane)
 // at its smallest distance; the lanes' smallest then decides, the lowest entry on a tie.
 int16_t NearestPaletteEntry(const int16_t rg[512], const int16_t bz[512], int r, int g, int b) {
-#ifdef __SSE2__
     const __m128i crg = _mm_set1_epi32(r | g << 16), cb = _mm_set1_epi32(b), four = _mm_set1_epi32(4);
     __m128i best = _mm_set1_epi32(INT_MAX), bestAt = _mm_setzero_si128(), at = _mm_setr_epi32(0, 1, 2, 3);
     for (int i = 0; i < 512; i += 8) {
@@ -371,15 +370,6 @@ int16_t NearestPaletteEntry(const int16_t rg[512], const int16_t bz[512], int r,
     for (int l = 1; l < 4; l++)
         if (dists[l] < dists[k] || (dists[l] == dists[k] && entries[l] < entries[k])) k = l;
     return int16_t(entries[k]);
-#else
-    int best = 0, bd = INT_MAX;
-    for (int i = 0; i < 256; i++) {
-        const int dr = r - rg[2 * i], dg = g - rg[2 * i + 1], db = b - bz[2 * i];
-        const int dd = dr * dr + dg * dg + db * db;
-        if (dd < bd) bd = dd, best = i;
-    }
-    return int16_t(best);
-#endif
 }
 
 }  // namespace dd2d9

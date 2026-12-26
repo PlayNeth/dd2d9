@@ -76,6 +76,9 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
     if ((!dstConv && db->fmt.CopyOnly()) || (!srcConv && sb->fmt.CopyOnly())) return DDERR_UNSUPPORTED;
     std::vector<RECT>& clips = g_clips;
     if (HRESULT hr = ClipsFor(this, dr, useClipper, &clips); FAILED(hr)) return hr;
+    if (clips.empty()) return DD_OK;
+    RECT drawn = {};  // what the clips cover: only that is encoded again
+    for (const RECT& c : clips) UnionRect(&drawn, &drawn, &c);
 
     const DWORD kPlain = DDBLT_WAIT | DDBLT_ASYNC | DDBLT_DONOTWAIT | DDBLT_ROP;
     const bool mirrorOnly = !(flags & DDBLT_DDFX) ||
@@ -193,10 +196,10 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
         for (RECT& c : clips) OffsetRect(&c, -td->w.left, -td->w.top);
     }
     if (ts) OffsetRect(&s, -ts->w.left, -ts->w.top);
-    if (!clips.empty()) DrawBlit(td ? &td->t : db, d, ts ? &ts->t : sb, s, p, clips);
+    DrawBlit(td ? &td->t : db, d, ts ? &ts->t : sb, s, p, clips);
     if (td) {
-        EncodeFourCC(td->w, db, dr);
-        CpuAccess(true, &dr);  // (a texture's GPU copy made again from it)
+        EncodeFourCC(td->w, db, drawn);
+        CpuAccess(true, &drawn);  // (a texture's GPU copy made again from it)
     }
     return DD_OK;
 }

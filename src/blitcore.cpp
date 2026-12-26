@@ -212,18 +212,24 @@ template <> struct Simd<uint8_t> {
     static constexpr int kAll = 0xFFFF;
     static __m128i Set(uint32_t v) { return _mm_set1_epi8(char(v)); }
     static __m128i Eq(__m128i a, __m128i b) { return _mm_cmpeq_epi8(a, b); }
+    static __m128i Low(__m128i v) { return _mm_unpacklo_epi8(v, v); }  // the first half, each twice
+    static __m128i High(__m128i v) { return _mm_unpackhi_epi8(v, v); }
     static int Mask(__m128i m) { return _mm_movemask_epi8(m); }
 };
 template <> struct Simd<uint16_t> {
     static constexpr int kAll = 0xFFFF;
     static __m128i Set(uint32_t v) { return _mm_set1_epi16(short(v)); }
     static __m128i Eq(__m128i a, __m128i b) { return _mm_cmpeq_epi16(a, b); }
+    static __m128i Low(__m128i v) { return _mm_unpacklo_epi16(v, v); }  // the first half, each twice
+    static __m128i High(__m128i v) { return _mm_unpackhi_epi16(v, v); }
     static int Mask(__m128i m) { return _mm_movemask_epi8(m); }
 };
 template <> struct Simd<uint32_t> {
     static constexpr int kAll = 0xF;
     static __m128i Set(uint32_t v) { return _mm_set1_epi32(int(v)); }
     static __m128i Eq(__m128i a, __m128i b) { return _mm_cmpeq_epi32(a, b); }
+    static __m128i Low(__m128i v) { return _mm_unpacklo_epi32(v, v); }  // the first half, each twice
+    static __m128i High(__m128i v) { return _mm_unpackhi_epi32(v, v); }
     static int Mask(__m128i m) { return _mm_movemask_ps(_mm_castsi128_ps(m)); }
 };
 
@@ -419,6 +425,9 @@ __attribute__((noinline)) static void StretchRows(const BlitJob& j, const int* _
         stores = (longest + kPer - 1) / kPer;
         while (safe < g_runs.size() && g_runs[safe].at + stores * kPer <= n) safe++;
     }
+    // Exactly twice the width, not mirrored: each source pixel twice in a row.
+    bool twice = !safe && xmap[n - 1] - xmap[0] == (n - 1) / 2;
+    for (int i = 0; i < n && twice; i++) twice = xmap[i] == xmap[0] + i / 2;
     const StretchRun* const runs = g_runs.data();
     const size_t runCount = safe ? g_runs.size() : 0;
     const int* const ymap = BuildYMap(j);
@@ -435,7 +444,13 @@ __attribute__((noinline)) static void StretchRows(const BlitJob& j, const int* _
         // (drow never overlaps the source: an overlapping blit's source is copied aside first.)
         const uint8_t* __restrict srow = j.src + sy * j.spitch;
         if (!safe) {
-            for (int i = 0; i < n; i++) StorePx<T>(drow + i * kSize, LoadPx<T>(srow + xmap[i] * kSize));
+            int i = 0;
+            for (; twice && i + 2 * kPer <= n; i += 2 * kPer) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(srow + xmap[i] * kSize));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + i * kSize), Simd<T>::Low(v));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(drow + i * kSize + 16), Simd<T>::High(v));
+            }
+            for (; i < n; i++) StorePx<T>(drow + i * kSize, LoadPx<T>(srow + xmap[i] * kSize));
             continue;
         }
         if (stores == 1) {

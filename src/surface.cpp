@@ -509,7 +509,7 @@ HRESULT Surface::GetPixelFormat(DDPIXELFORMAT* pf) {
 }
 
 // Built the way ddraw.dll builds it (FUN_73733184), not from the creation flags: no
-// alpha depth or refresh rate, overlay keys never (no overlay data here), no FVF (vertex
+// alpha depth or refresh rate, no FVF (vertex
 // buffers only; dwFVF shares its place with the pixel format).
 HRESULT Surface::GetSurfaceDesc(DDSURFACEDESC2* d) {
     *d = {};

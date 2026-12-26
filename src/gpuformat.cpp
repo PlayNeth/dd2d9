@@ -69,13 +69,11 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
         const DWORD used = b->fmt.r | b->fmt.g | b->fmt.b | b->fmt.a;
         if (bytes == 2 && used && used != 0xFFFF) {
             int x = 0;
-#ifdef __SSE2__
             const __m128i vused = _mm_set1_epi16(short(used));
             for (; x + 8 <= w; x += 8) {
                 const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 2));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 2), _mm_and_si128(v, vused));
             }
-#endif
             for (; x < w; x++) {
                 uint16_t v;
                 memcpy(&v, src + x * 2, 2);
@@ -85,13 +83,11 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
         } else if (bytes == 4 && used && used != 0xFFFFFFFF) {
             int x = 0;
             if (b->softDrawn || b->gpu2d) {
-#ifdef __SSE2__
                 const __m128i vused = _mm_set1_epi32(int(used));
                 for (; x + 4 <= w; x += 4) {
                     const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 4), _mm_and_si128(v, vused));
                 }
-#endif
                 for (; x < w; x++) {
                     uint32_t v;
                     memcpy(&v, src + x * 4, 4);
@@ -100,13 +96,11 @@ void RowFromGpu(Buffer* b, int y, const uint8_t* src, bool convert, PaletteMap* 
                 }
             } else {
                 const uint32_t setBits = ~used;
-#ifdef __SSE2__
                 const __m128i vset = _mm_set1_epi32(int(setBits));
                 for (; x + 4 <= w; x += 4) {
                     const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x * 4));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + x * 4), _mm_or_si128(v, vset));
                 }
-#endif
                 for (; x < w; x++) {
                     uint32_t v;
                     memcpy(&v, src + x * 4, 4);

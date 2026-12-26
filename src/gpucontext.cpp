@@ -35,6 +35,9 @@ bool GpuContext::Begin(bool* fresh) {
         p_->palEpoch = -1;  // (and its palettes, BindPalette)
         p_->fogOffSent = false;
         p_->fogWSet = -1;
+        p_->fogStandIn = false;
+        for (DWORD i = 0; i < p_->gpu.lightsTop; i++) p_->dev->LightEnable(i, FALSE);
+        p_->gpu.lightsTop = 0;
         *fresh = true;
     }
     return true;
@@ -145,6 +148,8 @@ void GpuContext::SetTransform(DWORD type, const float* m16) {
         p_->projDirty = p_->PixelShift() != 0.0f || p_->fold[0] != 1.0f || p_->fold[1] != 0.0f || p_->fold[2] != 1.0f ||
                         p_->fold[3] != 0.0f;
         SetWProj(m16);
+        p_->fogWSet = -1;  // (the stand-in, if there was one, is gone)
+        p_->fogStandIn = false;
     }
     if (p_->dev) p_->dev->SetTransform(D3DTRANSFORMSTATETYPE(type), reinterpret_cast<const D3DMATRIX*>(m16));
 }
@@ -212,7 +217,9 @@ void GpuContext::SetLight(DWORD i, const void* l) {
 }
 
 void GpuContext::LightEnable(DWORD i, bool on) {
-    if (p_->dev) p_->dev->LightEnable(i, on);
+    if (!p_->dev) return;
+    if (on) p_->gpu.lightsTop = std::max(p_->gpu.lightsTop, i + 1);
+    p_->dev->LightEnable(i, on);
 }
 
 void GpuContext::SetClipPlane(DWORD i, const float* plane) {
@@ -240,17 +247,17 @@ bool GpuContext::Impl::CoversTarget() const {
     return rt && vp.X == 0 && vp.Y == 0 && vp.Width >= DWORD(rt->buf->w) && vp.Height >= DWORD(rt->buf->h);
 }
 
-// D3D9 refuses a viewport reaching past the render target, or a Z range outside [0, 1]
-// (and keeps the one before). Direct3D 7 takes them: XP's driver drew with the game's
-// mapping and the target's edges cut what fell outside. So D3D9 gets the part within the
-// target, and the projection (Draw) maps onto it as the game's viewport would: the same
-// pixels. The Z range is only clamped.
 void GpuContext::Impl::SetViewport9() {
     const DWORD n = DWORD(k);
     const D3DVIEWPORT9 v = {vpSent.X * n, vpSent.Y * n, vpSent.Width * n, vpSent.Height * n, vpSent.MinZ, vpSent.MaxZ};
     dev->SetViewport(&v);
 }
 
+// D3D9 refuses a viewport reaching past the render target, or a Z range outside [0, 1]
+// (and keeps the one before). Direct3D 7 takes them: XP's driver drew with the game's
+// mapping and the target's edges cut what fell outside. So D3D9 gets the part within the
+// target, and the projection (Draw) maps onto it as the game's viewport would: the same
+// pixels. The Z range is only clamped.
 void GpuContext::Impl::SendViewport() {
     const int64_t w = rt->buf->w, h = rt->buf->h;
     const int64_t x0 = std::min<int64_t>(vp.X, w - 1), y0 = std::min<int64_t>(vp.Y, h - 1);
@@ -333,24 +340,39 @@ bool GpuContext::Impl::BindTargets(bool overwriteColor, bool overwriteZ) {
     }
     rebind = false;
     if (zs && !single && !zs->fills.empty()) {  // (with `surf`: at the next 3D draw)
-        if (!overwriteZ) {
-            // Clear works inside the viewport only: the whole surface's for the fills.
-            const LONG w = std::min(rt->buf->w, z->buf->w), h = std::min(rt->buf->h, z->buf->h);
-            const D3DVIEWPORT9 whole = {0, 0, DWORD(w * k), DWORD(h * k), 0.0f, 1.0f};
-            dev->SetViewport(&whole);
-            for (const GpuSurf::Fill& f : zs->fills) {
-                D3DRECT rect = {f.r.left * k, f.r.top * k, f.r.right * k, f.r.bottom * k};
-                // (A fill of the whole buffer starts emulated W buffering's scale again, as Clear: a new
-                // Z buffer's first one here, the game's in GpuDepthFill too.)
-                if (f.r.left <= 0 && f.r.top <= 0 && f.r.right >= w && f.r.bottom >= h)
-                    zs->WStart();
-                dev->Clear(1, &rect, D3DCLEAR_ZBUFFER | ((zs->fmt == D3DFMT_D24S8 || zs->fmt == kIntz) ? D3DCLEAR_STENCIL : 0), 0, f.z, 0);
-            }
-            SetViewport9();
-        }
-        zs->fills.clear();
+        if (overwriteZ) zs->fills.clear();
+        else SendFills(zs);
     }
     return true;
+}
+
+// The depth fills waiting for the bound Z buffer, as far as the bound target reaches: D3D9
+// clears no further. What lies past a smaller target waits for a larger one.
+void GpuContext::Impl::SendFills(GpuSurf* zs) {
+    const Buffer* const zb = z->buf;
+    const LONG w = std::min(rt->buf->w, zb->w), h = std::min(rt->buf->h, zb->h);
+    if (std::none_of(zs->fills.begin(), zs->fills.end(), [&](const GpuSurf::Fill& f) { return f.r.left < w && f.r.top < h; })) return;
+    // Clear works inside the viewport only: the whole surface's for the fills.
+    const D3DVIEWPORT9 whole = {0, 0, DWORD(w * k), DWORD(h * k), 0.0f, 1.0f};
+    dev->SetViewport(&whole);
+    std::vector<GpuSurf::Fill> past;
+    for (const GpuSurf::Fill& f : zs->fills) {
+        const RECT& r = f.r;
+        if (r.left < w && r.top < h) {
+            D3DRECT rect = {r.left * k, r.top * k, r.right * k, r.bottom * k};
+            // (A fill of the whole buffer starts emulated W buffering's scale again, as Clear: a new
+            // Z buffer's first one here, the game's in GpuDepthFill too.)
+            if (r.left <= 0 && r.top <= 0 && r.right >= w && r.bottom >= h) zs->WStart();
+            dev->Clear(1, &rect, D3DCLEAR_ZBUFFER | ((zs->fmt == D3DFMT_D24S8 || zs->fmt == kIntz) ? D3DCLEAR_STENCIL : 0), 0, f.z, 0);
+        }
+        // To the right of the target, and below it.
+        const RECT right = {std::max(r.left, w), r.top, std::min<LONG>(r.right, zb->w), r.bottom};
+        const RECT below = {r.left, std::max(r.top, h), std::min(r.right, w), std::min<LONG>(r.bottom, zb->h)};
+        for (const RECT& p : {right, below})
+            if (p.left < p.right && p.top < p.bottom) past.push_back({p, f.z});
+    }
+    zs->fills = std::move(past);
+    SetViewport9();
 }
 
 void GpuContext::Impl::BindTextures() {
@@ -362,7 +384,15 @@ void GpuContext::Impl::BindTextures() {
         for (auto& e : gpu.lastTex) e = reinterpret_cast<IDirect3DBaseTexture9*>(~uintptr_t(0));  // (unknown)
     };
     known();
+    bool off = false;
     for (DWORD i = 0; i < 8; i++) {
+        // From the first stage that is off on, nothing is sampled (UsePs stops there too): a
+        // texture left set there isn't made, uploaded, or copied from a render target.
+        off = off || tss[i][D3DTSS_COLOROP] == D3DTOP_DISABLE;
+        if (off) {
+            texBound[i] = cutoutStage[i] = palStage[i] = false;
+            continue;
+        }
         // gpups: an 8-bit texture as indices and palette, looked up by the pixel shader
         // (UsePs; palAllowed off where it can't make one).
         IDirect3DTexture9* palette = nullptr;
@@ -376,6 +406,7 @@ void GpuContext::Impl::BindTextures() {
             dev->SetTexture(i, t);
             gpu.lastTex[i] = t;
         }
+        texBound[i] = t != nullptr;
         cutoutStage[i] = t && (TextureHasAlpha(tex[i]) || (tex[i]->gpuTex && tex[i]->gpuTex->shownKeyed));
         palStage[i] = pal;
         if (pal) {
@@ -580,7 +611,12 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
     const bool whole = p.rt && (n == 0 ? p.CoversTarget()
                                        : n == 1 && rects[0].left <= 0 && rects[0].top <= 0 &&
                                              rects[0].right >= p.rt->buf->w && rects[0].bottom >= p.rt->buf->h);
-    if (!p.BindTargets(whole && (flags & D3DCLEAR_TARGET), whole && (flags & D3DCLEAR_ZBUFFER)) || p.vpEmpty) return;
+    // All of the Z buffer too: one as large as the target, its stencil with it (what waits to
+    // go into it, GpuSurf::fills or the game's writes, is dropped then).
+    const bool wholeZ = whole && (flags & D3DCLEAR_ZBUFFER) &&
+                        (!p.z || (p.rt->buf->w >= p.z->buf->w && p.rt->buf->h >= p.z->buf->h &&
+                                  (!p.z->buf->fmt.a || (flags & D3DCLEAR_STENCIL))));
+    if (!p.BindTargets(whole && (flags & D3DCLEAR_TARGET), wholeZ) || p.vpEmpty) return;
     if (!p.boundZ) flags &= ~DWORD(D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL);
     if (!flags) return;
     // A Z buffer that fell back to D16 has no stencil: D3D9 would refuse the whole clear.
@@ -658,7 +694,7 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
     }
     if ((flags & D3DCLEAR_ZBUFFER) && p.z && p.z->buf->gpu && p.z->buf->gpu->Readable()) {
         p.z->buf->cpuStale = true;  // a writable Z buffer: read back when DirectDraw reads it
-        if (whole) p.z->buf->gpuStale = false;
+        if (wholeZ) p.z->buf->gpuStale = false;
     }
 }
 
@@ -666,11 +702,11 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
 // (D3DLVERTEX's spare DWORD, D3D9's PSIZE) skipped, and five blend weights cut to four.
 IDirect3DVertexDeclaration9* GpuContext::Impl::Decl(DWORD fvf, bool pos4) {
     if (pos4) fvf |= 0x80000000u;  // (a key of its own; no FVF has the bit)
-    if (fvf == lastFvf) return lastDecl;
+    DeclSeen& last = declSeen[pos4];
+    if (fvf == last.fvf) return last.decl;
     auto it = decls.find(fvf);
     if (it != decls.end()) {
-        lastFvf = fvf;
-        lastDecl = it->second;
+        last = {fvf, it->second};
         return it->second;
     }
     std::vector<D3DVERTEXELEMENT9> e;
@@ -715,8 +751,7 @@ IDirect3DVertexDeclaration9* GpuContext::Impl::Decl(DWORD fvf, bool pos4) {
         if (decl) decl->Release();
         throw;
     }
-    lastFvf = fvf;
-    lastDecl = decl;
+    last = {fvf, decl};
     return decl;
 }
 

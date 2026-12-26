@@ -854,6 +854,9 @@ void DDraw::RestoreSavedWindow(bool windowChanges) {
         ~Working() { flag = was; }
     } working(windowWork_);
     Uncover();
+    // Hidden by dd2d9 on focus loss (MinimizeGameWindow), and exclusive mode left since.
+    if (hiddenWithOwner_ && hwnd_ && IsWindow(hwnd_)) ShowWindow(hwnd_, SW_SHOWNA);
+    hiddenWithOwner_ = false;
     if (windowSaved_ && IsWindow(savedHwnd_)) {
         const LONG keep = WS_VISIBLE | WS_MINIMIZE | WS_MAXIMIZE;
         const LONG style = GetWindowLongW(savedHwnd_, GWL_STYLE), exStyle = GetWindowLongW(savedHwnd_, GWL_EXSTYLE);

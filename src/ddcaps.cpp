@@ -248,6 +248,8 @@ HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
 HRESULT DDraw::GetAvailableVidMem(const DDSCAPS2* caps, DWORD* total, DWORD* free) {
     // As ddraw.dll: the kinds of memory a game can ask about.
     if (!caps) return DDERR_INVALIDPARAMS;
+    // (ddraw.dll refuses reserved bits in the other words too. Left out: games pass a DDSCAPS2
+    // with those as the stack had them, see GetAttachedSurface.)
     if (caps->dwCaps & kCapsReserved) return DDERR_INVALIDCAPS;
     const DWORD notMemory = DDSCAPS_BACKBUFFER | DDSCAPS_COMPLEX | DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER | DDSCAPS_PALETTE |
                             DDSCAPS_SYSTEMMEMORY | DDSCAPS_VISIBLE | DDSCAPS_WRITEONLY | DDSCAPS_OWNDC;
@@ -280,12 +282,13 @@ HRESULT DDraw::GetDeviceIdentifier(void* id, DWORD flags, bool v2) {
 static bool DescMatches(const DDSURFACEDESC2& want, const Surface* s) {
     const DWORD F = want.dwFlags;
     const DDSCAPS2& c = s->desc.ddsCaps;
+    // (Only where flagged: re/spec has the flag added, but Windows matches a filter without it by
+    // the rest alone, Wine's test_enum_surfaces.)
     if ((F & DDSD_CAPS) && (want.ddsCaps.dwCaps != c.dwCaps || want.ddsCaps.dwCaps2 != c.dwCaps2 ||
                             want.ddsCaps.dwCaps3 != c.dwCaps3 || want.ddsCaps.dwCaps4 != c.dwCaps4))
         return false;
     if ((F & DDSD_HEIGHT) && want.dwHeight != DWORD(s->H())) return false;
     if ((F & DDSD_WIDTH) && want.dwWidth != DWORD(s->W())) return false;
-    if ((F & DDSD_LPSURFACE) && want.lpSurface != s->buf->bits) return false;
     // A key the surface hasn't set compares as 0.
     auto key = [&](int i, const DDCOLORKEY& k) {
         const DDCOLORKEY have = s->hasCk[i] ? s->ck[i] : DDCOLORKEY{};
@@ -293,7 +296,9 @@ static bool DescMatches(const DDSURFACEDESC2& want, const Surface* s) {
     };
     if ((F & DDSD_CKDESTBLT) && !key(kCkDestBlt, want.ddckCKDestBlt)) return false;
     if ((F & DDSD_CKSRCBLT) && !key(kCkSrcBlt, want.ddckCKSrcBlt)) return false;
-    if (F & (DDSD_CKDESTOVERLAY | DDSD_CKSRCOVERLAY)) return false;  // no overlay data here
+    if ((F & (DDSD_CKDESTOVERLAY | DDSD_CKSRCOVERLAY)) && !s->HasOverlayData()) return false;
+    if ((F & DDSD_CKDESTOVERLAY) && !key(kCkDestOverlay, want.ddckCKDestOverlay)) return false;
+    if ((F & DDSD_CKSRCOVERLAY) && !key(kCkSrcOverlay, want.ddckCKSrcOverlay)) return false;
     const bool hasCount = (s->desc.dwFlags & DDSD_BACKBUFFERCOUNT) != 0;
     if ((F & DDSD_BACKBUFFERCOUNT) && want.dwBackBufferCount != (hasCount ? s->desc.dwBackBufferCount : 0)) return false;
     const bool mip = (c.dwCaps & DDSCAPS_MIPMAP) != 0;
@@ -382,7 +387,13 @@ HRESULT DDraw::EnumSurfaces(DWORD flags, const void* filter, void* ctx, void* ca
         if (want.dwFlags & (DDSD_WIDTH | DDSD_HEIGHT)) {
             tryCreate(want);
         } else {  // in the display's format, unless the game asks for another
-            for (const SIZE& sz : ModeSizes()) {
+            std::vector<SIZE> sizes;
+            try {
+                sizes = ModeSizes();
+            } catch (const std::bad_alloc&) {
+                return DDERR_OUTOFMEMORY;
+            }
+            for (const SIZE& sz : sizes) {
                 DDSURFACEDESC2 d = want;
                 d.dwFlags |= DDSD_WIDTH | DDSD_HEIGHT;
                 d.dwWidth = DWORD(sz.cx);

@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.3.1',
+  version : '2.3.2',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -151,6 +151,13 @@ shared_library('hooktool', 'tests/hooktool.cpp',
 # losstest: lost Direct3D 9 devices (with dfshim.dll), a game's threads at DirectDraw at once,
 # and cpus= (see its first lines).
 executable('losstest', 'tests/losstest.cpp',
+  dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
+                  cpp.find_library('user32')],
+  link_args : static_link + ['-mwindows'],
+  install : false)
+
+# statetest: state that outlives what set it, or is dropped too soon (see its first lines).
+executable('statetest', 'tests/statetest.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
   link_args : static_link + ['-mwindows'],

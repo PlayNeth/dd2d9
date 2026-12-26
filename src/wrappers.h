@@ -59,7 +59,7 @@ public:
         Surface* x = S(a);
         return s->AddAttachedSurface(x, V, x ? VersionOf(a, x) : V);
     }
-    // No overlays here: the overlay methods give what ddraw.dll gives for other surfaces
+    // Not an overlay: these methods give what ddraw.dll gives for other surfaces
     // (spec: re/spec/surface-other.md, "Overlay methods on non-overlay surfaces").
     STDMETHOD(AddOverlayDirtyRect)(LPRECT r) {
         Guard l;

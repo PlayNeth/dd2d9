@@ -97,7 +97,7 @@ HRESULT SetFvf9(IDirect3DDevice9* d, DWORD fvf);
 HRESULT SetTexture9(IDirect3DDevice9* d, DWORD stage, IDirect3DBaseTexture9* t);
 
 class Gpu;
-// gpu2d's sprites (gpusurf.cpp): the quads queued for one target and texture, drawn when
+// gpu2d's sprites (gpu2d.cpp): the quads queued for one target and texture, drawn when
 // anything else takes the Gpu lock (Gpu::Lock), so they keep their place among every other
 // use of the device. Discard: their references dropped undrawn (the device going).
 void FlushSpritesOnLock(Gpu& g);
@@ -146,14 +146,13 @@ public:
     // present was asked for. False: not known (no queries on this device).
     void MarkPresent(bool after);
     bool PresentWaited(int64_t* from, int64_t* to, int64_t giveUp);
-    // gpu2d's queued sprites (gpusurf.cpp's SpriteBatch). Lock held.
+    // gpu2d's queued sprites (gpu2d.cpp's SpriteBatch). Lock held.
     void* sprites = nullptr;
     bool spritesPending = false;
 
     // The device, created if needed and usable now (Reset if it was lost and can be);
     // nullptr while it is lost or can't be created. Lock held.
     IDirect3DDevice9* Ensure();
-    // The game's window: the device's window when it is made (see Ensure). Any thread.
     // The calling thread is the presenter's: one that comes back for the device as long as
     // it lives, even after a pause (a mode change), so a lost device made on it is left to
     // it to reset (Ensure). Lock held.
@@ -163,6 +162,7 @@ public:
     void NoteDraw() {
         if (!creatorDrew_ && GetCurrentThreadId() == creatorId_) creatorDrew_ = true;
     }
+    // The game's window: the device's window when it is made (see Ensure). Any thread.
     void SetWindowHint(HWND h) { InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&hint_), h); }
     // The device as it is, not made, reset or checked (it may be lost): for calls that must
     // not reset it. Lock held.
@@ -196,6 +196,9 @@ public:
     // yet). Lock held.
     IDirect3DVertexDeclaration9* lastDecl = nullptr;
     LONG lastDeclEpoch = -1;
+    // One past the highest light any context has turned on in the device: turned off when
+    // another takes over (GpuContext::Begin), which knows its own lights only.
+    DWORD lightsTop = 0;
     IDirect3DBaseTexture9* lastTex[8] = {};
     LONG lastTexEpoch = -1;
     IDirect3DVertexBuffer9* lastVb = nullptr;

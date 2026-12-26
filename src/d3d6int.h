@@ -265,13 +265,12 @@ template <class I> struct TexFacet : I {
 
 class Texture final : public Inner {
 public:
-    Texture(Surface* s, int version, int iid) : s(s), version(version), iid(iid) {
+    Texture(Surface* s, int version) : s(s), version(version) {
         f1.o = this;
         f2.o = this;
     }
     Surface* s;
     int version;  // the surface interface it was queried through (AddRef/Release go there)
-    int iid;      // 1: IDirect3DTexture, 2: IDirect3DTexture2
     HRESULT InnerQuery(REFIID r, void** out) override;
     void SurfaceGone() override;
     HRESULT GetHandle(Device* dev, D3DTEXTUREHANDLE* h, bool v2);
@@ -520,7 +519,14 @@ public:
         bool outside;  // a vertex of it outside the clip volume (clipped execution)
         GpuContext::LitParams lp;
         size_t lightsAt;  // its lights' constants in execLights
+        // The device's state then, to light it on the CPU after all (LightExec).
+        D3DMATRIX world, view;
+        D3DMATERIAL mat;
+        LightStates ls;
+        DWORD fogOn, specOn, rangeFog;  // render states 28, 29 and 48
     };
+    std::vector<PVert> execLit;  // LightExec's scratch
+    void LightExec(int id);
     std::vector<ExecGpu> execGpu;
     std::vector<std::array<float, 4>> execLights;  // (one list for the Execute: no allocation each time)
     std::vector<int> tlGpu;

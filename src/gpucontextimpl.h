@@ -79,6 +79,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     void ReleasePs();
     // gpups' 8-bit textures (BindTextures): the stages drawn from indices and a palette,
     // their sizes; the palettes D3D9 has at samplers 8 + stage while palEpoch holds.
+    bool texBound[8] = {};  // the stage has a texture (BindTextures)
     bool palStage[8] = {};
     UINT palW[8] = {}, palH[8] = {};
     bool palAllowed = true;  // (off: a converted copy, UsePs had no shader for it)
@@ -112,6 +113,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     DWORD clippingSet = 2;
     int fogWSet = -1;      // SetFogProjection's stand-in as D3D9 has it (1 w, 0 z, -1 unknown),
     LONG fogWEpoch = -1;   // while g_deviceStateEpoch holds this
+    bool fogStandIn = false;  // it is there for Direct3D 7's transformed vertices (FixTransformed)
     DWORD maxAnisoSet[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     DWORD anisoLimit = 0;  // anisotropy= within what the GPU can (0: not known yet, or none)
     // The game's projection, sent changed at the next draw of untransformed vertices where
@@ -137,8 +139,10 @@ struct GpuContext::Impl final : Gpu::Owner {
     // across each texel.
     float PixelShift() const { return (g_config.pixelCenter ? -0.5f : 0.0f) - (k > 1 ? 0.5f / float(k) : 0.0f); }
     std::unordered_map<DWORD, IDirect3DVertexDeclaration9*> decls;
-    DWORD lastFvf = 0xFFFFFFFF;  // Decl's last answer (most draws use the FVF of the one before)
-    IDirect3DVertexDeclaration9* lastDecl = nullptr;
+    struct DeclSeen {
+        DWORD fvf = 0xFFFFFFFF;
+        IDirect3DVertexDeclaration9* decl = nullptr;
+    } declSeen[2];  // Decl's last answers, without and with pos4 (most draws use the FVF of the one before)
     std::vector<uint8_t> scratch;
     IDirect3DIndexBuffer9* dynIb = nullptr;
     UINT ibCap = 0, ibPos = 0;
@@ -164,8 +168,7 @@ struct GpuContext::Impl final : Gpu::Owner {
         for (auto& e : decls)
             if (e.second) e.second->Release();  // a failed one is cached as nullptr
         decls.clear();
-        lastFvf = 0xFFFFFFFF;
-        lastDecl = nullptr;
+        declSeen[0] = declSeen[1] = {};
         DeviceStateChanged();  // (a declaration Draw set may be gone)
         boundRt = boundZ = nullptr;
         if (litVs) litVs->Release();
@@ -184,6 +187,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     bool BindTargets(bool overwriteColor, bool overwriteZ);
     void SetViewport9();  // vpSent, in the bound target's pixels (k)
     void SendViewport();  // vp as D3D9 takes it, for the bound target
+    void SendFills(GpuSurf* zs);
     void BindTextures();
     // The address modes ClampCutouts sets for these vertices (each stage's U and V).
     void CutoutAddr(DWORD fvf, const void* verts, UINT stride, UINT count, DWORD (&want)[8][2]) const;
@@ -196,13 +200,13 @@ struct GpuContext::Impl final : Gpu::Owner {
     void WScaleOf(DrawFacts& f) const;
     bool SegsApartBound(const DrawFacts& f) const;
     bool CutoutsFor(const DrawFacts& f);
-    void SetDecl(IDirect3DVertexDeclaration9* decl);
-    void UseDecl(IDirect3DVertexDeclaration9* decl);  // SetDecl, unless it is the one set last (Gpu::lastDecl)
+    void UseDecl(IDirect3DVertexDeclaration9* decl);  // set, unless it is the one set last (Gpu::lastDecl)
     bool OverlayPass(bool zEnabled) const;
     bool WritesDepth(bool zEnabled) const;
     void DepthStates(bool zEnabled);
     void SetClipping(DWORD clipping);  // D3DRS_CLIPPING, where it differs
     void SendProjection(float shift);
+    void EndFogStandIn();  // the game's projection back where fogStandIn is no longer wanted
     bool FixTransformed(GpuContext& ctx, DrawFacts& f);
     void FixInShader(DrawFacts& f, const TlFixes& fix) const;
     void FixInCopy(DrawFacts& f, const TlFixes& fix);

@@ -950,7 +950,7 @@ HRESULT D3DLegacyQuerySurface(Surface* s, REFIID riid, void** out, int version) 
     if (!d3d || !Room(info->cache)) return E_OUTOFMEMORY;
     Inner* obj = nullptr;
     if (IsEqualGUID(riid, IID_IDirect3DTexture) || IsEqualGUID(riid, IID_IDirect3DTexture2)) {
-        obj = new (std::nothrow) Texture(s, version, IsEqualGUID(riid, IID_IDirect3DTexture2) ? 2 : 1);
+        obj = new (std::nothrow) Texture(s, version);
         if (!obj) return E_OUTOFMEMORY;
     } else {
         if (KindOf(riid) == kBadGuid) return E_INVALIDARG;  // Direct3DCreateDevice's answer

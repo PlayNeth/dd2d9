@@ -255,23 +255,15 @@ void Presenter::ReleaseGpuResources() {
     shownKind_ = PresentKind::kNone;
     conv16Support_[0] = conv16Support_[1] = -1;
     pal8Failed_ = false;
-    if (gammaSrc_) gammaSrc_->Release();
-    if (gammaOut_) gammaOut_->Release();
+    gammaCopy_.Release();
     if (gammaLutTex_) gammaLutTex_->Release();
     if (gammaPs_) gammaPs_->Release();
-    gammaSrc_ = nullptr;
-    gammaOut_ = nullptr;
     gammaLutTex_ = nullptr;
     gammaPs_ = nullptr;
-    gammaW_ = gammaH_ = 0;
     gammaTexVersion_ = 0;
-    if (colorSrc_) colorSrc_->Release();
-    if (colorOut_) colorOut_->Release();
+    colorCopy_.Release();
     if (colorPs_) colorPs_->Release();
-    colorSrc_ = nullptr;
-    colorOut_ = nullptr;
     colorPs_ = nullptr;
-    colorW_ = colorH_ = 0;
     if (prescaled_) prescaled_->Release();
     prescaled_ = nullptr;
     preW_ = preH_ = 0;
@@ -282,7 +274,7 @@ void Presenter::ReleaseGpuResources() {
     sharpW_ = sharpH_ = 0;
     stW_ = stH_ = 0;
     stagingStale_ = true;
-    gammaFail_ = colorFail_ = preFail_ = sharpFail_ = pal8Fail_ = FailedSize();  // (a new device may make them)
+    gammaCopy_.fail = colorCopy_.fail = preFail_ = sharpFail_ = pal8Fail_ = FailedSize();  // (a new device may make them)
     gammaLutFailed_ = false;
 }
 
@@ -857,6 +849,16 @@ void Presenter::ShowFrame(Frame& f, int64_t pacedPeriod) {
     CountPresent(f);
 }
 
+void Presenter::GammaOnSource(IDirect3DDevice9* d, Frame& f) {
+    if (!f.gammaOn) return;
+    if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
+        f.source = g;
+        f.sourceRect = {0, 0, f.sourceRect.right - f.sourceRect.left, f.sourceRect.bottom - f.sourceRect.top};
+    } else if (GammaOnCpu(f.sw, f.sh)) {
+        MarkDirty();  // (the CPU applies it from the next frame on)
+    }
+}
+
 // The surface shown: a render target, or what the frame was converted into, sent to the GPU now.
 void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
     // The frame's source: the render target as it is, or the staging surface the CPU copy
@@ -893,14 +895,7 @@ void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
                     MarkDirty();  // (read back from the next frame on)
                 }
             }
-            if (f.gammaOn) {
-                if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
-                    f.source = g;
-                    f.sourceRect = {0, 0, f.sourceRect.right - f.sourceRect.left, f.sourceRect.bottom - f.sourceRect.top};
-                } else if (GammaOnCpu(f.sw, f.sh)) {
-                    MarkDirty();  // (the CPU applies it from the next frame on)
-                }
-            }
+            GammaOnSource(d, f);
             f.snap.buf->Release();
             f.snap.buf = nullptr;
             handled = true;
@@ -929,14 +924,7 @@ void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
                 f.source = f.keySrc = out;
                 f.keyGammaOn = false;
                 shownKind_ = PresentKind::kNative16;
-                if (f.gammaOn) {
-                    if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
-                        f.source = g;
-                        f.sourceRect = {0, 0, LONG(f.sw), LONG(f.sh)};
-                    } else if (GammaOnCpu(f.sw, f.sh)) {
-                        MarkDirty();
-                    }
-                }
+                GammaOnSource(d, f);
                 f.snap.buf->Release();
                 f.snap.buf = nullptr;
                 handled = true;
@@ -985,14 +973,7 @@ void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
         } else if (shownKind_ == PresentKind::kNative16 && cur16) {
             f.source = f.keySrc = cur16;
             f.keyGammaOn = false;
-            if (f.gammaOn) {
-                if (IDirect3DSurface9* g = ApplyGammaGpu(d, f.source, f.sourceRect)) {
-                    f.source = g;
-                    f.sourceRect = {0, 0, LONG(f.sw), LONG(f.sh)};
-                } else if (GammaOnCpu(f.sw, f.sh)) {
-                    MarkDirty();
-                }
-            }
+            GammaOnSource(d, f);
         } else if (staging_) {
             f.source = f.keySrc = staging_;
         } else {

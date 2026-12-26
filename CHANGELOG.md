@@ -3,15 +3,46 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
-## Unreleased
+## 2.3.2
+- **Direct3D fixes**, each shown by a new check in `statetest`, `ddtest texops` or `di8mouse`:
+  - The lights a game left on in one device lit the next one's scene too.
+  - `TEXTUREFACTOR` (and the other constants of the pixel shaders) changed just before a draw
+    without a shader, one with vertex fog, kept its old value in the draws after it.
+  - Table fog by z on transformed vertices came out wrong after table fog by w (all fog, in the
+    check).
+  - A `DDBLT_DEPTHFILL` waiting for the next draw was lost where that draw's, or `Clear`'s,
+    target is smaller than the Z buffer.
+  - `MODULATEALPHA_ADDCOLOR`, `MODULATECOLOR_ADDALPHA` and their inverse forms gave wrong
+    colours with `TFACTOR` or a complement as the first argument.
+  - Direct3D 6: an optimized vertex buffer processed again with `ProcessVertices` was drawn as
+    it was before.
+  - Direct3D 1–3: one `TRIANGLE` instruction over the vertices of two `PROCESSVERTICES` lit both
+    with the second one's matrices and drew the first at the second's place.
+- **DirectDraw fixes:**
+  - `GetClipList` answers in the game's display mode where that is shown scaled or in a window
+    (`display=borderless`), as the other window functions do; it gave the desktop's size.
+  - A blit onto a FourCC surface whose clipper leaves nothing, or a part, encoded the rest of
+    the rectangle again too, which changes it a little each time.
+  - `EnumSurfaces` compares overlays' colour keys, and `Lock` tells of them, as `ddraw.dll`.
+  - An unreasonable back buffer count is refused (it ended the game), and running out of memory
+    is an error code in more places.
+  - A window hidden while the game was minimized is shown again if the game leaves exclusive
+    mode meanwhile.
+- **`mousemerge` with absolute axes** (`DIPROP_AXISMODE`, `DIDF_ABSAXIS`) added coordinates up as
+  if they were distances; the last one is kept now.
+- **`cpus` leaves a recorder's capture on any processor** (OBS Studio's `graphics-hook`), as it
+  does the display driver's threads.
 - **A game that runs out of stack leaves a line in the log.** A call that goes round in a loop
   (Need for Speed: High Stakes' window procedure) ended the game with nothing in the log about
   it: too little stack was left to write the line with. It is now written with what is left, and
   on Windows Vista and later some is kept back for it (`logtest`).
 - **An error the game handles over and over takes one entry in the log.** The same one at one place
   used up all five the log has room for, and a crash after it left nothing.
-- **`cpus` leaves a recorder's capture on any processor** (OBS Studio's `graphics-hook`), as it
-  does the display driver's threads.
+- **The crash log's list of calls checks that code can be read** before it looks at it: code
+  protected or unloaded since cost the rest of the entry.
+- **Less work:** exactly doubled blits copy 8 or 16 pixels at a time; the part of a surface GDI
+  drew on is copied back with SSE2, and overlays' destination key looked for so; textures on
+  stages after the first disabled one aren't made or sent; one vertex declaration set a draw.
 - **Source:** the settings files, the log, the crash log, `cpus`, `dpiaware` and the clock were
   the same code twice, here and in gl2d9, and had begun to differ. They are now one, in
   `shared/`, the same in both repositories. `src/gpuint.h`, which nothing included any more, is

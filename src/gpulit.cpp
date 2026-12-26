@@ -157,6 +157,7 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     LitKey* const variant = lp.variant;
     if (lp.nLights > (variant ? kLitVariantLights : kLitMaxLights)) return false;
     if (p.wEmulate && !p.wProj) return false;
+    p.EndFogStandIn();
     // Table fog: D3D9 takes its depth from the projection it has (Direct3D 3-6: the stand-in,
     // SetFogProjection), w for a perspective one, the same w as the transformed vertices'
     // draw; z for the rest, where the shader's w is 1, so a D3D9 that takes z before the

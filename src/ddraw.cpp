@@ -165,6 +165,7 @@ void DDraw::TearDown() {
         D3DLegacyDestroy(this);
         DropGdiStandIn();  // (dd2d9's own reference: the game's surfaces it never released stay)
         if (primary) {
+            if (primary->palette) ScreenPaletteGone();  // (off the screen, as with the primary's own release)
             primary->isPrimary = false;
             primary = nullptr;
         }

@@ -3,7 +3,8 @@
 // saved first and put back after, so the game's Direct3D context finds its state as it
 // left it (rather than sending all of it again, some 450 calls, every frame). Only the
 // states those draws set are kept: render target 0 and the depth buffer, the viewport,
-// the shaders and vertex declaration, stages 0-3's textures and samplers, a few stage states
+// the shaders and vertex declaration, stages 0-3's textures and samplers (4's and 5's where a pass
+// uses them), a few stage states
 // of stages 0-1 and the render states in kStates. Include after d3d9.h.
 #pragma once
 
@@ -21,10 +22,7 @@ public:
         d->GetVertexShader(&vs_);
         d->GetVertexDeclaration(&decl_);
         d->GetFVF(&fvf_);
-        for (DWORD s = 0; s < kTexStages; s++) {
-            d->GetTexture(s, &tex_[s]);
-            for (DWORD i = 0; i < kSamplerCount; i++) d->GetSamplerState(s, kSamplers[i], &samp_[s][i]);
-        }
+        for (DWORD s = 0; s < 4; s++) SaveStage(s);
         for (DWORD i = 0; i < kStageCount; i++) d->GetTextureStageState(kStages[i].stage, kStages[i].type, &stage_[i]);
         for (DWORD i = 0; i < kStateCount; i++) d->GetRenderState(kStates[i], &rs_[i]);
     }
@@ -33,6 +31,7 @@ public:
         for (DWORD i = 0; i < kStateCount; i++) d->SetRenderState(kStates[i], rs_[i]);
         for (DWORD i = 0; i < kStageCount; i++) d->SetTextureStageState(kStages[i].stage, kStages[i].type, stage_[i]);
         for (DWORD s = 0; s < kTexStages; s++) {
+            if (!stageSaved_[s]) continue;
             for (DWORD i = 0; i < kSamplerCount; i++) d->SetSamplerState(s, kSamplers[i], samp_[s][i]);
             d->SetTexture(s, tex_[s]);
             if (tex_[s]) tex_[s]->Release();
@@ -51,6 +50,13 @@ public:
         d->SetDepthStencilSurface(z_);
         if (z_) z_->Release();
         d->SetViewport(&vp_);
+    }
+    // Texture stage s's texture and sampler, before the pass changes them (0 to 3: already).
+    void SaveStage(DWORD s) {
+        if (stageSaved_[s]) return;
+        stageSaved_[s] = true;
+        d_->GetTexture(s, &tex_[s]);
+        for (DWORD i = 0; i < kSamplerCount; i++) d_->GetSamplerState(s, kSamplers[i], &samp_[s][i]);
     }
     SavedDeviceState(const SavedDeviceState&) = delete;
     SavedDeviceState& operator=(const SavedDeviceState&) = delete;
@@ -78,7 +84,7 @@ private:
         {0, D3DTSS_TEXCOORDINDEX}, {0, D3DTSS_TEXTURETRANSFORMFLAGS}, {1, D3DTSS_TEXCOORDINDEX},
         {1, D3DTSS_TEXTURETRANSFORMFLAGS}, {2, D3DTSS_TEXCOORDINDEX}, {2, D3DTSS_TEXTURETRANSFORMFLAGS},
         {3, D3DTSS_TEXCOORDINDEX}, {3, D3DTSS_TEXTURETRANSFORMFLAGS}};
-    static constexpr DWORD kTexStages = 4;  // textures and samplers kept (the palette and overlay passes use four)
+    static constexpr DWORD kTexStages = 6;  // textures and samplers that can be kept (YUV overlays use six)
     static constexpr DWORD kStageCount = sizeof(kStages) / sizeof(kStages[0]);
 
     IDirect3DDevice9* d_;
@@ -89,6 +95,7 @@ private:
     IDirect3DVertexShader9* vs_ = nullptr;
     IDirect3DVertexDeclaration9* decl_ = nullptr;
     DWORD fvf_ = 0;
+    bool stageSaved_[kTexStages] = {};
     IDirect3DBaseTexture9* tex_[kTexStages] = {};
     DWORD samp_[kTexStages][kSamplerCount] = {};
     DWORD stage_[kStageCount] = {};

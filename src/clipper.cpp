@@ -1,5 +1,6 @@
 // DirectDraw clippers.
 #include "surfaceint.h"
+#include "inputint.h"
 
 namespace dd2d9 {
 
@@ -94,8 +95,18 @@ HRESULT Clipper::GetClipList(LPRECT rect, LPRGNDATA data, LPDWORD size) try {
         if (!GetClientRect(hwnd, &cr)) return E_FAIL;  // the window is gone
         MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&cr), 2);
         std::vector<RECT> rects;
-        HRGN rgn = CreateRectRgn(0, 0, 0, 0);
-        HDC dc = GetDC(hwnd);
+        struct Handles {  // (let go too when a list below can't be made)
+            HWND h;
+            HRGN rgn;
+            HDC dc;
+            explicit Handles(HWND w) : h(w), rgn(CreateRectRgn(0, 0, 0, 0)), dc(GetDC(w)) {}
+            ~Handles() {
+                if (dc) ReleaseDC(h, dc);
+                if (rgn) DeleteObject(rgn);
+            }
+        } const got(hwnd);
+        const HRGN rgn = got.rgn;
+        const HDC dc = got.dc;
         // The window's visible region (SYSRGN is in screen coordinates).
         if (dc && rgn && GetRandomRgn(dc, rgn, SYSRGN) == 1) {
             const DWORD bytes = GetRegionData(rgn, 0, nullptr);
@@ -111,8 +122,16 @@ HRESULT Clipper::GetClipList(LPRECT rect, LPRGNDATA data, LPDWORD size) try {
             screen.bottom = screen.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
             rects = ClipRects(&cr, 1, screen);
         }
-        if (dc) ReleaseDC(hwnd, dc);
-        if (rgn) DeleteObject(rgn);
+        // The game's display mode shown scaled or in a window: in the mode's coordinates, as
+        // GetClientRect and ClientToScreen answer the game then (input.cpp).
+        RECT image;
+        SIZE mode;
+        HWND shown;
+        if (GameImage(&image, &mode, &shown)) {
+            if (hwnd == shown) rects.assign(1, RECT{0, 0, mode.cx, mode.cy});
+            else
+                for (RECT& r : rects) RectToGame(&r, image, mode);
+        }
         if (rect) rects = ClipRects(rects.data(), rects.size(), *rect);
         list.resize(sizeof(RGNDATAHEADER) + rects.size() * sizeof(RECT));
         auto* rd = reinterpret_cast<RGNDATA*>(list.data());
@@ -146,7 +165,7 @@ HRESULT Clipper::GetClipList(LPRECT rect, LPRGNDATA data, LPDWORD size) try {
     }
     memcpy(data, list.data(), list.size());
     return DD_OK;
-} catch (const std::bad_alloc&) {  // (the region's rectangles; the DC and region are let go by then)
+} catch (const std::bad_alloc&) {  // (the region's rectangles)
     return DDERR_OUTOFMEMORY;
 }
 
@@ -155,28 +174,26 @@ HRESULT Clipper::Usable() const {
     return clipList_.empty() ? DDERR_NOCLIPLIST : DD_OK;
 }
 
-std::vector<RECT> Clipper::Region(const Surface* target) const {
-    std::vector<RECT> out;
+void Clipper::Region(const Surface* target, std::vector<RECT>* out) const {
     if (hwnd) {
-        if (!IsWindow(hwnd)) return out;
+        if (!IsWindow(hwnd)) return;
         if (target->isPrimary && target->dd->Exclusive()) {
             // The window covers the (virtual) screen, whatever its real position.
-            out.push_back(RECT{0, 0, target->W(), target->H()});
-            return out;
+            out->push_back(RECT{0, 0, target->W(), target->H()});
+            return;
         }
         RECT cr;
         GetClientRect(hwnd, &cr);
         if (target->isPrimary) MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&cr), 2);  // screen coordinates
-        out.push_back(cr);
-        return out;
+        out->push_back(cr);
+        return;
     }
     if (clipList_.size() >= sizeof(RGNDATAHEADER)) {
         const auto* rd = reinterpret_cast<const RGNDATA*>(clipList_.data());
         const auto* r = reinterpret_cast<const RECT*>(rd->Buffer);
-        const size_t n = (clipList_.size() - sizeof(RGNDATAHEADER)) / sizeof(RECT);
-        for (size_t i = 0; i < rd->rdh.nCount && i < n; i++) out.push_back(r[i]);
+        const size_t n = std::min<size_t>(rd->rdh.nCount, (clipList_.size() - sizeof(RGNDATAHEADER)) / sizeof(RECT));
+        out->insert(out->end(), r, r + n);
     }
-    return out;
 }
 
 HRESULT Clipper::GetHWnd(HWND* out) {

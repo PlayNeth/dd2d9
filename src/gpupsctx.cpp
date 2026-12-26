@@ -53,7 +53,7 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
     uint8_t kinds[8];
     bool anyPal = false;
     for (DWORD i = 0; i < 8; i++) {
-        kinds[i] = !gpu.lastTex[i] ? 0 : tex[i] && tex[i]->gpuTex && tex[i]->gpuTex->cube ? 3 : 2;
+        kinds[i] = !texBound[i] ? 0 : tex[i] && tex[i]->gpuTex && tex[i]->gpuTex->cube ? 3 : 2;
         anyPal |= palStage[i] && kinds[i];
     }
     // Nothing it reads changed since the last draw: the same shader, constants, FOGENABLE
@@ -175,6 +175,7 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
         palAllowed = true;
         for (bool& p : palStage) p = false;
     }
+    if (!ps && constsStale) psConstKnown = false;  // (a change no shader has had yet)
     if (ps != psBound) {
         dev->SetPixelShader(ps);
         psBound = ps;

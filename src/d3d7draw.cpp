@@ -55,8 +55,7 @@ HRESULT Device7::SetRenderTarget(IDirectDrawSurface7* surface, DWORD) {
     // refuses it, DDERR_INVALIDPIXELFORMAT, but the device has switched to it by then, with
     // its reference, and GetRenderTarget returns it (Wine's test_rt_caps for a Z buffer; XP
     // SP3's result for the other two). Nothing is drawn until it is given another.
-    const Format& f = s->buf->fmt;
-    const HRESULT result = f.zbuf || f.fourcc || f.CopyOnly() ? DDERR_INVALIDPIXELFORMAT : D3D_OK;
+    const HRESULT result = !ColourTarget(s) ? DDERR_INVALIDPIXELFORMAT : D3D_OK;
     Surface* z = AttachedZ(s);
     if (s == rt_ && z == z_) return result;  // the Z buffer is looked up again (S §SetRenderTarget)
     s->AddRef(Surface::kRefV7);
@@ -67,7 +66,7 @@ HRESULT Device7::SetRenderTarget(IDirectDrawSurface7* surface, DWORD) {
     z_ = z;
     {
         GpuGuard g(dd_->GetGpu());
-        ctx_.SetTargets(SUCCEEDED(result) ? rt_ : nullptr, z_);  // the viewport stays (S §SetRenderTarget)
+        ctx_.SetTargets(ColourTarget(rt_), z_);  // the viewport stays (S §SetRenderTarget)
     }
     // The colour key's emulation depends on whether the target has alpha (PushKeyAlpha, by
     // COLORKEYENABLE's state at the next draw).

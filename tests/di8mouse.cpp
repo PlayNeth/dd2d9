@@ -18,6 +18,7 @@
 //   di8mouse ... 7     the same through DirectInput 7 (DirectInputCreateEx), to compare.
 //   di8mouse ... big   a buffer of 4096 entries, all read each frame: nothing can overflow,
 //                      so the run shows what DirectInput itself delivers of what was sent.
+//   di8mouse ... abs   absolute axes (DIPROPAXISMODE_ABS): X's coordinate followed instead.
 //   di8mouse ... com   DirectInput made through COM (CoCreateInstance and Initialize)
 //                      instead of DirectInput8Create or DirectInputCreateEx.
 #define WIN32_LEAN_AND_MEAN
@@ -124,6 +125,7 @@ int RunList(IUnknown* di, bool seven, bool km) {
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     const bool autoRun = strstr(cmd, "auto") != nullptr, seven = strstr(cmd, "7") != nullptr, com = strstr(cmd, "com") != nullptr;
+    const bool absolute = strstr(cmd, "abs") != nullptr;  // axes that give coordinates
     const DWORD room = strstr(cmd, "big") ? 4096 : 16;  // the buffer's entries, and a read's
     static BYTE buf[4096 * 20];
     g_out = OpenResults("di8mouse.txt", "w");
@@ -191,11 +193,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     p.diph.dwHow = DIPH_DEVICE;
     p.dwData = room;
     dev->SetProperty(DIPROP_BUFFERSIZE, &p.diph);
+    if (absolute) {
+        p.dwData = DIPROPAXISMODE_ABS;
+        dev->SetProperty(DIPROP_AXISMODE, &p.diph);
+    }
     SetForegroundWindow(hwnd);
     Pump();
     dev->Acquire();
     DWORD flush = INFINITE;
     dev->GetDeviceData(entry, nullptr, &flush, 0);
+    DIMOUSESTATE origin = {};  // (absolute: X counts from where it was)
+    if (absolute) dev->GetDeviceState(sizeof(origin), &origin);
 
     fprintf(g_out, "DirectInput %s%s, a buffer of %lu entries read once a frame at 60 frames a second%s\n", seven ? "7" : "8",
             com ? " made through COM" : "", room, autoRun ? "; 3000 moves of a pixel sent in 3 seconds" : "; 10 seconds of the mouse");
@@ -208,6 +216,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     DWORD second = 0, frames = 0;
     LONG entries = 0, dx = 0, dy = 0, overflows = 0, mostAFrame = 0;         // this second's
     LONG allEntries = 0, allX = 0, allOverflows = 0, allMost = 0, failed = 0;  // the run's
+    LONG farthest = 0;  // (absolute: the largest X read)
+    auto moved = [&](LONG x) {
+        allX = absolute ? x - origin.lX : allX + x;
+        if (allX > farthest) farthest = allX;
+    };
     for (;;) {
         const DWORD now = GetTickCount() - start;
         if (now >= length && !g_sending) break;
@@ -223,7 +236,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         for (DWORD i = 0; i < n; i++) {
             DIDEVICEOBJECTDATA d;
             memcpy(&d, buf + size_t(i) * entry, 16);
-            if (d.dwOfs == DIMOFS_X) dx += LONG(d.dwData), allX += LONG(d.dwData);
+            if (d.dwOfs == DIMOFS_X) dx += LONG(d.dwData), moved(LONG(d.dwData));
             else if (d.dwOfs == DIMOFS_Y) dy += LONG(d.dwData);
         }
         entries += LONG(n);
@@ -257,7 +270,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         for (DWORD k = 0; k < n; k++) {
             DIDEVICEOBJECTDATA d;
             memcpy(&d, buf + size_t(k) * entry, 16);
-            if (d.dwOfs == DIMOFS_X) allX += LONG(d.dwData);
+            if (d.dwOfs == DIMOFS_X) moved(LONG(d.dwData));
         }
         allEntries += LONG(n);
     }
@@ -265,6 +278,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         const LONG sent = g_sent;
         if (!sent || (!allEntries && !allOverflows))
             fprintf(g_out, "SKIP the moves sent didn't reach DirectInput (%ld sent, %ld entries, %ld reads failed)\n", sent, allEntries, failed);
+        else if (absolute)
+            CHECK(allX * 10 >= sent * 9 && farthest <= sent + 100, "DirectInput %s, absolute axes: %ld pixels sent, X %ld further in the end, "
+                  "%ld at most", seven ? "7" : "8", sent, allX, farthest);
         else  // (not CHECK: with a big buffer nothing is checked, only told)
             fprintf(g_out, "%s DirectInput %s%s: %ld pixels sent at 1000 a second, %ld read back in %ld entries (%ld at most in a frame), "
                          "%ld overflows\n",

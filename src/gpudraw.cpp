@@ -15,7 +15,14 @@
 
 namespace dd2d9 {
 
-GpuVb* NewGpuVb(Gpu& gpu) { return NewOwner<GpuVb>(gpu); }
+GpuVb* NewGpuVb(Gpu& gpu) {
+    GpuGuard l(gpu);  // (the presenter thread walks the owners with only the Gpu lock)
+    try {
+        return NewOwner<GpuVb>(gpu);
+    } catch (const std::bad_alloc&) {
+        return nullptr;  // (drawn from memory)
+    }
+}
 
 void DropGpuVb(GpuVb* v) {
     if (!v) return;
@@ -477,12 +484,15 @@ static std::vector<TlScan> g_segScan;  // several draws: each one's own scan
 
 // The vertices `n` indices from `firstIndex` on name (their x, y, z and rhw), after those in `to`.
 static void GatherUsed(const DrawFacts& f, std::vector<float>& to, UINT firstIndex, UINT n) {
+    const size_t at = to.size();
+    to.resize(at + size_t(n) * 4);
+    float* o = to.data() + at;
     for (UINT i = firstIndex; i < firstIndex + n; i++) {
         if (f.indices[i] >= f.vertexCount) continue;  // (the callers made such indices 0)
-        const size_t at = to.size();
-        to.resize(at + 4);
-        memcpy(&to[at], f.Vertex(f.indices[i]), 16);
+        memcpy(o, f.Vertex(f.indices[i]), 16);
+        o += 4;
     }
+    to.resize(size_t(o - to.data()));
 }
 
 static TlScan ScanGathered(const std::vector<float>& v) {
@@ -545,7 +555,7 @@ void GpuContext::Impl::WDepthKind(DrawFacts& f) {
 // instead, alone (those of a draw without indices with them). Everything else from the
 // range can only leave a 2D draw found 3D, as before. (1.11.6 scanned them alone always:
 // a copy for every index, which doubled the CPU's time in an indexed transformed draw.)
-static void ScanDraw(DrawFacts& f, bool wEmulate) {
+static void ScanDraw(DrawFacts& f) {
     if (!f.tl) return;
     TlScan& scan = f.scan;
     bool anyIndexed = !f.segs && f.indices;
@@ -577,7 +587,7 @@ static void ScanDraw(DrawFacts& f, bool wEmulate) {
         scan.flat = false;  // (2D: decided draw by draw, SegsApart)
     }
     if (!anyIndexed ||
-        !(scan.badRhw || scan.zOut || scan.maxRhw > scan.minRhw * 10000.0f || scan.maxRhw > kWNearest || wEmulate))
+        !(scan.badRhw || scan.zOut || scan.maxRhw > scan.minRhw * 10000.0f || scan.maxRhw > kWNearest || f.wScaled))
         return;
     std::vector<float>& used = g_usedTl;
     used.clear();
@@ -605,11 +615,11 @@ static void ScanDraw(DrawFacts& f, bool wEmulate) {
 static bool SegsApart(const DrawFacts& f, bool flatTest, bool wEmulate) {
     if (!f.tl || f.scan.badRhw) return true;  // (DrawPVerts' are transformed; bad rhw: the draw's smallest valid one)
     if (f.zEnabled && f.scan.zOut && !wEmulate) return true;  // (cut where their depth leaves 0 to 1: zsplit)
-    if (!flatTest && !wEmulate) return false;  // (only what's decided from them)
+    if (!flatTest && !f.wScaled) return false;  // (only what's decided from them)
     g_segScan.resize(f.segCount);
     for (UINT k = 0; k < f.segCount; k++) {
         const GpuContext::DrawSeg& g = f.segs[k];
-        if (g.indexed && wEmulate) {  // (its scale: from the vertices it uses, as in ScanDraw)
+        if (g.indexed && f.wScaled) {  // (its scale: from the vertices it uses, as in ScanDraw)
             g_segUsed.clear();
             GatherUsed(f, g_segUsed, g.firstIndex, g.indexCount);
             g_segScan[k] = ScanGathered(g_segUsed);
@@ -713,6 +723,11 @@ void GpuContext::Impl::SendProjection(float shift) {
     dev->SetTransform(D3DTS_PROJECTION, &m);
     projDirty = false;
     fogWSet = -1;  // (SetFogProjection's stand-in gone: table fog's depth by this one)
+    fogStandIn = false;
+}
+
+void GpuContext::Impl::EndFogStandIn() {
+    if (fogStandIn && !(rsMirror[D3DRS_FOGENABLE] == TRUE && FogPastZ())) SendProjection(PixelShift());
 }
 
 // The draw's triangles or lines cut at depth 0 and 1 (zsplit), a list of the pieces drawn in
@@ -801,9 +816,13 @@ bool GpuContext::Impl::FixTransformed(GpuContext& ctx, DrawFacts& f) {
     const bool cutting = f.zEnabled && scan.zOut && !fix.wz && f.primType != D3DPT_POINTLIST;
     // Fog in w's units through a projection that says z (FogPastZ, the game's own, Direct3D
     // 7): D3D9 given SetFogProjection's stand-in for w, as Direct3D 3-6's draws get it.
+    EndFogStandIn();
     if (rsMirror[D3DRS_FOGENABLE] == TRUE && FogPastZ() && (fogWSet < 0 || !ProjSaysW(&proj._11))) {
         static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        if (fogWSet < 0) ctx.SetFogProjection(kIdentity);  // (FogPastZ: w)
+        if (fogWSet < 0) {
+            ctx.SetFogProjection(kIdentity);  // (FogPastZ: w)
+            fogStandIn = true;
+        }
         NoteFogPastZ();  // (once for each fog mode)
     }
     const int fogDepth = TableFogDepth();
@@ -909,14 +928,11 @@ void GpuContext::Impl::TraceDraw(const DrawFacts& f) const {
               f.cutAt01 ? " CUT" : "");
 }
 
-void GpuContext::Impl::SetDecl(IDirect3DVertexDeclaration9* decl) {
+void GpuContext::Impl::UseDecl(IDirect3DVertexDeclaration9* decl) {
+    if (decl == gpu.lastDecl && gpu.lastDeclEpoch == g_deviceStateEpoch) return;
     dev->SetVertexDeclaration(decl);
     gpu.lastDecl = decl;
     gpu.lastDeclEpoch = g_deviceStateEpoch;
-}
-
-void GpuContext::Impl::UseDecl(IDirect3DVertexDeclaration9* decl) {
-    if (decl != gpu.lastDecl || gpu.lastDeclEpoch != g_deviceStateEpoch) SetDecl(decl);
 }
 
 void GpuContext::Impl::SetClipping(DWORD clipping) {
@@ -929,7 +945,7 @@ void GpuContext::Impl::SetClipping(DWORD clipping) {
 bool GpuContext::Impl::BindTlVs(const DrawFacts& f) {
     IDirect3DVertexDeclaration9* d4 = Decl(f.fvf, true);
     if (!d4) return false;
-    SetDecl(d4);
+    UseDecl(d4);
     UseVs(tlVs);
     VsConstF(0, &f.tlC[0][0], 2);
     VsConstB(f.tlB);
@@ -959,7 +975,7 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
 
     // What the vertices say.
     p.WDepthKind(f);
-    ScanDraw(f, p.wEmulate);
+    ScanDraw(f);
     const bool flatTest = p.MayBeFlat2D(f);
     if (segs && SegsApart(f, flatTest, p.wEmulate)) return DrawEach(*this, f);
     f.flat2d = flatTest && Flat2D(f.scan, p.rt->buf, &f.flatRect);
@@ -977,7 +993,6 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     // The states that go with the draw.
     IDirect3DVertexDeclaration9* decl = p.Decl(fvf);
     if (!decl) return;
-    p.UseDecl(decl);
     p.DepthStates(zEnabled);
     // Transformed vertices aren't clipped: the hardware of the era clamped their depth to
     // the depth range per pixel. With clipping, D3D9 cuts triangles where their z leaves
@@ -995,9 +1010,13 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     if (TracingFrame()) p.TraceDraw(f);
     p.gpu.OpenScene();
     f.tlB[7] = p.UsePs(f.useTlVs, f.useTlVs);  // (gpups: its table fog's depth, in t7)
-    if (f.useTlVs && !p.BindTlVs(f)) return;
+    if (f.useTlVs) {
+        if (!p.BindTlVs(f)) return;
+    } else {
+        p.UseDecl(decl);
+        p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
+    }
     if (p.planesSent) p.GamePlanes();
-    if (!f.useTlVs) p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
     p.IssueDraw(f.primType, f.verts, stride, f.vertexCount, f.indices, f.indexCount, f.primCount,
                 (!segs && f.verts == f.gameVerts) ? vb : nullptr);
     p.Drawn(zEnabled, f.flat2d, f.flatRect);
@@ -1058,28 +1077,25 @@ bool GpuContext::Impl::OverlayPass(bool zEnabled) const {
 
 // The depth bias and depth writes a draw goes with (overlaybias: see OverlayPass).
 void GpuContext::Impl::DepthStates(bool zEnabled) {
-    Impl& p = *this;
-    {
-        const bool overlay = p.OverlayPass(zEnabled);
-        const float bias = p.gameBias - (overlay ? float(g_config.overlayBias) / 65535.0f : 0.0f);
-        const float slope = overlay ? -1.0f : 0.0f;  // (slope-scaled: a pixel's depth change)
-        const bool write = p.zWrite && !overlay;
-        if (bias != p.biasSet) {
-            DWORD b;
-            memcpy(&b, &bias, 4);
-            p.dev->SetRenderState(D3DRS_DEPTHBIAS, b);
-            p.biasSet = bias;
-        }
-        if (slope != p.slopeSet) {
-            DWORD b;
-            memcpy(&b, &slope, 4);
-            p.dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, b);
-            p.slopeSet = slope;
-        }
-        if (write != p.zWriteSet) {
-            p.dev->SetRenderState(D3DRS_ZWRITEENABLE, write);
-            p.zWriteSet = write;
-        }
+    const bool overlay = OverlayPass(zEnabled);
+    const float bias = gameBias - (overlay ? float(g_config.overlayBias) / 65535.0f : 0.0f);
+    const float slope = overlay ? -1.0f : 0.0f;  // (slope-scaled: a pixel's depth change)
+    const bool write = zWrite && !overlay;
+    if (bias != biasSet) {
+        DWORD b;
+        memcpy(&b, &bias, 4);
+        dev->SetRenderState(D3DRS_DEPTHBIAS, b);
+        biasSet = bias;
+    }
+    if (slope != slopeSet) {
+        DWORD b;
+        memcpy(&b, &slope, 4);
+        dev->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, b);
+        slopeSet = slope;
+    }
+    if (write != zWriteSet) {
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, write);
+        zWriteSet = write;
     }
 }
 

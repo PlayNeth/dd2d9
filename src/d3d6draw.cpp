@@ -566,8 +566,8 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
         for (DWORD i = lo; i <= hi && i < n; i++) any = any || vbClip[i];
         if (any) {
             const Layout in(fvf);
-            t_pverts.resize(n);
-            for (DWORD i = 0; i < n; i++) {
+            if (t_pverts.size() < n) t_pverts.resize(n);
+            for (DWORD i = lo; i <= hi && i < n; i++) {  // (those drawn)
                 const uint8_t* s = v + size_t(i) * stride;
                 const float* f = reinterpret_cast<const float*>(s);
                 PVert& p = t_pverts[i];
@@ -736,6 +736,10 @@ HRESULT VBuf::ProcessVertices(DWORD op, DWORD dst, DWORD n, IDirect3DVertexBuffe
         // clipped draw doesn't take it for clip coordinates by a code an earlier
         // ProcessVertices left (as DX7's, V §8.5 step 8).
         if (!clip.empty()) clip[dst + i] = p.code;
+    }
+    if (gpuVb) {  // optimized: its GPU copy is old now, and it isn't static (drawn from memory)
+        DropGpuVb(gpuVb);
+        gpuVb = nullptr;
     }
     return D3D_OK;
 } catch (const std::bad_alloc&) {  // (the scratch vertices: as DrawCommon)

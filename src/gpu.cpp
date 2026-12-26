@@ -122,7 +122,6 @@ static D3DPRESENT_PARAMETERS DeviceParams(HWND window, UINT w, UINT h) {
 Gpu::~Gpu() {
     Lock();
     Release();
-    DiscardSprites(*this);
     Unlock();
     DeleteCriticalSection(&lock_);
 }
@@ -547,6 +546,7 @@ void Gpu::ReleaseResources() {
 
 void Gpu::Release() {
     CloseScene();
+    DiscardSprites(*this);  // (its shaders and maps are this device's; what was queued is drawn: Lock)
     DeviceStateChanged();
     const std::vector<Owner*> owners = owners_;  // an owner may remove itself meanwhile
     owners_.clear();

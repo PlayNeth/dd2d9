@@ -503,11 +503,11 @@ MCIERROR SendCommand(SendCommandFn real, MCIDEVICEID id, UINT msg, DWORD_PTR fla
 }
 
 MCIERROR WINAPI HookSendCommandA(MCIDEVICEID id, UINT msg, DWORD_PTR flags, DWORD_PTR parms) {
-    return SendCommand(g_sendCommandA, id, msg, flags, parms);
+    return SendCommand(DD2D9_NEXT(g_sendCommandA), id, msg, flags, parms);
 }
 
 MCIERROR WINAPI HookSendCommandW(MCIDEVICEID id, UINT msg, DWORD_PTR flags, DWORD_PTR parms) {
-    return SendCommand(g_sendCommandW, id, msg, flags, parms);
+    return SendCommand(DD2D9_NEXT(g_sendCommandW), id, msg, flags, parms);
 }
 
 // The command strings' devices by ID (winmm's mciGetDeviceIDA).

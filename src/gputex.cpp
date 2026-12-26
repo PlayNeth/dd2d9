@@ -611,10 +611,10 @@ IDirect3DTexture9* EnsurePalIndex(Gpu& gpu, IDirect3DDevice9* d, Surface* s, boo
     const Format& f = s->buf->fmt;
     if (!f.pal8 || s->NextMipLevel() || (s->desc.ddsCaps.dwCaps2 & DDSCAPS2_CUBEMAP)) return nullptr;
     if (s->gpuTex && s->gpuTex->gpu != &gpu) return nullptr;
+    Buffer* b = s->buf;
+    if (b->gpu && b->cpuStale && b->gpu->surf) return nullptr;  // (drawn into by Direct3D: EnsureTex's copy, on the GPU)
     if (!s->gpuTex) s->gpuTex = NewOwner<GpuTex>(gpu, s);
     GpuTex* t = s->gpuTex;
-    Buffer* b = s->buf;
-    if (b->gpu && b->cpuStale && b->gpu->surf) ReadBack(gpu, d, b->gpu);  // (drawn into by Direct3D)
     D3DSURFACE_DESC ld;
     if (t->idx && (FAILED(t->idx->GetLevelDesc(0, &ld)) || ld.Width != UINT(b->w) || ld.Height != UINT(b->h))) t->DropIdx();
     if (!t->idx) {

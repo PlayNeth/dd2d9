@@ -203,6 +203,12 @@ int RunTexOps() {
     cases.push_back({"both on tfactor", {{D3DTOP_ADD, F | CM | AR, D, D3DTOP_ADD, F | CM, D, -1}, off}, false});
     cases.push_back({"blend by texture alpha, no texture arg",
                      {{D3DTOP_BLENDTEXTUREALPHA, D, F, D3DTOP_BLENDTEXTUREALPHAPM, D, F, 0}, off}, false});
+    // Those that read the first argument's alpha for the colour, from TFACTOR and a complement.
+    for (DWORD op : {D3DTOP_MODULATEALPHA_ADDCOLOR, D3DTOP_MODULATECOLOR_ADDALPHA, D3DTOP_MODULATEINVALPHA_ADDCOLOR,
+                     D3DTOP_MODULATEINVCOLOR_ADDALPHA}) {
+        cases.push_back({kOpNames[op], {{op, F, D, D3DTOP_SELECTARG1, D, D, -1}, off}, false});
+        cases.push_back({kOpNames[op], {{op, T | CM, D, D3DTOP_SELECTARG1, D, D, 0}, off}, false});
+    }
     cases.push_back({"specular arg", {{D3DTOP_ADD, S, D, D3DTOP_SELECTARG1, D, S, -1}, off}, false});
     // Two stages, the second blending by the current alpha; alpha op off in stage 1.
     cases.push_back({"two stages",

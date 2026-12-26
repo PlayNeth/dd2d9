@@ -190,6 +190,38 @@ HRESULT Device::F1::GetPickRecords(DWORD* n, D3DPICKRECORD* recs) {
     return D3D_OK;
 }
 
+// The colours and texture coordinates of execGpu[id]'s vertices, made on the CPU as its
+// PROCESSVERTICES would have: with the matrices, the material and the states of that moment,
+// not of now. Their positions and clip codes are in the TL buffer already.
+void Device::LightExec(int id) {
+    ExecGpu& g = execGpu[size_t(id)];
+    if (execLit.size() < g.n) execLit.resize(g.n);
+    struct Then {  // (put back however this ends)
+        Device* d;
+        ExecGpu& g;
+        Then(Device* d, ExecGpu& g) : d(d), g(g) { Swap(); }
+        ~Then() { Swap(); }
+        void Swap() {
+            std::swap(d->world, g.world);
+            std::swap(d->view, g.view);
+            std::swap(d->curMat, g.mat);
+            std::swap(d->ls, g.ls);
+            std::swap(d->rs[28], g.fogOn);
+            std::swap(d->rs[29], g.specOn);
+            std::swap(d->rs[48], g.rangeFog);
+        }
+    } then(this, g);
+    TransformVerts(this, g.src, 32, g.fvf, g.n, false, g.lit, false, execLit.data());
+    for (DWORD k = 0; k < g.n; k++) {
+        if (tlGpu[g.dest + k] != id) continue;  // (another PROCESSVERTICES' since)
+        PVert& o = tl[g.dest + k];
+        o.diffuse = execLit[k].diffuse;
+        o.specular = execLit[k].specular;
+        memcpy(o.tex[0], execLit[k].tex[0], sizeof(o.tex[0]));
+    }
+    g.done = true;
+}
+
 // ---------------------------------------------------------------- Execute (C §6.2)
 
 HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
@@ -221,7 +253,7 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
     D3DPRIMITIVETYPE batchType = D3DPT_TRIANGLELIST;
     // gpuexec=on: PROCESSVERTICES' transforms drawn by the lighting vertex
     // shader (GpuContext::DrawLit) where every vertex of the primitives waiting came from the
-    // same one; else those transforms are lit on the CPU now, with the states as they are now.
+    // same one; else those transforms are lit on the CPU now (LightExec).
     const bool gpuExec = g_config.gpuMesh && g_config.gpuExec && kind != kRamp;
     execGpu.clear();
     execLights.clear();
@@ -287,9 +319,7 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
             for (WORD i : batch) {
                 const int b = i < tlGpu.size() ? tlGpu[i] : -1;
                 if (b < 0 || execGpu[size_t(b)].done) continue;
-                ExecGpu& g = execGpu[size_t(b)];
-                TransformVerts(this, g.src, 32, g.fvf, g.n, flags == D3DEXECUTE_CLIPPED, g.lit, false, &tl[g.dest]);
-                g.done = true;
+                LightExec(b);
             }
             DrawPVertsBatch(this, batchType, tl.data(), DWORD(tl.size()), batch.data(), parts,
                             flags == D3DEXECUTE_CLIPPED && !copied);
@@ -573,7 +603,8 @@ HRESULT Device::ExecuteI(ExecBuf* eb, DWORD flags) {
                     // clipper's); the rest is the shader's.
                     const DWORD codes =
                         TransformVerts(this, src, 32, fvf, n, flags == D3DEXECUTE_CLIPPED, lit, true, &tl[p.wDest], 1, 0);
-                    execGpu.push_back({src, fvf, p.wDest, n, lit, false, codes != 0, lp, execLights.size()});
+                    execGpu.push_back({src, fvf, p.wDest, n, lit, false, codes != 0, lp, execLights.size(),
+                                       world, view, curMat, ls, rs[28], rs[29], rs[48]});
                     const auto* l4 = reinterpret_cast<const std::array<float, 4>*>(&L[0][0]);
                     execLights.insert(execLights.end(), l4, l4 + lp.nLights * 8);
                     std::fill(tlGpu.begin() + p.wDest, tlGpu.begin() + p.wDest + n, int(execGpu.size() - 1));

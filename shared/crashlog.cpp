@@ -183,7 +183,7 @@ bool LooksReturned(const StackModule& m, ULONG_PTR a) {
             code = (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) && a >= m.base + sec->VirtualAddress + 8 &&
                    a < m.base + sec->VirtualAddress + sec->Misc.VirtualSize;
     }
-    if (!code) return false;
+    if (!code || !Readable(reinterpret_cast<const void*>(a - 7), 7)) return false;  // (unloaded since, or protected)
     const auto* p = reinterpret_cast<const BYTE*>(a);
     if (p[-5] == 0xE8) return true;
     for (int len = 2; len <= 7; len++)

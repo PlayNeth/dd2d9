@@ -81,6 +81,13 @@ public:
 
 // ---------------------------------------------------------------- vertex buffer
 
+// The surface as a target the device draws colour into, or null: SetRenderTarget switches to one
+// of another format too (a Z buffer, luminance, a bump map), and nothing is drawn then.
+inline Surface* ColourTarget(Surface* s) {
+    const Format& f = s->buf->fmt;
+    return f.zbuf || f.fourcc || f.CopyOnly() ? nullptr : s;
+}
+
 class VertexBuffer7 final : public IDirect3DVertexBuffer7 {
 public:
     VertexBuffer7(Direct3D7* d3d, const D3DVERTEXBUFFERDESC& d) : d3d_(d3d), caps_(d.dwCaps), fvf_(d.dwFVF), count_(d.dwNumVertices) {

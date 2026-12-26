@@ -84,22 +84,6 @@ bool WriteSlot(void** slot, void* value) {
     return true;
 }
 
-// Whether [p, p + n) is committed memory that can be read: a packed or protected module may
-// have freed or protected parts of its image, and this runs in the loader's notification,
-// where a fault takes the process down at the game's LoadLibrary.
-bool Readable(const void* p, size_t n) {
-    uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    const uintptr_t end = a + n;
-    while (a < end) {
-        MEMORY_BASIC_INFORMATION mi;
-        if (!VirtualQuery(reinterpret_cast<const void*>(a), &mi, sizeof(mi)) || mi.State != MEM_COMMIT ||
-            (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-            return false;
-        a = reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize;
-    }
-    return true;
-}
-
 template <typename T>
 T ReadUnaligned(const void* p) {
     T v;

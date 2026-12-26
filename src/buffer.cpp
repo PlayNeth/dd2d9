@@ -3,6 +3,8 @@
 #include "convert.h"
 #include "gpures.h"
 
+#include <emmintrin.h>
+
 #include <new>
 
 namespace dd2d9 {
@@ -251,7 +253,11 @@ HDC Buffer::GetDC() {
 void Buffer::CopyToShadow() {
     const LONG sp = DibPitch(w, fmt), row = LONG(fmt.RowBytes(DWORD(w)));
     for (int y = 0; y < h; y++) memcpy(shadowBits + y * sp, Row(y), size_t(row));
-    shadowWas.assign(shadowBits, shadowBits + size_t(sp) * size_t(h));
+    try {
+        shadowWas.assign(shadowBits, shadowBits + size_t(sp) * size_t(h));
+    } catch (const std::bad_alloc&) {
+        shadowWas.clear();  // (EndDC then copies all of it back)
+    }
 }
 
 // Only what GDI changed goes back: GetDC is allowed on a locked surface, and on XP the DC
@@ -270,7 +276,16 @@ void Buffer::EndDC() {  // (GdiFlush done by the caller)
         }
         const uint8_t* was = shadowWas.data() + size_t(y) * size_t(sp);
         if (!memcmp(now, was, size_t(row))) continue;
-        for (LONG i = 0; i < row; i++)
+        LONG i = 0;
+        for (; i + 16 <= row; i += 16) {
+            const __m128i n = _mm_loadu_si128(reinterpret_cast<const __m128i*>(now + i));
+            const int same = _mm_movemask_epi8(_mm_cmpeq_epi8(n, _mm_loadu_si128(reinterpret_cast<const __m128i*>(was + i))));
+            if (same == 0) _mm_storeu_si128(reinterpret_cast<__m128i*>(mem + i), n);
+            else if (same != 0xFFFF)
+                for (int k = 0; k < 16; k++)
+                    if (!(same >> k & 1)) mem[i + k] = now[i + k];
+        }
+        for (; i < row; i++)
             if (now[i] != was[i]) mem[i] = now[i];
     }
 }

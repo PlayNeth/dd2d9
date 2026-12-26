@@ -65,9 +65,6 @@ static bool ResolveDepth(QuadPass& pass, Gpu& gpu, IDirect3DDevice9* d, GpuSurf*
     return true;
 }
 
-// The depth the GPU has, into the CPU copy (in its format, its stencil bits kept): the
-// pending depth fills applied first. `part`: only that rectangle (at most kZTile square),
-// the rest of the CPU copy left as it was (still behind). false: not read. Gpu lock held.
 // Four depths (0 to 1 as floats) as a Z buffer's words, each as ReadBackDepth's `word` makes
 // one where the largest value fits 31 bits: clamped (not a number: 0), times `scale` plus a
 // half as doubles, truncated, shifted into place.
@@ -80,6 +77,9 @@ static inline __m128i Words4(const float* from, double scale, DWORD shift, DWORD
     return _mm_and_si128(_mm_sll_epi32(_mm_unpacklo_epi64(lo, hi), _mm_cvtsi32_si128(int(shift))), _mm_set1_epi32(int(mask)));
 }
 
+// The depth the GPU has, into the CPU copy (in its format, its stencil bits kept): the
+// pending depth fills applied first. `part`: only that rectangle (at most kZTile square),
+// the rest of the CPU copy left as it was (still behind). false: not read. Gpu lock held.
 bool ReadBackDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g, const RECT* part) {
     Buffer* b = g->buf;
     b->FlushClear();
@@ -192,11 +192,9 @@ void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
     const DWORD bytes = b->fmt.Bytes();
     const float inv = maxv ? 1.0f / float(maxv) : 0.0f;
     const bool narrow = maxv <= 0x7FFFFFFF;
-#ifdef __SSE2__
     const __m128i zero = _mm_setzero_si128(), vmask = _mm_set1_epi32(int(mask));
     const __m128i vshift = _mm_cvtsi32_si128(int(shift));
     const __m128 vinv = _mm_set1_ps(inv);
-#endif
     for (LONG y = rc.top; y < rc.bottom; y++) {
         float* dst = reinterpret_cast<float*>(static_cast<uint8_t*>(lr.pBits) + size_t(y - rc.top) * lr.Pitch);
         const uint8_t* row = b->Row(y);
@@ -204,13 +202,11 @@ void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
         const uint8_t* px = row + size_t(rc.left) * bytes;
         if (bytes == 2) {  // (the usual sizes as their own words)
             LONG x = 0;
-#ifdef __SSE2__
             for (; narrow && x + 4 <= n; x += 4) {
                 const __m128i v = _mm_unpacklo_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(px + size_t(x) * 2)), zero);
                 const __m128i u = _mm_srl_epi32(_mm_and_si128(v, vmask), vshift);
                 _mm_storeu_ps(dst + x, _mm_mul_ps(_mm_cvtepi32_ps(u), vinv));
             }
-#endif
             for (; x < n; x++) {
                 uint16_t v;
                 memcpy(&v, px + size_t(x) * 2, 2);
@@ -218,13 +214,11 @@ void UploadDepth(Gpu& gpu, IDirect3DDevice9* d, GpuSurf* g) {
             }
         } else if (bytes == 4) {
             LONG x = 0;
-#ifdef __SSE2__
             for (; narrow && x + 4 <= n; x += 4) {
                 const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(px + size_t(x) * 4));
                 const __m128i u = _mm_srl_epi32(_mm_and_si128(v, vmask), vshift);
                 _mm_storeu_ps(dst + x, _mm_mul_ps(_mm_cvtepi32_ps(u), vinv));
             }
-#endif
             for (; x < n; x++) {
                 uint32_t v;
                 memcpy(&v, px + size_t(x) * 4, 4);

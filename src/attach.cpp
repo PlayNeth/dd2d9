@@ -43,7 +43,7 @@ static bool FlipCompatible(const Surface* a, const Surface* b) {
 // Checks in ddraw.dll's order (spec: re/spec/surface-other.md, AddAttachedSurface).
 // `ifaceVer` is the interface called, `attacheeVersion` that of the pointer passed (whose
 // reference the attachment holds).
-HRESULT Surface::AddAttachedSurface(Surface* s, int ifaceVer, int attacheeVersion) {
+HRESULT Surface::AddAttachedSurface(Surface* s, int ifaceVer, int attacheeVersion) try {
     if (!s) return DDERR_INVALIDPARAMS;
     const DWORD tc = desc.ddsCaps.dwCaps, ac = s->desc.ddsCaps.dwCaps;
     // IDirectDrawSurface7 attaches Z buffers only (to anything but a Z buffer, or the other way round).
@@ -90,6 +90,8 @@ HRESULT Surface::AddAttachedSurface(Surface* s, int ifaceVer, int attacheeVersio
     attached.push_back(s);
     attachRefs.push_back({s, slot, NextAttachSeq()});
     return DD_OK;
+} catch (const std::bad_alloc&) {  // (AttachList)
+    return DDERR_OUTOFMEMORY;
 }
 
 // A flip ring's back buffer count is kept by its front (the one created with
@@ -228,7 +230,7 @@ HRESULT Surface::DetachOne(Surface* s, int slot) {
 
 // As ddraw.dll: without a surface, everything attached goes, newest first, up to the
 // first that can't (a part of the surface's own complex structure).
-HRESULT Surface::DeleteAttachedSurface(DWORD flags, Surface* s, int ifaceVersion) {
+HRESULT Surface::DeleteAttachedSurface(DWORD flags, Surface* s, int ifaceVersion) try {
     if (flags) return DDERR_INVALIDPARAMS;
     if (IsLost() || (s && s->IsLost())) return DDERR_SURFACELOST;
     if (s) return DetachOne(s, SlotFor(ifaceVersion));
@@ -238,6 +240,8 @@ HRESULT Surface::DeleteAttachedSurface(DWORD flags, Surface* s, int ifaceVersion
         if (FAILED(hr)) return hr;
     }
     return DD_OK;
+} catch (const std::bad_alloc&) {  // (AttachList)
+    return DDERR_OUTOFMEMORY;
 }
 
 HRESULT Surface::EnumAttachedSurfaces(int v, void* ctx, void* callback) {
@@ -284,7 +288,7 @@ HRESULT Surface::EnumAttachedSurfaces(int v, void* ctx, void* callback) {
 }
 
 // As ddraw.dll: the newest attachment that has every requested bit (at least one).
-HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ifaceVer) {
+HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ifaceVer) try {
     if (IsLost()) return DDERR_SURFACELOST;
     if (ifaceVer >= 4 && (caps.dwCaps & 0x03000000)) return DDERR_INVALIDCAPS;  // reserved bits
     if (!(caps.dwCaps | caps.dwCaps2 | caps.dwCaps3 | caps.dwCaps4)) return DDERR_NOTFOUND;
@@ -322,6 +326,8 @@ HRESULT Surface::GetAttachedSurface(const DDSCAPS2& caps, Surface** out, int ifa
         }
     }
     return DDERR_NOTFOUND;
+} catch (const std::bad_alloc&) {  // (AttachList)
+    return DDERR_OUTOFMEMORY;
 }
 
 HRESULT Surface::Flip(Surface* target, DWORD flags, bool own) {

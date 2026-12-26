@@ -124,6 +124,8 @@ run di8mouse         'log=1'              b   di8mouse.txt di8mouse.exe auto
 run di8mouse-7       'log=1'              b   di8mouse.txt di8mouse.exe auto 7
 run di8mouse-com     'log=1'              b   di8mouse.txt di8mouse.exe auto com
 run di8mouse-7-com   'log=1'              b   di8mouse.txt di8mouse.exe auto 7 com
+run di8mouse-abs     'log=1'              b   di8mouse.txt di8mouse.exe auto abs
+run di8mouse-7-abs   'log=1'              b   di8mouse.txt di8mouse.exe auto 7 abs
 run modes            'log=1'              b   ddtest.txt   ddtest.exe modes
 run modes-classic    'modes=classic'      b   ddtest.txt   ddtest.exe modes classic
 run modes-list       'modes=640x480,1024x768,800x600' b ddtest.txt ddtest.exe modes list
@@ -155,6 +157,8 @@ run threads3d-allcpus 'cpus=0'            b   losstest.txt losstest.exe threads3
 SHIM=fifo
 run stall            $'display=window\nfilter=point' b losstest.txt losstest.exe stall
 SHIM=
+run statetest        'display=borderless' b   statetest.txt statetest.exe
+run statetest-ffp    $'display=borderless\ngpups=off' b statetest.txt statetest.exe
 run logtest          'log=1'              b   logtest.txt  logtest.exe
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2

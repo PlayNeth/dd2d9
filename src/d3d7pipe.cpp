@@ -4,9 +4,7 @@
 #include "d3d7int.h"
 
 #include <cmath>
-#ifdef __SSE2__
 #include <emmintrin.h>
-#endif
 
 namespace dd2d9 {
 namespace d7 {
@@ -14,7 +12,6 @@ namespace d7 {
 // Vertex blending (V §9): the point p's (homogeneous) results through the world matrices,
 // weighted: weights[k] for the first `blend` of them, the last 1 - their sum.
 void BlendPoint(const float* p, const float* weights, DWORD blend, const D3DMATRIX* const* worlds, float out[4]) {
-#ifdef __SSE2__
     __m128 acc = _mm_setzero_ps();
     const __m128 px = _mm_set1_ps(p[0]), py = _mm_set1_ps(p[1]), pz = _mm_set1_ps(p[2]);
     float sum = 0;
@@ -29,19 +26,6 @@ void BlendPoint(const float* p, const float* weights, DWORD blend, const D3DMATR
         acc = _mm_add_ps(acc, _mm_mul_ps(r, _mm_set1_ps(w)));
     }
     _mm_storeu_ps(out, acc);
-#else
-    out[0] = out[1] = out[2] = out[3] = 0;
-    float sum = 0;
-    for (DWORD k = 0; k <= blend; k++) {
-        const float w = k < blend ? weights[k] : 1.0f - sum;
-        if (k < blend) sum += w;
-        const D3DMATRIX& M = *worlds[k];
-        out[0] += (p[0] * M._11 + p[1] * M._21 + p[2] * M._31 + M._41) * w;
-        out[1] += (p[0] * M._12 + p[1] * M._22 + p[2] * M._32 + M._42) * w;
-        out[2] += (p[0] * M._13 + p[1] * M._23 + p[2] * M._33 + M._43) * w;
-        out[3] += (p[0] * M._14 + p[1] * M._24 + p[2] * M._34 + M._44) * w;
-    }
-#endif
 }
 
 // m's inverse, row by row as a D3DMATRIX; false when it has none.
@@ -117,16 +101,13 @@ DWORD Device7::ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool ex
     const DWORD planesOn = rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F;
     const D3DVIEWPORT7& vp = vp_;
     DWORD orCodes = 0, andC = 0xFFF;
-#ifdef __SSE2__
     const __m128 vp0 = _mm_loadu_ps(&vpm._11), vp1 = _mm_loadu_ps(&vpm._21);
     const __m128 vp2 = _mm_loadu_ps(&vpm._31), vp3 = _mm_loadu_ps(&vpm._41);
-#endif
     for (DWORD i = 0; i < n; i++) {
         const float* p = reinterpret_cast<const float*>(static_cast<const uint8_t*>(v) + size_t(i) * stride);
         // The world-space point (homogeneous: a world matrix may have a w column).
         float wp[4];
         BlendPoint(p, p + 3, blend, worlds, wp);
-#ifdef __SSE2__
         alignas(16) float clip[4];
         const __m128 c = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(wp[0]), vp0),
                                                _mm_mul_ps(_mm_set1_ps(wp[1]), vp1)),
@@ -134,12 +115,6 @@ DWORD Device7::ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool ex
                                                _mm_mul_ps(_mm_set1_ps(wp[3]), vp3)));
         _mm_store_ps(clip, c);
         const float cx = clip[0], cy = clip[1], cz = clip[2], cw = clip[3];
-#else
-        const float cx = wp[0] * vpm._11 + wp[1] * vpm._21 + wp[2] * vpm._31 + wp[3] * vpm._41;
-        const float cy = wp[0] * vpm._12 + wp[1] * vpm._22 + wp[2] * vpm._32 + wp[3] * vpm._42;
-        const float cz = wp[0] * vpm._13 + wp[1] * vpm._23 + wp[2] * vpm._33 + wp[3] * vpm._43;
-        const float cw = wp[0] * vpm._14 + wp[1] * vpm._24 + wp[2] * vpm._34 + wp[3] * vpm._44;
-#endif
         const DWORD code = ClipCode01((cx + cw) * 0.5f, (cy + cw) * 0.5f, cz, cw) | PlaneCodes(wp, planesOn);
         orCodes |= code;
         andC &= code;
@@ -209,19 +184,16 @@ HRESULT Device7::ComputeSphereVisibility(D3DVECTOR* centers, D3DVALUE* radii, DW
     MatMul(&wv, world_, view_);
     MatMul(&wvp, wv, proj_);
     const DWORD planesOn = rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F;
-#ifdef __SSE2__
     const __m128 m0 = _mm_loadu_ps(&wvp._11), m1 = _mm_loadu_ps(&wvp._21);
     const __m128 m2 = _mm_loadu_ps(&wvp._31), m3 = _mm_loadu_ps(&wvp._41);
     const __m128 w0 = _mm_loadu_ps(&world_._11), w1 = _mm_loadu_ps(&world_._21);
     const __m128 w2 = _mm_loadu_ps(&world_._31), w3 = _mm_loadu_ps(&world_._41);
-#endif
     for (DWORD s = 0; s < n; s++) {
         DWORD uni = 0, inter = 0xFFF;
         for (int k = 0; k < 8; k++) {
             const float x = centers[s].x + ((k & 1) ? radii[s] : -radii[s]);
             const float y = centers[s].y + ((k & 2) ? radii[s] : -radii[s]);
             const float z = centers[s].z + ((k & 4) ? radii[s] : -radii[s]);
-#ifdef __SSE2__
             const __m128 vx = _mm_set1_ps(x), vy = _mm_set1_ps(y), vz = _mm_set1_ps(z);
             alignas(16) float clip[4];
             _mm_store_ps(clip, _mm_add_ps(_mm_add_ps(_mm_mul_ps(vx, m0), _mm_mul_ps(vy, m1)),
@@ -235,19 +207,6 @@ HRESULT Device7::ComputeSphereVisibility(D3DVECTOR* centers, D3DVALUE* radii, DW
                 wp[3] = 1.0f;
                 code |= PlaneCodes(wp, planesOn);
             }
-#else
-            const float cx = x * wvp._11 + y * wvp._21 + z * wvp._31 + wvp._41;
-            const float cy = x * wvp._12 + y * wvp._22 + z * wvp._32 + wvp._42;
-            const float cz = x * wvp._13 + y * wvp._23 + z * wvp._33 + wvp._43;
-            const float cw = x * wvp._14 + y * wvp._24 + z * wvp._34 + wvp._44;
-            // D3D's -w..w x/y volume as the front end's 0..w one.
-            DWORD code = ClipCode01((cx + cw) * 0.5f, (cy + cw) * 0.5f, cz, cw);
-            if (planesOn) {
-                const Vec3 wx = XformPoint({x, y, z}, world_);  // user clip planes are in world space
-                const float wp[4] = {wx.x, wx.y, wx.z, 1.0f};
-                code |= PlaneCodes(wp, planesOn);
-            }
-#endif
             uni |= code;
             inter &= code;
         }
@@ -609,6 +568,7 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     static float L[kLitMaxLights * 8][4];  // (g_lock held)
     UINT nl = 0;
     for (const Light& s : lights_) {
+        if (!b[0]) break;  // (LIGHTING off: here for the table fog alone)
         if (!s.set || !s.enabled) continue;
         if (nl == (variant ? kLitVariantLights : kLitMaxLights)) return false;
         const D3DLIGHT7& l = s.l;
@@ -688,14 +648,12 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
     const DWORD planesOn = clip ? dev->rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F : 0;
     const bool fog = VertexFogOn(dev->rs_);
     DWORD orCodes = 0, andCodes = 0xFFFF;
-#ifdef __SSE2__
     const __m128 m0 = _mm_loadu_ps(&wvp._11), m1 = _mm_loadu_ps(&wvp._21);
     const __m128 m2 = _mm_loadu_ps(&wvp._31), m3 = _mm_loadu_ps(&wvp._41);
     const __m128 v0 = _mm_loadu_ps(&vp4._11), v1 = _mm_loadu_ps(&vp4._21);
     const __m128 v2 = _mm_loadu_ps(&vp4._31), v3 = _mm_loadu_ps(&vp4._41);
     const __m128 wr0 = _mm_loadu_ps(&dev->world_._11), wr1 = _mm_loadu_ps(&dev->world_._21);
     const __m128 wr2 = _mm_loadu_ps(&dev->world_._31), wr3 = _mm_loadu_ps(&dev->world_._41);
-#endif
     for (DWORD i = 0; i < count; i++) {
         const uint8_t* v = src + size_t(i) * srcStride;
         uint8_t* o = dstVb->mem_.data() + size_t(dstIndex + i) * dstVb->stride_;
@@ -712,7 +670,6 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
             float acc[4];
             BlendPoint(p, weights, blend, worlds, acc);
             memcpy(wp, acc, sizeof(wp));
-#ifdef __SSE2__
             alignas(16) float point[4];
             const __m128 c = _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(acc[0]), v0),
                                                    _mm_mul_ps(_mm_set1_ps(acc[1]), v1)),
@@ -720,18 +677,10 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
                                                    _mm_mul_ps(_mm_set1_ps(acc[3]), v3)));
             _mm_store_ps(point, c);
             cx = point[0], cy = point[1], cz = point[2], cw = point[3];
-#else
-            const D3DMATRIX& V = vp4;  // view x projection
-            cx = acc[0] * V._11 + acc[1] * V._21 + acc[2] * V._31 + acc[3] * V._41;
-            cy = acc[0] * V._12 + acc[1] * V._22 + acc[2] * V._32 + acc[3] * V._42;
-            cz = acc[0] * V._13 + acc[1] * V._23 + acc[2] * V._33 + acc[3] * V._43;
-            cw = acc[0] * V._14 + acc[1] * V._24 + acc[2] * V._34 + acc[3] * V._44;
-#endif
             // Lighting below works in world space through view only (the blended point).
             const float aw = acc[3] != 0.0f ? 1.0f / acc[3] : 1.0f;
             pos = {acc[0] * aw, acc[1] * aw, acc[2] * aw};
         } else {
-#ifdef __SSE2__
             const __m128 px = _mm_set1_ps(pos.x), py = _mm_set1_ps(pos.y), pz = _mm_set1_ps(pos.z);
             alignas(16) float point[4];
             _mm_store_ps(point, _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, m0), _mm_mul_ps(py, m1)),
@@ -741,19 +690,6 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
                 _mm_storeu_ps(wp, _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, wr0), _mm_mul_ps(py, wr1)),
                                              _mm_add_ps(_mm_mul_ps(pz, wr2), wr3)));
             }
-#else
-            cx = pos.x * wvp._11 + pos.y * wvp._21 + pos.z * wvp._31 + wvp._41;
-            cy = pos.x * wvp._12 + pos.y * wvp._22 + pos.z * wvp._32 + wvp._42;
-            cz = pos.x * wvp._13 + pos.y * wvp._23 + pos.z * wvp._33 + wvp._43;
-            cw = pos.x * wvp._14 + pos.y * wvp._24 + pos.z * wvp._34 + wvp._44;
-            if (planesOn) {
-                const D3DMATRIX& W = dev->world_;
-                wp[0] = pos.x * W._11 + pos.y * W._21 + pos.z * W._31 + W._41;
-                wp[1] = pos.x * W._12 + pos.y * W._22 + pos.z * W._32 + W._42;
-                wp[2] = pos.x * W._13 + pos.y * W._23 + pos.z * W._33 + W._43;
-                wp[3] = pos.x * W._14 + pos.y * W._24 + pos.z * W._34 + W._44;
-            }
-#endif
         }
         // The front end's 0..w clip volume (V §7.3).
         const float fx = (cx + cw) * 0.5f, fy = (cy + cw) * 0.5f;

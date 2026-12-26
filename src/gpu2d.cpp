@@ -306,8 +306,7 @@ bool GpuSprite(Surface* dst, const RECT& d, Surface* src, const RECT& s, const s
     // When `src` is a GPU render target, always avoid a ReadBack by drawing on the GPU.
     if (mapped && !gpuSrc && !(db->gpu && db->cpuStale && !db->gpu2d)) return false;
     if (gpuSrc && (sb->gpuStale || sb->gpu->depth || !sb->gpu->surf || sb->gpu->gpu != &dst->dd->GetGpu())) return false;
-    // The same layout (for a non-keyed GPU source, any compatible target when converted; for CPU
-    // or keyed sources, matching format without alpha, not palettized or FourCC).
+    // The same layout, without alpha, not palettized or FourCC.
     const Format& f = sb->fmt;
     if (!(f == db->fmt) || f.Palettized() || f.fourcc || f.CopyOnly() || f.zbuf || f.a || f.bpp < 16) return false;
     if (src->NextMipLevel() || (src->desc.ddsCaps.dwCaps2 & DDSCAPS2_CUBEMAP)) return false;

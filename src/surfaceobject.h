@@ -158,7 +158,7 @@ public:
 
     HRESULT Usable() const;  // what GetClipList fails with, if it does (g_lock held)
     // Rectangles a blit to `target` may touch, in the target's coordinates.
-    std::vector<RECT> Region(const Surface* target) const;
+    void Region(const Surface* target, std::vector<RECT>* out) const;  // (added to `out`)
 
     HWND hwnd = nullptr;
     bool fromDD1 = false;     // made through IDirectDraw: SetClipList takes any header

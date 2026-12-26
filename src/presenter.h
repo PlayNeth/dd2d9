@@ -156,11 +156,8 @@ private:
     bool DrawSharp(IDirect3DDevice9* d, IDirect3DSurface9* src, const RECT& r, IDirect3DSurface9* bb, const RECT& dst);
     // The gamma ramp on frames presented from a render target: the frame copied into a
     // texture, drawn through a pixel shader that looks each channel up in a 256x1 ramp.
-    IDirect3DTexture9* gammaSrc_ = nullptr;
-    IDirect3DSurface9* gammaOut_ = nullptr;
     IDirect3DTexture9* gammaLutTex_ = nullptr;
     IDirect3DPixelShader9* gammaPs_ = nullptr;
-    UINT gammaW_ = 0, gammaH_ = 0;
     DWORD gammaTexVersion_ = 0;
     bool gammaFailed_ = false;     // no pixel shaders: GPU frames read back, the CPU applies it
     bool gammaLutFailed_ = false;  // no ramp texture on this device: the same until another
@@ -170,27 +167,37 @@ private:
     PaletteFrame* palFrame_ = nullptr;
     // The primary's colour controls on the frame as shown (after the gamma ramp, whichever
     // frame it is): copied into a texture, drawn through a pixel shader that transforms it.
-    IDirect3DTexture9* colorSrc_ = nullptr;
-    IDirect3DSurface9* colorOut_ = nullptr;
     IDirect3DPixelShader9* colorPs_ = nullptr;
-    UINT colorW_ = 0, colorH_ = 0;
     bool colorFailed_ = false;  // no pixel shaders: the CPU applies them (ApplyColorCpu)
     bool colorCpuShown_ = false;  // the frame converted last had them applied by the CPU
     IDirect3DSurface9* ApplyColorGpu(IDirect3DDevice9* d, IDirect3DSurface9* src, const RECT& r, const ColorTransform& t);
     // The same on the CPU, over the w x h pixels at p (rows `pitch` pixels apart).
     static void ApplyColorCpu(uint32_t* p, int pitch, int w, int h, const ColorTransform& t);
-    // The size a render target or texture above couldn't be made at (on this device): not
-    // tried again every frame, only at another size.
+    // The size a render target or texture couldn't be made at (on this device): not tried
+    // again every frame, only at another size.
     struct FailedSize {
         UINT w = 0, h = 0;
         bool Is(UINT ww, UINT hh) const { return w == ww && h == hh; }
         void Set(UINT ww, UINT hh) { w = ww, h = hh; }
     };
-    FailedSize gammaFail_, colorFail_, preFail_, sharpFail_, pal8Fail_;
+    FailedSize preFail_, sharpFail_, pal8Fail_;
+    // What those two passes read and draw into: a copy of the frame as a texture, and a render
+    // target of its size, made again when the size changes.
+    struct FrameCopy {
+        IDirect3DTexture9* src = nullptr;
+        IDirect3DSurface9* out = nullptr;
+        UINT w = 0, h = 0;
+        FailedSize fail;
+        bool Take(IDirect3DDevice9* d, IDirect3DSurface9* frame, const RECT& r);  // copies r of `frame` into src
+        void Release();
+    };
+    FrameCopy gammaCopy_, colorCopy_;
+    // The ramp on f.source (a frame on the GPU) where the game has one: f.source is the result.
+    void GammaOnSource(IDirect3DDevice9* d, Frame& f);
     // The gamma ramp's and colour controls' GPU passes over a w x h frame can't be done (no
     // pixel shaders, nothing made at that size): the CPU applies them instead.
-    bool GammaOnCpu(UINT w, UINT h) const { return gammaFailed_ || gammaLutFailed_ || gammaFail_.Is(w, h); }
-    bool ColorOnCpu(UINT w, UINT h) const { return colorFailed_ || colorFail_.Is(w, h); }
+    bool GammaOnCpu(UINT w, UINT h) const { return gammaFailed_ || gammaLutFailed_ || gammaCopy_.fail.Is(w, h); }
+    bool ColorOnCpu(UINT w, UINT h) const { return colorFailed_ || colorCopy_.fail.Is(w, h); }
     UINT stW_ = 0, stH_ = 0;
 
     // What the staging surface holds (presenter thread only): a partial update

@@ -444,7 +444,11 @@ HRESULT DDraw::CreateSurfaceImpl(const void* inDesc, void** out, IUnknown* outer
     }
     if (!b) return DDERR_OUTOFMEMORY;
 
-    const DWORD backs = flip ? in.dwBackBufferCount : 0;  // validated above
+    const DWORD backs = flip ? in.dwBackBufferCount : 0;  // (not 0: validated above)
+    if (backs >= 4096) {  // (Flip and the others walk a chain that far)
+        b->Release();
+        return DDERR_OUTOFMEMORY;
+    }
 
     // A cube map's root is its first face; the other faces hang off it, each with its own
     // mip levels. ddraw.dll lists the faces on the root from the last one back.

@@ -42,6 +42,7 @@ void QuadPass::Target(IDirect3DSurface9* rt, IDirect3DSurface9* depth) {
 }
 
 void QuadPass::Texture(DWORD stage, IDirect3DBaseTexture9* t, DWORD filter) {
+    saved_.SaveStage(stage);
     SetTexture9(d_, stage, t);
     const DWORD ss[][2] = {{D3DSAMP_MINFILTER, filter},          {D3DSAMP_MAGFILTER, filter},
                            {D3DSAMP_MIPFILTER, D3DTEXF_NONE},    {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},

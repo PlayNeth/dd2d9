@@ -146,7 +146,7 @@ public:
     void SetSamplerState(DWORD stage, DWORD type, DWORD value);
     void SetTransform(DWORD type, const float* m16);
     // Updates the emulated W-buffering projection parameters (wProj, wDepthFar, wDepthPerRhw,
-    // wNear) without sending D3DTS_PROJECTION to D3D9. Used by DX6 DrawLit (gpumesh/gpuexec).
+    // wNear) without sending D3DTS_PROJECTION to D3D9. Used before Direct3D 3-6's DrawLit (d3d6xform.cpp, d3d6exec.cpp).
     void SetWProj(const float* m16);
     // Direct3D 3-6 (their transform is dd2d9's, D3D9's projection otherwise unused): the
     // depth table fog takes, from the game's projection as D3D9 decides it, w for a

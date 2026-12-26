@@ -526,6 +526,10 @@ void DDraw::TakeOverExclusive(DDraw* prev, HWND hwnd) {
         prev->coverHwnd_ = nullptr;
         prev->coverSize_ = {};
     }
+    if (prev->hwnd_ == hwnd && prev->hiddenWithOwner_) {
+        hiddenWithOwner_ = true;
+        prev->hiddenWithOwner_ = false;
+    }
     if (prev->suspended_ && prev->hwnd_) InvalidateRect(prev->hwnd_, nullptr, FALSE);  // (see HookProc's WM_PAINT)
     prev->suspended_ = false;
     Guard l;

@@ -65,6 +65,7 @@ struct Mouse {
     std::vector<BYTE> pending;      // merged entries not yet handed to the game
     int into[3] = {-1, -1, -1};     // the pending entry each axis's next move merges into
     bool overflow = false;          // an overflow to report
+    bool absolute = false;          // the axes give coordinates, not distances (DIPROP_AXISMODE)
     DWORD read = 0, handed = 0;     // entries read from DirectInput, and handed out (logged)
     DWORD since = 0;                // when those counts were last logged
 };
@@ -96,13 +97,15 @@ Mouse* FindMouse(void* self) {  // (g_cs held)
 // Points `slots` of `table` at `hooks`. A table known already gets the slots it lacks: one
 // table serves IDirectInput, 2 and 7 alike, and the first two ask for CreateDevice alone
 // (CreateDeviceEx was left unpatched that way: a DirectInput 7 game's mouse made with it went
-// unmerged). A table noted whose first slot isn't dd2d9's any more belonged to a dinput.dll
-// since unloaded, and is patched anew.
+// unmerged). A table noted with none of dd2d9's hooks left in it belonged to a dinput.dll since
+// unloaded, and is patched anew.
 void PatchTable(void** table, const int* slots, void* const* hooks, int n, bool eight = false) {  // (g_cs held)
     PatchedTable* t = nullptr;
     for (auto it = g_tables->begin(); it != g_tables->end(); ++it)
         if (it->table == table) {
-            if (table[slots[0]] == hooks[0]) t = &*it;
+            bool ours = false;
+            for (int i = 0; i < n; i++) ours = ours || table[slots[i]] == hooks[i];
+            if (ours) t = &*it;
             else g_tables->erase(it);
             break;
         }
@@ -133,6 +136,7 @@ using FormatFn = HRESULT(WINAPI*)(void*, const DIDATAFORMAT*);
 // reference, Clang may take it as never 1, a GUID's address being aligned: the hooks below then
 // never saw the buffer size, and the buffer stayed the game's small one, with llvm-mingw.)
 bool IsBufferSize(const GUID* g) { return reinterpret_cast<uintptr_t>(g) == 1; }  // DIPROP_BUFFERSIZE
+bool IsAxisMode(const GUID* g) { return reinterpret_cast<uintptr_t>(g) == 2; }    // DIPROP_AXISMODE
 
 ULONG WINAPI HookRelease(void* self) {
     Lock l;
@@ -160,6 +164,11 @@ HRESULT WINAPI HookSetProperty(void* self, const GUID* g, const DIPROPHEADER* h)
     Lock l;
     const auto orig = reinterpret_cast<SetPropertyFn>(Original(self, kSetProperty));
     Mouse* m = FindMouse(self);
+    if (m && IsAxisMode(g) && h && h->dwSize == sizeof(DIPROPDWORD)) {
+        const HRESULT hr = orig(self, g, h);
+        if (SUCCEEDED(hr)) m->absolute = reinterpret_cast<const DIPROPDWORD*>(h)->dwData == DIPROPAXISMODE_ABS;
+        return hr;
+    }
     if (!m || !IsBufferSize(g) || !h || h->dwSize != sizeof(DIPROPDWORD)) return orig(self, g, h);
     DIPROPDWORD p = *reinterpret_cast<const DIPROPDWORD*>(h);
     const DWORD asked = p.dwData;
@@ -174,6 +183,7 @@ HRESULT WINAPI HookSetDataFormat(void* self, const DIDATAFORMAT* f) {
     const HRESULT hr = reinterpret_cast<FormatFn>(Original(self, kSetDataFormat))(self, f);
     Mouse* m = FindMouse(self);
     if (FAILED(hr) || !m || !f || !f->rgodf) return hr;
+    m->absolute = (f->dwFlags & DIDF_ABSAXIS) != 0;
     // Where the axes are in the game's format: by their GUID, else by their instance; an axis
     // of any instance takes the next one not named yet.
     std::fill(m->ofs, m->ofs + 3, -1);
@@ -206,11 +216,11 @@ void Merge(Mouse* m, const BYTE* rec) {
     int axis = -1;
     for (int a = 0; a < 3; a++)
         if (m->ofs[a] >= 0 && d.dwOfs == DWORD(m->ofs[a])) axis = a;
-    if (axis >= 0 && m->into[axis] >= 0) {  // a move since the last button change: added on
+    if (axis >= 0 && m->into[axis] >= 0) {  // a move since the last button change: added on (absolute axes: in its place)
         BYTE* p = m->pending.data() + size_t(m->into[axis]) * m->rec;
         DIDEVICEOBJECTDATA e;
         memcpy(&e, p, 16);
-        e.dwData = DWORD(LONG(e.dwData) + LONG(d.dwData));
+        e.dwData = m->absolute ? d.dwData : DWORD(LONG(e.dwData) + LONG(d.dwData));
         e.dwTimeStamp = d.dwTimeStamp;  // (its sequence number stays the first's: the order is kept)
         memcpy(p, &e, 16);
         return;

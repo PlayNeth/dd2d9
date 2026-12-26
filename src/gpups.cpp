@@ -276,6 +276,7 @@ class Builder {
         const DWORD rep = alpha ? kWwww : kXyzw;
         const auto x = [&]() { return Arg(a1, s, alpha, kArg1, m); };
         const auto y = [&]() { return Arg(a2, s, alpha, kArg2, m); };
+        const auto xa = [&]() { return Arg(a1, s, alpha, kArg1, kMaskAll); };  // (its alpha read too)
         switch (op) {
         case D3DTOP_SELECTARG2: e_.A(kMov, kRes, m, {y()}); break;
         case D3DTOP_MODULATE: e_.A(kMul, kRes, m, {x(), y()}); break;
@@ -315,23 +316,23 @@ class Builder {
             break;
         }
         case D3DTOP_MODULATEALPHA_ADDCOLOR: {  // x.rgb + x.a y.rgb (colour only)
-            const Src xs = x(), ys = y();
+            const Src xs = xa(), ys = y();
             e_.A(kMad, kRes, m, {Swz(xs, kWwww), ys, xs});
             break;
         }
         case D3DTOP_MODULATECOLOR_ADDALPHA: {  // x.rgb y.rgb + x.a
-            const Src xs = x(), ys = y();
+            const Src xs = xa(), ys = y();
             e_.A(kMad, kRes, m, {xs, ys, Swz(xs, kWwww)});
             break;
         }
         case D3DTOP_MODULATEINVALPHA_ADDCOLOR: {  // (1 - x.a) y.rgb + x.rgb
-            const Src xs = x(), ys = y();
+            const Src xs = xa(), ys = y();
             e_.A(kAdd, kTmp, m, {C(kC3, kZzzz), Neg(Swz(xs, kWwww))});
             e_.A(kMad, kRes, m, {R(kTmp, rep), ys, xs});
             break;
         }
         case D3DTOP_MODULATEINVCOLOR_ADDALPHA: {  // (1 - x.rgb) y.rgb + x.a
-            const Src xs = x(), ys = y();
+            const Src xs = xa(), ys = y();
             e_.A(kAdd, kTmp, m, {C(kC3, kZzzz), Neg(xs)});
             e_.A(kMad, kRes, m, {R(kTmp, rep), ys, Swz(xs, kWwww)});
             break;

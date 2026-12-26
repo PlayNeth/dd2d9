@@ -123,7 +123,7 @@ void Device7::PushAll() {
     for (DWORD i = 0; i < lights_.size(); i++) PushLight(i);
     SendLightEnables(true);
     for (DWORD i = 0; i < std::min<DWORD>(caps_.wMaxUserClipPlanes, kMaxPlanes); i++) ctx_.SetClipPlane(i, planes_[i]);
-    ctx_.SetTargets(rt_, z_);
+    ctx_.SetTargets(ColourTarget(rt_), z_);
 }
 
 void Device7::ClearDirty() {

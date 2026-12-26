@@ -112,7 +112,7 @@ HRESULT Direct3D7::EnumZBufferFormats(REFCLSID iid, LPD3DENUMPIXELFORMATSCALLBAC
     return E_OUTOFMEMORY;
 }
 
-HRESULT Direct3D7::CreateVertexBuffer(D3DVERTEXBUFFERDESC* desc, IDirect3DVertexBuffer7** out, DWORD) {
+HRESULT Direct3D7::CreateVertexBuffer(D3DVERTEXBUFFERDESC* desc, IDirect3DVertexBuffer7** out, DWORD) try {
     if (!desc || !out) return DDERR_INVALIDPARAMS;  // XP faults
     Guard l;
     *out = nullptr;
@@ -123,6 +123,8 @@ HRESULT Direct3D7::CreateVertexBuffer(D3DVERTEXBUFFERDESC* desc, IDirect3DVertex
     if (!vb) return E_OUTOFMEMORY;
     *out = vb;
     return D3D_OK;
+} catch (const std::bad_alloc&) {  // (the vertices)
+    return E_OUTOFMEMORY;
 }
 
 // ---------------------------------------------------------------- CreateDevice (D)
@@ -201,7 +203,7 @@ HRESULT Direct3D7::MakeDevice(REFCLSID rclsid, IDirectDrawSurface7* surface, IDi
 
 HRESULT D3D7Query(DDraw* dd, REFIID riid, void** out, int ddVersion) {
     if (!IsEqualGUID(riid, IID_IDirect3D7)) {
-        // Direct3D 1-3 are d3dim.dll's (not yet implemented); a DirectDraw 7 object has none.
+        // Direct3D 1-6 are the other objects' (D3DLegacyQuery); a DirectDraw 7 object has none.
         return E_NOINTERFACE;
     }
     if (!dd->dd7) return E_NOINTERFACE;  // d3dim.dll's object: IDirect3D7 isn't among its interfaces

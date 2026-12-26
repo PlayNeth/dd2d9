@@ -77,7 +77,7 @@ bool Surface::HasOverlayData() const {
 
 // ddraw.dll's checks in its order (IDirectDrawSurface7_UpdateOverlay.c and its helpers
 // FUN_7373d771, FUN_7373d81a, FUN_7373d8a1), g_lock held.
-HRESULT Surface::UpdateOverlay(RECT* srcRect, Surface* dest, RECT* dstRect, DWORD flags, DDOVERLAYFX* fx) {
+HRESULT Surface::UpdateOverlay(RECT* srcRect, Surface* dest, RECT* dstRect, DWORD flags, DDOVERLAYFX* fx) try {
     if (IsLost()) return DDERR_SURFACELOST;
     if (!dest) return DDERR_INVALIDPARAMS;  // (ddraw.dll faults reading it)
     if (dest->IsLost(false)) return DDERR_SURFACELOST;
@@ -123,13 +123,14 @@ HRESULT Surface::UpdateOverlay(RECT* srcRect, Surface* dest, RECT* dstRect, DWOR
     }
     const bool wasVisible = (desc.ddsCaps.dwCaps & DDSCAPS_VISIBLE) != 0;
     if ((f & DDOVER_SHOW) && !wasVisible && VisibleOverlays() >= kMaxVisibleOverlays) return DDERR_OUTOFCAPS;
+    const std::vector<Surface*> chain = OverlayChain(this);  // (before anything changes: it may not be made)
     if (f & DDOVER_SHOW) desc.ddsCaps.dwCaps |= DDSCAPS_VISIBLE;
     else if (f & DDOVER_HIDE) desc.ddsCaps.dwCaps &= ~DWORD(DDSCAPS_VISIBLE);
     // The alpha surfaces (the DirectX 7 SDK's, which ddraw.dll checks nothing of: see TakeAlpha).
     Surface* alphaSrc = (f & DDOVER_ALPHASRCSURFACEOVERRIDE) ? SurfaceNamed(dd, keep.lpDDSAlphaSrc) : nullptr;
     Surface* alphaDest = (f & DDOVER_ALPHADESTSURFACEOVERRIDE) ? SurfaceNamed(dd, keep.lpDDSAlphaDest) : nullptr;
     // Every member of the chain takes the position (only this one becomes visible).
-    for (Surface* m : OverlayChain(this)) {
+    for (Surface* m : chain) {
         m->overlaySrc = sr;
         m->overlayDst = d;
         m->overlayFlags = f;
@@ -155,6 +156,8 @@ HRESULT Surface::UpdateOverlay(RECT* srcRect, Surface* dest, RECT* dstRect, DWOR
               (desc.ddsCaps.dwCaps & DDSCAPS_VISIBLE) ? " (shown)" : "");
     dest->dd->MarkOverlayDirty();
     return DD_OK;
+} catch (const std::bad_alloc&) {
+    return DDERR_OUTOFMEMORY;
 }
 
 // IDirectDrawSurface7_GetOverlayPosition.c: the caller zeroed x and y.
@@ -225,7 +228,7 @@ HRESULT Surface::UpdateOverlayZOrder(DWORD flags, Surface* ref) {
 
 // IDirectDrawSurface7_EnumOverlayZOrders.c: every overlay of the device, whichever surface
 // is asked, through the caller's interface version, referenced (the callback releases it).
-HRESULT Surface::EnumOverlayZOrders(DWORD flags, int v, void* ctx, void* callback) {
+HRESULT Surface::EnumOverlayZOrders(DWORD flags, int v, void* ctx, void* callback) try {
     using CB = HRESULT(WINAPI*)(void*, void*, void*);
     std::vector<Surface*> list;
     {
@@ -256,6 +259,8 @@ HRESULT Surface::EnumOverlayZOrders(DWORD flags, int v, void* ctx, void* callbac
     }
     for (; i < list.size(); i++) list[i]->Release(SlotFor(HandedOut(v)));  // never handed out
     return DD_OK;
+} catch (const std::bad_alloc&) {
+    return DDERR_OUTOFMEMORY;
 }
 
 // g_lock held.
@@ -426,9 +431,33 @@ static bool DestKeyAt(const OverlayLayer* l, const Buffer* primaryBits, const Ov
 bool OverlayKeyShows(const OverlayLayer* l, const Buffer* primaryBits, const RECT& area, const OverlayGdi* gdi) {
     RECT vis;
     if (!IntersectRect(&vis, &l->dst, &area)) return true;
-    for (LONG y = vis.top; y < vis.bottom; y++)
-        for (LONG x = vis.left; x < vis.right; x++)
-            if (DestKeyAt(l, primaryBits, gdi, x, y)) return true;
+    // A row at a time, as DestKeyAt tests a pixel.
+    const Format& pf = primaryBits->fmt;
+    const DWORD bytes = pf.Bytes();
+    const BlitKey key = Masked({true, l->destKey.dwColorSpaceLowValue, l->destKey.dwColorSpaceHighValue}, pf);
+    const size_t width = size_t(vis.right - vis.left);
+    std::vector<uint8_t> hit(width), px(width * bytes);
+    auto keyed = [&](const uint8_t* row, LONG n) {
+        KeyRow(key, row, bytes, int(n), hit.data());
+        return memchr(hit.data(), 0xFF, size_t(n)) != nullptr;
+    };
+    RECT game, desktop = {};
+    const RECT bounds = {0, 0, primaryBits->w, primaryBits->h};
+    IntersectRect(&game, &vis, &bounds);
+    RowPacker pack;
+    if (gdi && gdi->px && !pf.pal8) {
+        const RECT g = {gdi->left, gdi->top, gdi->left + gdi->w, gdi->top + gdi->h};
+        if (IntersectRect(&desktop, &vis, &g)) pack.Prepare(pf);
+    }
+    for (LONG y = vis.top; y < vis.bottom; y++) {
+        if (y >= game.top && y < game.bottom && keyed(primaryBits->Row(int(y)) + size_t(game.left) * bytes, game.right - game.left))
+            return true;
+        if (y >= desktop.top && y < desktop.bottom) {
+            const LONG n = desktop.right - desktop.left;
+            pack.Run(gdi->px + size_t(y - gdi->top) * gdi->w + (desktop.left - gdi->left), px.data(), int(n), 0xFF000000u);
+            if (keyed(px.data(), n)) return true;
+        }
+    }
     return false;
 }
 

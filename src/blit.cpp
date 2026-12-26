@@ -56,10 +56,13 @@ HRESULT ClipsFor(const Surface* s, const RECT& d, bool useClipper, std::vector<R
     if (useClipper && s->clipper) {
         // A clipper with nothing to clip to fails the blit, as its GetClipList would.
         if (HRESULT hr = s->clipper->Usable(); FAILED(hr)) return hr;
-        for (const RECT& c : s->clipper->Region(s)) {
+        s->clipper->Region(s, out);
+        size_t n = 0;
+        for (const RECT& c : *out) {
             RECT r;
-            if (IntersectRect(&r, &c, &bounds) && IntersectRect(&r, &r, &d)) out->push_back(r);
+            if (IntersectRect(&r, &c, &bounds) && IntersectRect(&r, &r, &d)) (*out)[n++] = r;
         }
+        out->resize(n);
         return DD_OK;
     }
     if (d.left < 0 || d.top < 0 || d.right > bounds.right || d.bottom > bounds.bottom) return DDERR_INVALIDRECT;

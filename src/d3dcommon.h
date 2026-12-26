@@ -88,7 +88,6 @@ inline void MatMul(D3DMATRIX* out, const D3DMATRIX& a, const D3DMATRIX& b) {  //
     const float* x = &a._11;
     const float* y = &b._11;
     float r[16];
-#ifdef __SSE2__
     const __m128 b0 = _mm_loadu_ps(y);
     const __m128 b1 = _mm_loadu_ps(y + 4);
     const __m128 b2 = _mm_loadu_ps(y + 8);
@@ -101,11 +100,6 @@ inline void MatMul(D3DMATRIX* out, const D3DMATRIX& a, const D3DMATRIX& b) {  //
                                                _mm_mul_ps(_mm_set1_ps(row[3]), b3)));
         _mm_storeu_ps(r + i * 4, v);
     }
-#else
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 4; j++)
-            r[i * 4 + j] = x[i * 4] * y[j] + x[i * 4 + 1] * y[4 + j] + x[i * 4 + 2] * y[8 + j] + x[i * 4 + 3] * y[12 + j];
-#endif
     memcpy(&out->_11, r, sizeof(r));
 }
 

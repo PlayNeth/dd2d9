@@ -149,8 +149,9 @@ void Surface::FillLockDesc(void* outDesc, uint8_t* bits) const {
     } else {
         flags |= DDSD_PIXELFORMAT;
     }
-    d->ddckCKDestOverlay = {};  // no overlays here
-    d->ddckCKSrcOverlay = {};
+    d->ddckCKDestOverlay = d->ddckCKSrcOverlay = {};
+    if (hasCk[kCkDestOverlay]) flags |= DDSD_CKDESTOVERLAY, d->ddckCKDestOverlay = ck[kCkDestOverlay];
+    if (hasCk[kCkSrcOverlay]) flags |= DDSD_CKSRCOVERLAY, d->ddckCKSrcOverlay = ck[kCkSrcOverlay];
     d->dwFlags = flags;
 }
 
