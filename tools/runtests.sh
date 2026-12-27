@@ -7,6 +7,9 @@
 # wine is taken from PATH and the prefix from WINEPREFIX, as usual. Without DISPLAY, or with
 # XVFB=1, each run gets an X server of its own from xvfb-run (1280x720, 24 bits: the screen
 # the checks were written on; SCREEN=WxHxD for another). T: seconds a run may take (400).
+# On a real DISPLAY the window manager must be a floating one, or none: under a tiling one (i3,
+# sway), which sizes the windows itself and doesn't minimize them, default's and audit-window's
+# checks of that fail.
 # ONLY="name ..." runs just those (the names in the first column of the output).
 # D3D9DLL=/path/to/d3d9.dll runs the tests on that Direct3D 9 in place of Wine's (DXVK's 32-bit
 # d3d9.dll, with a Vulkan driver for it: VK_ICD_FILENAMES and the like are passed on); the
@@ -111,14 +114,14 @@ run mesh             'log=1'              b   ddtest.txt   ddtest.exe mesh
 run mesh-cpu         'gpumesh=off'        b   ddtest.txt   ddtest.exe mesh
 run texops           'log=1'              b   ddtest.txt   ddtest.exe texops
 run texops-ffp       'gpups=off'          b   ddtest.txt   ddtest.exe texops
-run gpu2d            'log=1'              b   ddtest.txt   ddtest.exe gpu2d
-run gpu2d-cpu        'gpu2d=off'          b   ddtest.txt   ddtest.exe gpu2d
+run gpu2d            'display=borderless' b   ddtest.txt   ddtest.exe gpu2d
+run gpu2d-cpu        $'display=borderless\ngpu2d=off' b   ddtest.txt   ddtest.exe gpu2d
 run win              'log=1'              b   ddtest.txt   ddtest.exe win
 run fuzz             'log=1'              b   ddtest.txt   ddtest.exe fuzz
 run desktop8         'desktopbpp=8'       b   ddtest.txt   ddtest.exe desktop8
 run d3d7-16          'log=1'              b   d3d7test.txt d3d7test.exe 640 480 16
 run d3d7-32          'log=1'              b   d3d7test.txt d3d7test.exe 640 480 32
-run gditest          'log=1'              n,b gditest.txt  gditest.exe
+run gditest          'display=borderless' n,b gditest.txt  gditest.exe
 run shimtest         'log=1'              b   shimtest.txt shimtest.exe
 run di8mouse         'log=1'              b   di8mouse.txt di8mouse.exe auto
 run di8mouse-7       'log=1'              b   di8mouse.txt di8mouse.exe auto 7
@@ -170,7 +173,7 @@ run dx9-default      $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe
 run dx9-overlay      $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe overlay
 run dx9-mesh         $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe mesh
 run dx9-texops       $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe texops
-run dx9-gpu2d        $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe gpu2d
+run dx9-gpu2d        $'display=borderless\nd3d9ex=off' b   ddtest.txt   ddtest.exe gpu2d
 run dx9-d3d7-16      $'log=1\nd3d9ex=off' b   d3d7test.txt d3d7test.exe 640 480 16
 run dx9-d3d7-32      $'log=1\nd3d9ex=off\nmipmaps=on' b d3d7test.txt d3d7test.exe 640 480 32
 run mipmaps          $'log=1\nmipmaps=on' b   d3d7test.txt d3d7test.exe 640 480 32

@@ -10,6 +10,11 @@ so a later change doesn't undo it without knowing why.
   Direct3D 9's own. DXVK takes it from w on transformed vertices whatever the projection
   (`statetest` says so and expects it), and reads a projection without a far plane as no
   perspective (`texops` has one now). `README.md` says what `gpups=off` means for such games.
+- Tests on a real display: `gpu2d` and `gditest` looked for a scaled picture where the display had
+  been switched to the game's mode, and run with `display=borderless` now; `gditest` skips the
+  check a 640x480 mode of the display's own makes meaningless; `ddtest` gives a window manager
+  time to restore the window, and skips the check of a held Alt where Wine lets go of it.
+  `tools/runtests.sh` says that a tiling window manager fails the window checks.
 
 ## 2.4.0
 - **dd2d9 draws through a Direct3D 9Ex device** (`d3d9ex=on`, the default). Windows takes a

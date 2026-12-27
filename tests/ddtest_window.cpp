@@ -856,7 +856,7 @@ int RunActivation() {
     for (const Key& k : kKeys) {
         SetForegroundWindow(hwnd);
         SendMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
-        Pump();
+        for (int i = 0; i < 10; i++) Pump(), Sleep(20);  // (a window manager restores it in its own time)
         g_appMsgs = 0;
         SendMessageA(hwnd, WM_SYSKEYUP, k.vk, k.lp);
         Pump();
@@ -889,6 +889,7 @@ int RunActivation() {
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         Pump();
+        const bool held = GetAsyncKeyState(VK_MENU) < 0;
         const HRESULT came = dd->TestCooperativeLevel();
         g_appMsgs = 0;
         SendMessageA(hwnd, WM_SYSKEYUP, VK_TAB, LPARAM(0xE00F0001));
@@ -898,7 +899,10 @@ int RunActivation() {
         SendMessageA(hwnd, WM_SYSKEYUP, VK_TAB, LPARAM(0xE00F0001));
         Pump();
         hr = dd->TestCooperativeLevel();
-        CHECK(came == DD_OK && !firstMin && !firstMsgs && IsIconic(hwnd) && hr == DDERR_NOEXCLUSIVEMODE && g_appMsgs == 1 &&
+        // (With a window manager Wine reads the keyboard again as the window gets the focus, and
+        // SendInput's Alt, which the X server knows nothing of, is up.)
+        if (!held) fprintf(g_out, "SKIP Alt held as the game came back: SendInput's Alt let go as the window got the focus\n");
+        else CHECK(came == DD_OK && !firstMin && !firstMsgs && IsIconic(hwnd) && hr == DDERR_NOEXCLUSIVEMODE && g_appMsgs == 1 &&
                   !g_appWp && g_appLp == LPARAM(GetCurrentThreadId()),
               "Alt held as the game came back (0x%08lx): the first Tab let go changes nothing (minimized %d, %d "
               "WM_ACTIVATEAPP), the second sets it aside (minimized %d, 0x%08lx, %d: %d, 0x%lx)",

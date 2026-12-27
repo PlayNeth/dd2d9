@@ -78,7 +78,8 @@ void* RealExport(HMODULE m, const char* name) {
 // "gditest otherapi": a game that draws with Direct3D 9 (it looks Direct3DCreate9 up, as a game
 // loading d3d9.dll itself does) and switches the display with ChangeDisplaySettings: dd2d9's
 // GDI mode isn't for it, and the change goes on to Windows. Exits 0 when the screen it is told
-// of afterwards is still the real one (whatever Windows answered), 1 when dd2d9 showed its mode.
+// of afterwards is still the real one (whatever Windows answered), 1 when dd2d9 showed its mode,
+// 4 where the display has a 640x480 mode of its own (Windows' change and dd2d9's look the same).
 int OtherApiGame() {
     timeGetTime();
     const int realW = GetSystemMetrics(SM_CXSCREEN);
@@ -93,6 +94,10 @@ int OtherApiGame() {
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
     dm.dmPelsWidth = 640;
     dm.dmPelsHeight = 480;
+    DEVMODEA m = {};
+    m.dmSize = sizeof(m);
+    for (DWORD i = 0; EnumDisplaySettingsA(nullptr, i, &m); i++)
+        if (m.dmPelsWidth == 640 && m.dmPelsHeight == 480) return 4;
     const LONG r = cds ? cds(&dm, 0) : -100;
     Pump(200);
     const bool shown = r == DISP_CHANGE_SUCCESSFUL && GetSystemMetrics(SM_CXSCREEN) == 640 && realW != 640;
@@ -347,7 +352,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
         }
         snprintf(line, sizeof(line), "a game that looked Direct3D 9 up: its display change left to Windows, no mode of dd2d9's (%lu)",
                  code);
-        Check(code == 0, line);
+        if (code == 4) fprintf(g_out, "SKIP a game that looked Direct3D 9 up: the display has a 640x480 mode of its own\n");
+        else Check(code == 0, line);
     }
 
     DestroyWindow(hwnd);
