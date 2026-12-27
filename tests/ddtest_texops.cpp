@@ -447,11 +447,11 @@ int RunTexOps() {
         D3DMATRIX id = {};
         id._11 = id._22 = id._33 = id._44 = 1.0f;
         D3DMATRIX pr = id;
-        if (persp) pr._34 = 1.0f, pr._44 = 0.0f, pr._43 = -1.0f;  // z' = z - 1, w = z
+        if (persp) pr._34 = 1.0f, pr._44 = 0.0f, pr._33 = 100.0f / 99, pr._43 = -100.0f / 99;  // (near 1, far 100; w = z)
         dev->SetTransform(D3DTRANSFORMSTATE_WORLD, &id);
         dev->SetTransform(D3DTRANSFORMSTATE_VIEW, &id);
         dev->SetTransform(D3DTRANSFORMSTATE_PROJECTION, &pr);
-        // Perspective: at z 2, depth (2 - 1) / 2 = 0.5, w 2: half fog (from z: none).
+        // Perspective: at z 2, depth 100 / 99 * (2 - 1) / 2 = 0.505, w 2: half fog (from z: none).
         // Orthographic: at z 0.5, depth 0.5: half fog.
         const float z = persp ? 2.0f : 0.5f, e = persp ? 2.0f : 1.0f;
         struct U {

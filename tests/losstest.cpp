@@ -6,7 +6,8 @@
 //                      Windows does (tests/dfshim.cpp). The cases are the games' ways with
 //                      their threads: everything on the thread that draws; DirectDraw and the
 //                      device set up on a thread that never draws (Need for Speed III); that
-//                      thread changing the display mode later; a game that only blits.
+//                      thread changing the display mode later; a game that only blits; and,
+//                      with 9Ex, no device to be had for a while (a driver restarting).
 //   losstest threads   several threads at DirectDraw at once (each with surfaces of its own,
 //                      filling, locking, blitting into parts of the back buffer) while
 //                      another draws with Direct3D and flips; and the same with the device
@@ -43,7 +44,7 @@ namespace {
 
 // dfshim.dll's (tests/dfshim.cpp).
 struct Counts {
-    LONG devicesMade, resets, resetsRefused, resetsFailed, waitMs;
+    LONG devicesMade, resets, resetsRefused, resetsFailed, waitMs, devicesRefused, devicesEx;
 };
 void(WINAPI* g_shimLose)(int);
 bool g_ex;  // d3d9ex=on: the shim's losses are devices hung, and what they ask for is a new one
@@ -56,16 +57,18 @@ void Lose(int stage) {
     g_shimLose(stage);
 }
 void(WINAPI* g_counts)(void*);
+void(WINAPI* g_gone)(int);
 
 bool Shim() {
     const HMODULE m = GetModuleHandleA("d3d9.dll");
     if (!m) return false;
     g_shimLose = reinterpret_cast<void(WINAPI*)(int)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimLose")));
     g_counts = reinterpret_cast<void(WINAPI*)(void*)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimCounts")));
+    g_gone = reinterpret_cast<void(WINAPI*)(int)>(reinterpret_cast<void*>(GetProcAddress(m, "DfshimGone")));
     char ex[8];
     GetPrivateProfileStringA("dd2d9", "d3d9ex", "on", ex, sizeof(ex), ".\\dd2d9.ini");
     g_ex = !strcmp(ex, "on");
-    return g_shimLose && g_counts;
+    return g_shimLose && g_counts && g_gone;
 }
 
 Counts Count() {
@@ -303,6 +306,32 @@ int RunLoss() {
                       "another thread, %ld failed, %ld device(s) made anew (1 reset, nothing else; 9Ex: 1 made anew)",
                       n, l.frames, l.ms, l.c.resets, l.c.resetsRefused, l.c.resetsFailed, l.c.devicesMade);
                 for (int i = 0; i < 20; i++) g.Frame(0x00202020, kColors[i % 6]);
+            }
+            // The device hung and the adapter gone for 3 s, in which no device can be made, 9Ex
+            // or not. dd2d9 tries again every 2 s: a new object, 9Ex first, finds it once back.
+            if (g_ex) {
+                Lose(0);
+                g_gone(1);
+                Lose(1);
+                for (const DWORD start = GetTickCount(); GetTickCount() - start < 3000;) {
+                    Pump();
+                    g.Frame(0x00202020, kColors[0]);
+                    Sleep(10);
+                }
+                const Counts gone = Count();
+                g_gone(0);
+                const DWORD start = GetTickCount();
+                while (!Count().devicesMade && GetTickCount() - start < 10000) {
+                    Pump();
+                    g.Frame(0x00202020, kColors[0]);
+                    Sleep(10);
+                }
+                const int frames = FramesUntilGood(g, 240, &ms);
+                const Counts c = Count();
+                CHECK(gone.devicesRefused > 0 && !gone.devicesMade && frames > 0 && c.devicesMade == 1 && c.devicesEx == 1,
+                      "the adapter gone for 3 s: %ld device(s) refused and %ld made meanwhile (some, none); then %ld made anew, %ld "
+                      "of them 9Ex (1, 1), the picture back after %d frames",
+                      gone.devicesRefused, gone.devicesMade, c.devicesMade, c.devicesEx, frames);
             }
         }
         g.Close();

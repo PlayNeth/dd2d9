@@ -3,6 +3,14 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## Unreleased
+- Tests: `losstest loss` takes the adapter away for 3 seconds, as a driver that restarts does
+  (`dfshim.dll`'s `DfshimGone`), and checks that a new 9Ex device draws once it is back.
+- Tests: with `gpups=off` on DXVK, `ddtest texops` and `statetest` failed on table fog, which is then
+  Direct3D 9's own. DXVK takes it from w on transformed vertices whatever the projection
+  (`statetest` says so and expects it), and reads a projection without a far plane as no
+  perspective (`texops` has one now). `README.md` says what `gpups=off` means for such games.
+
 ## 2.4.0
 - **dd2d9 draws through a Direct3D 9Ex device** (`d3d9ex=on`, the default). Windows takes a
   Direct3D 9 device away at Alt+Tab and at a change of the display mode, and dd2d9 then had to

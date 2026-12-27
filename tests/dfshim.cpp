@@ -23,8 +23,9 @@
 // until Reset, and Reset is refused with D3DERR_INVALIDCALL on any thread but the one that
 // made the device, as Windows refuses it. A 9Ex device (d3d9ex=on) isn't lost so on Windows:
 // either call has it hung (Present answers D3DERR_DEVICEHUNG, the rest goes on) until it is
-// made anew. DfshimCounts gives what happened since the last
-// DfshimLose(0): tests/losstest.cpp.
+// made anew. DfshimGone(1) takes the adapter away, as a driver that restarts does: no Direct3D 9
+// object makes a device, and one made before DfshimGone(0) brings it back never will again.
+// DfshimCounts gives what happened since the last DfshimLose(0): tests/losstest.cpp.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <d3d9.h>
@@ -123,6 +124,8 @@ Device g_devices[8];
 struct Counts {  // (DfshimCounts' answer, as tests/losstest.cpp declares it)
     LONG devicesMade, resets, resetsRefused, resetsFailed;
     LONG waitMs;  // from the first "to be reset" answer to the Reset or the next CreateDevice (-1: neither yet)
+    LONG devicesRefused;  // devices not made for the adapter gone (DfshimGone)
+    LONG devicesEx;       // of devicesMade, the 9Ex ones
 } g_counts;
 DWORD g_askedAt;  // (that first answer; 0: none since DfshimLose(2))
 
@@ -325,6 +328,7 @@ HRESULT NoteDevice(HRESULT made, IDirect3DDevice9** out, bool ex) {
         Patch(reinterpret_cast<IUnknown*>(*out), kRelease, &DeviceRelease, &g_release);
         EnterCriticalSection(&g_cs);
         g_counts.devicesMade++;
+        if (ex) g_counts.devicesEx++;
         for (Device& e : g_devices)
             if (!e.dev) {
                 e = Device{*out, GetCurrentThreadId(), 0, ex};
@@ -345,22 +349,44 @@ HRESULT NoteDevice(HRESULT made, IDirect3DDevice9** out, bool ex) {
     return made;
 }
 
-void Making() {
+// The adapter gone (DfshimGone): the last Direct3D 9 objects made (more than dd2d9 has at once),
+// and whether they have seen it go.
+struct Object {
+    IDirect3D9* d3d;
+    bool blind;
+};
+Object g_objects[16];
+int g_nextObject;
+bool g_gone;
+void NoteObject(IDirect3D9* d) {
+    EnterCriticalSection(&g_cs);
+    for (Object& o : g_objects)
+        if (o.d3d == d) o.d3d = nullptr;  // (one let go, its address used again)
+    g_objects[g_nextObject++ % 16] = Object{d, g_gone};
+    LeaveCriticalSection(&g_cs);
+}
+
+// A device is about to be made with `d`. false: the adapter is gone, for this object.
+bool Making(IDirect3D9* d) {
     EnterCriticalSection(&g_cs);
     Waited();
+    bool blind = false;
+    for (const Object& o : g_objects) blind |= o.d3d == d && o.blind;
+    if (blind) g_counts.devicesRefused++;
     LeaveCriticalSection(&g_cs);
+    return !blind;
 }
 
 HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                             D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
-    Making();
+    if (!Making(d)) return D3DERR_NOTAVAILABLE;
     return NoteDevice(g_createDevice(d, adapter, type, focus, flags, pp, out), out, false);
 }
 
 HRESULT WINAPI CreateDeviceEx(IDirect3D9Ex* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                               D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** out) {
     if (g_noEx) return D3DERR_NOTAVAILABLE;
-    Making();
+    if (!Making(d)) return D3DERR_NOTAVAILABLE;
     return NoteDevice(g_createDeviceEx(d, adapter, type, focus, flags, pp, mode, out), reinterpret_cast<IDirect3DDevice9**>(out), true);
 }
 }  // namespace
@@ -418,6 +444,15 @@ extern "C" __declspec(dllexport) void WINAPI DfshimLose(int stage) {
     LeaveCriticalSection(&g_cs);
 }
 
+// 1: the adapter gone, for every Direct3D 9 object there is; 0: back, for the ones made from now on.
+extern "C" __declspec(dllexport) void WINAPI DfshimGone(int gone) {
+    EnterCriticalSection(&g_cs);
+    g_gone = gone != 0;
+    if (g_gone)
+        for (Object& o : g_objects) o.blind = true;
+    LeaveCriticalSection(&g_cs);
+}
+
 // fifo: the presents since the last call, and the milliseconds they waited in all.
 extern "C" __declspec(dllexport) void WINAPI DfshimQueued(LONG* presents, LONG* ms) {
     *presents = InterlockedExchange(&g_queued, 0);
@@ -452,6 +487,7 @@ static FARPROC System(const char* name) {
 }
 
 static void PatchObject(IDirect3D9* d) {
+    NoteObject(d);
     Patch(d, kCheckDeviceFormat, &CheckDeviceFormat, &g_check);
     Patch(d, kCreateDevice, &CreateDevice, &g_createDevice);
     if (g_noShaders) Patch(d, kGetDeviceCaps, &GetDeviceCaps, &g_caps);

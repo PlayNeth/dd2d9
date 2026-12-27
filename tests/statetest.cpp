@@ -155,26 +155,48 @@ void Constants(IDirect3D7* d3d, IDirectDrawSurface7* rt) {
           "TEXTUREFACTOR made green before a draw with vertex fog: that draw 0x%06lx, a transformed one after it 0x%06lx", right, left);
 }
 
+// Linear table fog from 0.2 to 0.9 over a transformed quad of z 0.5 (4/7) and w 100 (all fog).
+void LinearFogQuad(IDirect3DDevice7* dev) {
+    dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_LINEAR);
+    dev->SetRenderState(D3DRENDERSTATE_FOGTABLESTART, F(0.2f));
+    dev->SetRenderState(D3DRENDERSTATE_FOGTABLEEND, F(0.9f));
+    Quad(dev, 32, 64, 64, 0.5f, 0.01f, 0xFFFFFFFF);
+}
+
 void Fog(IDirect3D7* d3d, IDirectDrawSurface7* rt) {
-    IDirect3DDevice7* dev = Device(d3d, rt, 64);
+    auto device = [&] {
+        IDirect3DDevice7* dev = Device(d3d, rt, 64);
+        if (!dev) return dev;
+        dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
+        dev->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
+        dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, TRUE);
+        dev->SetRenderState(D3DRENDERSTATE_FOGCOLOR, 0);
+        return dev;
+    };
+    // (With gpups=off the fog is Direct3D 9's own, and DXVK's takes it from w on transformed
+    // vertices, whatever the projection: seen on a device that has drawn nothing else.)
+    char ps[8];
+    GetPrivateProfileStringA("dd2d9", "gpups", "on", ps, sizeof(ps), ".\\dd2d9.ini");
+    IDirect3DDevice7* dev = device();
     if (!dev) return;
-    dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
-    dev->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
-    dev->SetRenderState(D3DRENDERSTATE_FOGENABLE, TRUE);
-    dev->SetRenderState(D3DRENDERSTATE_FOGCOLOR, 0);
+    dev->BeginScene();
+    LinearFogQuad(dev);
+    dev->EndScene();
+    const bool fromW = !strcmp(ps, "off") && Pixel(rt, 50, 32) == 0;
+    dev->Release();
+    if (fromW) fprintf(g_out, "SKIP table fog from z on transformed vertices: this Direct3D 9 takes it from w (gpups=off)\n");
+    dev = device();
     dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_EXP);
     dev->SetRenderState(D3DRENDERSTATE_FOGTABLEDENSITY, F(0.005f));
     dev->BeginScene();
     Quad(dev, 0, 32, 64, 0.5f, 0.01f, 0xFFFFFFFF);  // (w 100: e^-0.5)
-    dev->SetRenderState(D3DRENDERSTATE_FOGTABLEMODE, D3DFOG_LINEAR);
-    dev->SetRenderState(D3DRENDERSTATE_FOGTABLESTART, F(0.2f));
-    dev->SetRenderState(D3DRENDERSTATE_FOGTABLEEND, F(0.9f));
-    Quad(dev, 32, 64, 64, 0.5f, 0.01f, 0xFFFFFFFF);  // (z 0.5: 4/7)
+    LinearFogQuad(dev);
     dev->EndScene();
     const DWORD w = Pixel(rt, 10, 32), z = Pixel(rt, 50, 32);
     dev->Release();
-    CHECK(NearRgb(w, 0x9B9B9B, 2) && NearRgb(z, 0x929292, 2),
-          "table fog, transformed vertices: EXP of density 0.005 at w 100 0x%06lx (0x9b9b9b), then linear 0.2 to 0.9 at z 0.5 0x%06lx (0x929292)", w, z);
+    CHECK(NearRgb(w, 0x9B9B9B, 2) && NearRgb(z, fromW ? 0 : 0x929292, 2),
+          "table fog, transformed vertices: EXP of density 0.005 at w 100 0x%06lx (0x9b9b9b), then linear 0.2 to 0.9 at z 0.5 0x%06lx (0x%06x)", w, z,
+          fromW ? 0 : 0x929292);
 }
 
 void LargeZ(IDirectDraw7* dd, IDirect3D7* d3d) {
