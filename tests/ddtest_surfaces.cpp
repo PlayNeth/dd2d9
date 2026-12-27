@@ -510,17 +510,31 @@ int RunDesktop8() {
     if (prim && clip && SUCCEEDED(sp)) {
         clip->SetHWnd(0, hwnd);
         prim->SetClipper(clip);
-        RECT cr;
-        GetClientRect(hwnd, &cr);
-        MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&cr), 2);
-        DDBLTFX fx = {};
-        fx.dwSize = sizeof(fx);
-        fx.dwFillColor = 7;
-        fr = prim->Blt(&cr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        auto client = [&] {
+            RECT r;
+            GetClientRect(hwnd, &r);
+            MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&r), 2);
+            return r;
+        };
+        auto fill = [&](RECT r) {
+            DDBLTFX fx = {};
+            fx.dwSize = sizeof(fx);
+            fx.dwFillColor = 7;
+            return prim->Blt(&r, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        };
+        RECT cr = client();
+        fr = fill(cr);
         bool shown = false;  // (up to 5 s for the presenter's device to be made; then it stays)
         for (int i = 0; i < 200 && right + other < 30; i++) {
             Pump();
             Sleep(25);
+            // (Moved or sized by the window manager: filled again, as a game redraws, and awaited.)
+            if (const RECT now = client(); !EqualRect(&now, &cr)) {
+                cr = now;
+                fr = fill(cr);
+                shown = false;
+                right = other = 0;
+            }
             HDC sdc = GetDC(nullptr);
             const COLORREF c = GetPixel(sdc, (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2) & 0xFFFFFF;
             ReleaseDC(nullptr, sdc);

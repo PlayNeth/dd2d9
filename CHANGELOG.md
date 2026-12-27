@@ -15,6 +15,9 @@ so a later change doesn't undo it without knowing why.
   check a 640x480 mode of the display's own makes meaningless; `ddtest` gives a window manager
   time to restore the window, and skips the check of a held Alt where Wine lets go of it.
   `tools/runtests.sh` says that a tiling window manager fails the window checks.
+- Tests beside a desktop's other programs: `ddtest desktop8` follows its window where a window manager
+  moves it, the PrintScreen checks wait for a clipboard another program has open, and the
+  `mousemerge` ones are skipped where the display moved the pointer too and the moves' sum says so.
 
 ## 2.4.0
 - **dd2d9 draws through a Direct3D 9Ex device** (`d3d9ex=on`, the default). Windows takes a

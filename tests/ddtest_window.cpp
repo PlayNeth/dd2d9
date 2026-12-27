@@ -308,9 +308,15 @@ int RunPrintScreen() {
     DWORD oldType = 0, oldSize = sizeof(old);
     const bool had = RegQueryValueExA(key, "EnablePrintScreen", nullptr, &oldType, old, &oldSize) == ERROR_SUCCESS;
     HWND hwnd = MakeWindow(WS_POPUP, 640, 480);
+    // (Another program may have it open for a moment: a clipboard manager reads what is put there.)
+    auto open = [&] {
+        for (int i = 0; i < 100; i++, Sleep(20))
+            if (OpenClipboard(hwnd)) return true;
+        return false;
+    };
     // The clipboard given a text of its own (to tell whether it was replaced), then the key.
     auto press = [&] {
-        if (OpenClipboard(hwnd)) {
+        if (open()) {
             EmptyClipboard();
             if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 7)) {
                 if (char* t = static_cast<char*>(GlobalLock(g))) {
@@ -335,7 +341,7 @@ int RunPrintScreen() {
     };
     auto clipboard = [&] {
         Dib r;
-        if (!OpenClipboard(hwnd)) return r;
+        if (!open()) return r;
         if (HANDLE t = GetClipboardData(CF_TEXT)) {
             const char* s = static_cast<const char*>(GlobalLock(t));
             r.text = s && !strcmp(s, "ddtest");

@@ -307,15 +307,23 @@ int RunSettingsChild() {
 }
 
 int RunSettings() {
+    // (A display may put the pointer back as the test moves it, which DirectInput then tells too:
+    // the moves' sum is how far the pointer came.)
+    POINT from = {}, to = {};
+    auto putBack = [&](LONG x) { return x != 64 && x == to.x - from.x; };
     const int aware = Awareness();
     const bool perMonitor = GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext") != nullptr;
     CHECK(aware == (perMonitor ? 2 : 1), "dpiaware=on (default): the process handles the display's scaling, %d (%d: %s)",
           aware, perMonitor ? 2 : 1, perMonitor ? "per monitor" : "the system's");
     HWND hwnd = MakeWindow(WS_OVERLAPPEDWINDOW, 320, 240);
+    GetCursorPos(&from);
     const MouseRead r = ReadMouseMoves(hwnd);
+    GetCursorPos(&to);
     DestroyWindow(hwnd);
     if (r.hr == E_FAIL || (SUCCEEDED(r.hr) && !r.entries)) {
         fprintf(g_out, "SKIP mousemerge: no DirectInput mouse, or the moves sent didn't reach it (0x%08lx)\n", r.hr);
+    } else if (r.hr == DI_OK && r.entries == 1 && putBack(r.x)) {
+        fprintf(g_out, "SKIP mousemerge: the display moved the pointer too: %ld in all, in one entry\n", r.x);
     } else {
         CHECK(r.hr == DI_OK && r.entries == 1 && r.x == 64,
               "mousemerge=on (default): 64 moves of a pixel through a buffer of 16 come as one entry (%d) of 64 (%ld), "
@@ -326,10 +334,14 @@ int RunSettings() {
     hwnd = MakeWindow(WS_OVERLAPPEDWINDOW, 320, 240);
     int entries8 = 0;
     LONG x8 = 0;
+    GetCursorPos(&from);
     const HRESULT hr8 = ReadMouseMoves8(hwnd, &entries8, &x8);
+    GetCursorPos(&to);
     DestroyWindow(hwnd);
     if (hr8 == E_FAIL || (SUCCEEDED(hr8) && !entries8))
         fprintf(g_out, "SKIP mousemerge: no DirectInput 8 mouse, or the moves sent didn't reach it (0x%08lx)\n", hr8);
+    else if (hr8 == DI_OK && entries8 == 1 && putBack(x8))
+        fprintf(g_out, "SKIP mousemerge, DirectInput 8: the display moved the pointer too: %ld in all, in one entry\n", x8);
     else
         CHECK(hr8 == DI_OK && entries8 == 1 && x8 == 64,
               "mousemerge=on (default), DirectInput 8: 64 moves of a pixel through a buffer of 16 come as one entry (%d) of 64 "
