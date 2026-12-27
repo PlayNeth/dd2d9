@@ -172,7 +172,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     }
     if (strstr(cmd, "list") && di) {
         RunList(di, seven, strstr(cmd, "km") != nullptr);
-        fclose(g_out);
+        CloseResults(g_out, g_fail);
         if (dev) dev->Release();
         di->Release();
         if (dd) dd->Release();
@@ -182,7 +182,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     const DWORD entry = seven ? 16 : sizeof(DIDEVICEOBJECTDATA);  // (DirectInput 8's are 20 bytes)
     if (FAILED(hr) || !dev) {
         fprintf(g_out, "%s no DirectInput %s mouse (0x%08lx)\n", autoRun ? "SKIP" : "    ", seven ? "7" : "8", hr);
-        fclose(g_out);
+        CloseResults(g_out, g_fail);
         return 1;
     }
     dev->SetDataFormat(&c_dfDIMouse);
@@ -289,7 +289,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     } else {
         fprintf(g_out, "     in all: %ld entries (%ld at most in a frame), %ld overflows\n", allEntries, allMost, allOverflows);
     }
-    fclose(g_out);
+    CloseResults(g_out, g_fail);
     dev->Unacquire();
     dev->Release();
     di->Release();

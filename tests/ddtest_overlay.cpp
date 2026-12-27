@@ -86,7 +86,13 @@ int RunOverlayWindowed() {
     DDOVERLAYFX ofx = {};
     ofx.dwSize = sizeof(ofx);
     ofx.dckDestColorkey.dwColorSpaceLowValue = ofx.dckDestColorkey.dwColorSpaceHighValue = 0xFF00FF;  // (32-bit desktop)
-    RECT r = {0, 0, 320, 240};
+    auto client = [&] {
+        RECT c;
+        GetClientRect(hwnd, &c);
+        MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&c), 2);
+        return c;
+    };
+    RECT r = client();
     CHECK(ov->UpdateOverlay(nullptr, prim, &r, DDOVER_SHOW | DDOVER_KEYDESTOVERRIDE | DDOVER_DDFX, &ofx) == DD_OK,
           "overlay (windowed): shown behind the window's key colour");
     // (Messages answered all the while, as a program's loop does: dd2d9 asks the window to
@@ -94,9 +100,16 @@ int RunOverlayWindowed() {
     for (int i = 0; i < 100; i++) {
         Pump();
         Sleep(10);
+        // (Moved or sized by a window manager: the overlay after it, as a player does.)
+        if (const RECT now = client(); !EqualRect(&now, &r)) {
+            r = now;
+            ov->UpdateOverlay(nullptr, prim, &r, DDOVER_SHOW | DDOVER_KEYDESTOVERRIDE | DDOVER_DDFX, &ofx);
+            i = 0;
+        }
     }
     HDC sdc = GetDC(nullptr);
-    const COLORREF left = GetPixel(sdc, 60, 120) & 0xFFFFFF, right = GetPixel(sdc, 260, 120) & 0xFFFFFF;
+    const int w = r.right - r.left, y = (r.top + r.bottom) / 2;
+    const COLORREF left = GetPixel(sdc, r.left + w / 5, y) & 0xFFFFFF, right = GetPixel(sdc, r.left + w * 4 / 5, y) & 0xFFFFFF;
     ReleaseDC(nullptr, sdc);
     CHECK(right == RGB(255, 255, 255) && left != RGB(255, 255, 255),
           "overlay (windowed): over the GDI key colour only (left %06lx, right %06lx)", left, right);

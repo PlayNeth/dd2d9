@@ -9,13 +9,16 @@
 # the checks were written on; SCREEN=WxHxD for another). T: seconds a run may take (400).
 # On a real DISPLAY the window manager must be a floating one, or none: under a tiling one (i3,
 # sway), which sizes the windows itself and doesn't minimize them, default's and audit-window's
-# checks of that fail.
+# checks of that fail. With other programs' windows open, one of them gets the focus as the test's is
+# minimized: default's checks of the activation, message by message, are skipped then.
 # ONLY="name ..." runs just those (the names in the first column of the output).
 # D3D9DLL=/path/to/d3d9.dll runs the tests on that Direct3D 9 in place of Wine's (DXVK's 32-bit
 # d3d9.dll, with a Vulkan driver for it: VK_ICD_FILENAMES and the like are passed on); the
 # runs behind dfshim.dll are left out then. DPI=144 runs them at that scaling (150%): the
 # prefix's LogPixels is set for the runs and put back after.
-# Exit code: 0 when nothing failed and every run wrote its results.
+# A run whose results lack their last line ("== N failure(s)") stopped early: said so, and counted
+# as failed, whatever passed before.
+# Exit code: 0 when nothing failed and every run wrote its results to the end.
 #
 # The runs named df-, nodepth- and nops- put build/dfshim.dll in front of Direct3D 9 (as
 # d3d9.dll beside the test, d3d9=game): a GPU with DF24/DF16 depth textures instead of INTZ,
@@ -92,16 +95,22 @@ run() {
     local note=
     [ -f "$d/$file" ] || note=" (no $file: exit code $code)"
     if [ -n "$SHIM" ] && ! [ -f "$d/dfshim.txt" ]; then note="$note (dfshim.dll wasn't used)"; bad=1; fi
+    local early=
+    if [ -f "$d/$file" ] && ! tail -n 1 "$d/$file" | grep -q '^== [0-9]* failure'; then
+        early=1
+        note="$note (STOPPED EARLY: exit code $code)"
+    fi
     [ "$code" = 124 ] && note=" (stopped after ${T:-400} seconds)"
     printf '%-19s %4d pass %3d fail %2d skip%s\n' "$name" "$pass" "$fail" "$skip" "$note"
     [ -f "$d/$file" ] && grep '^FAIL' "$d/$file" | cut -c1-240 | sed 's/^/    /'
-    if ! [ -f "$d/$file" ]; then  # (it never came to write one: what Wine said, and dd2d9 last)
+    if ! [ -f "$d/$file" ] || [ -n "$early" ]; then  # (what Wine said, and the test and dd2d9 last)
+        [ -z "$early" ] || { echo "    $file:"; tail -n 1 "$d/$file" | cut -c1-240 | sed 's/^/      /'; }
         for f in "$d/out.txt" "$d/dd2d9.log"; do
             [ -s "$f" ] && { echo "    ${f##*/}:"; tail -n 6 "$f" | cut -c1-240 | sed 's/^/      /'; }
         done
         df -h "$d" | tail -n 1 | sed 's/^/    disk: /'
     fi
-    if [ "$fail" != 0 ] || [ "$pass" = 0 ] || [ "$code" = 124 ]; then bad=1; fi
+    if [ "$fail" != 0 ] || [ "$pass" = 0 ] || [ "$code" = 124 ] || [ -n "$early" ]; then bad=1; fi
     timeout 30 wineserver -w 2>/dev/null  # (the run's last processes gone before the next)
 }
 

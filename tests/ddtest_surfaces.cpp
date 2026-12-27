@@ -506,6 +506,7 @@ int RunDesktop8() {
     IDirectDrawClipper* clip = nullptr;
     dd->CreateClipper(0, &clip, nullptr);
     int right = 0, other = 0;
+    std::vector<std::string> seen;
     HRESULT fr = E_FAIL;
     if (prim && clip && SUCCEEDED(sp)) {
         clip->SetHWnd(0, hwnd);
@@ -525,6 +526,19 @@ int RunDesktop8() {
         RECT cr = client();
         fr = fill(cr);
         bool shown = false;  // (up to 5 s for the presenter's device to be made; then it stays)
+        // (What was seen, told when the check fails: each colour, when it came, and the window there.)
+        COLORREF last = CLR_INVALID;
+        const DWORD start = GetTickCount();
+        auto told = [&](const char* what, COLORREF c) {
+            if (seen.size() >= 24) return;
+            const HWND at = WindowFromPoint(POINT{(cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2});
+            char cls[64] = "none", line[256];
+            if (at) GetClassNameA(at, cls, sizeof(cls));
+            snprintf(line, sizeof(line), "%s 0x%06lx at %lu ms, client %ld,%ld-%ld,%ld, there %s (\"%s\"), in front %d", what, c,
+                     GetTickCount() - start, cr.left, cr.top, cr.right, cr.bottom, at == hwnd ? "the test's window" : "another", cls,
+                     GetForegroundWindow() == hwnd);
+            seen.push_back(line);
+        };
         for (int i = 0; i < 200 && right + other < 30; i++) {
             Pump();
             Sleep(25);
@@ -534,10 +548,13 @@ int RunDesktop8() {
                 fr = fill(cr);
                 shown = false;
                 right = other = 0;
+                told("moved; last", last);
             }
             HDC sdc = GetDC(nullptr);
             const COLORREF c = GetPixel(sdc, (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2) & 0xFFFFFF;
             ReleaseDC(nullptr, sdc);
+            if (c != last) told("colour", c);
+            last = c;
             shown |= c == RGB(200, 100, 50);
             if (shown) (c == RGB(200, 100, 50) ? right : other)++;
         }
@@ -545,6 +562,8 @@ int RunDesktop8() {
     CHECK(SUCCEEDED(fr) && right == 30 && !other,
           "desktopbpp=8: index 7 filled into the window through the primary (0x%08lx) shows its palette's colour (%d of 30 reads, "
           "%d other)", fr, right, other);
+    if (right != 30 || other)
+        for (const std::string& s : seen) fprintf(g_out, "     %s\n", s.c_str());
     if (clip) clip->Release();
     if (pal) pal->Release();
     if (plain) plain->Release();

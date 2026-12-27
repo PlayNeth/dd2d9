@@ -79,6 +79,82 @@ static void RunOnOtherThread(OtherThreadMci* m) {
     }
 }
 
+// A player's window over a frame the GPU drew (Rockman X3's intro: a colour fill flipped to, then
+// the movie): nothing new to show, dd2d9 presents nothing over it, as with a frame the CPU wrote.
+// Seen by what is painted into the game's window past dd2d9 staying there; a new frame shows.
+static void VideoOverGpuFrame(IDirectDraw7* dd, HWND hwnd) {
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS | DDSD_BACKBUFFERCOUNT;
+    d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX;
+    d.dwBackBufferCount = 1;
+    IDirectDrawSurface7 *front = nullptr, *back = nullptr;
+    DDSCAPS2 caps = {};
+    caps.dwCaps = DDSCAPS_BACKBUFFER;
+    if (FAILED(dd->CreateSurface(&d, &front, nullptr)) || FAILED(front->GetAttachedSurface(&caps, &back))) {
+        CHECK(false, "a flip chain for a video over it");
+        if (front) front->Release();
+        return;
+    }
+    using GetDCFn = HDC(WINAPI*)(HWND);
+    using FillFn = int(WINAPI*)(HDC, const RECT*, HBRUSH);
+    using PixelFn = COLORREF(WINAPI*)(HDC, int, int);
+    using RectFn = BOOL(WINAPI*)(HWND, RECT*);
+    const HMODULE u32 = GetModuleHandleA("user32.dll");
+    const auto getDC = reinterpret_cast<GetDCFn>(RealExport(u32, "GetDC"));
+    const auto fill = reinterpret_cast<FillFn>(RealExport(u32, "FillRect"));
+    const auto client = reinterpret_cast<RectFn>(RealExport(u32, "GetClientRect"));
+    const auto pixel = reinterpret_cast<PixelFn>(RealExport(GetModuleHandleA("gdi32.dll"), "GetPixel"));
+    RECT c = {};
+    client(hwnd, &c);
+    const int x = c.right / 2, y = c.bottom / 2;
+    auto seen = [&] {
+        HDC dc = getDC(hwnd);
+        const COLORREF p = pixel(dc, x, y) & 0xFFFFFF;
+        ReleaseDC(hwnd, dc);
+        return p;
+    };
+    auto show = [&](DWORD color, COLORREF want) {  // (awaited, 5 s at most: a device is made for the first)
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        fx.dwFillColor = color;
+        back->Blt(nullptr, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+        front->Flip(nullptr, DDFLIP_WAIT);
+        COLORREF p = seen();
+        for (int i = 0; i < 250 && p != want; i++, p = seen()) Pump(), Sleep(20);
+        return p;
+    };
+    const COLORREF before = show(0x0000FF, RGB(0, 0, 255));
+    if (HWND mw = MCIWndCreateA(hwnd, GetModuleHandleA(nullptr),
+                                WS_CHILD | WS_VISIBLE | MCIWNDF_NOPLAYBAR | MCIWNDF_NOMENU | MCIWNDF_NOAUTOSIZEWINDOW,
+                                "dd2d9test.avi")) {
+        MoveWindow(mw, 0, 0, 32, 24, FALSE);
+        for (int i = 0; i < 20; i++) Pump(), Sleep(20);
+        HDC dc = getDC(hwnd);
+        const RECT r = {x - 20, y - 20, x + 20, y + 20};
+        HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
+        fill(dc, &r, red);
+        DeleteObject(red);
+        ReleaseDC(hwnd, dc);
+        GdiFlush();
+        int kept = 0;
+        for (int i = 0; i < 50; i++) {  // (a second: four of the presenter's refreshes)
+            Pump();
+            Sleep(20);
+            kept += seen() == RGB(255, 0, 0);
+        }
+        const COLORREF after = show(0x00FF00, RGB(0, 255, 0));
+        CHECK(before == RGB(0, 0, 255) && kept == 50 && after == RGB(0, 255, 0),
+              "a video's window over a frame the GPU drew (0x%06lx): nothing presented over it (%d of 50 reads), the "
+              "game's next frame shown (0x%06lx)", before, kept, after);
+        MCIWndDestroy(mw);
+    } else {
+        printf("SKIP a video over a frame the GPU drew: no MCIWnd window\n");
+    }
+    back->Release();
+    front->Release();
+}
+
 int RunMouse() {
     // The address the program's GetWindowRect import holds before any DirectDraw object: a
     // function that read it this early and calls through it after the mode is set (a
@@ -258,6 +334,7 @@ int RunMouse() {
         }
     }
     if (WriteTinyAvi("dd2d9test.avi")) {
+        VideoOverGpuFrame(dd, hwnd);
         // A video Windows' player draws into the window (Street Fighter Zero's movies): the
         // destination the game gives in its mode's coordinates is put where the image is, and
         // one shown without a destination gets its natural size there, scaled too.
@@ -602,6 +679,8 @@ int RunMouse() {
             g_sizeClient = RECT{-1, -1, -1, -1};
             g_sizeScreenW = -1;
             BringBack(hwnd);
+            // (In its own time where a window manager gave the focus to another window meanwhile.)
+            WaitShown([&] { return GetForegroundWindow() == hwnd && prim->IsLost() == DD_OK; });
             // While its window is restored, the game asks of its screen already in the mode
             // (Heroes of the Three Kingdoms 3 blitted its movie centred in 1920x1080).
             CHECK(g_sizeScreenW == -1 || (g_sizeClient.right == 640 && g_sizeClient.bottom == 480 && g_sizeScreenW == 640),

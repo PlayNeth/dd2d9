@@ -61,7 +61,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     snprintf(line, sizeof(line), "the shim's GetTickCount handed out (0x%lx, want 0x5117)", v);
     Check(v == 0x5117, line);
     if (dd) dd->Release();
-    fprintf(g_out, "%s\n", g_fail ? "FAILED" : "ALL PASSED");
-    fclose(g_out);
+    CloseResults(g_out, g_fail);
     return g_fail;
 }

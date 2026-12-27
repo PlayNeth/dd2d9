@@ -693,7 +693,8 @@ int RunScreenPalette() {
 // messages sent as fmtprobe sends them: the system settings while the game is in front, the
 // flip chain at a focus loss, WM_ACTIVATEAPP(TRUE) sent to the minimized window and while
 // another of the program's windows is in front, Alt+Tab's and Alt+Esc's key-up. (Where a focus
-// loss leaves the window as it is, minimize=off or i3, it isn't run.)
+// loss leaves the window as it is, minimize=off or i3, it isn't run; where it gives another
+// program's window the focus, only the start.)
 int RunActivation() {
     if (!MinimizesOnFocusLoss()) {
         fprintf(g_out, "SKIP activation as XP's: the focus loss doesn't minimize the window here\n");
@@ -735,6 +736,12 @@ int RunActivation() {
     SystemParametersInfoA(SPI_SETSHOWIMEUI, TRUE, nullptr, 0);
     const UINT keepMode = SetErrorMode(SEM_NOGPFAULTERRORBOX);
     const Sys before = sys();
+    const auto settingsBack = [&]() {
+        SetErrorMode(keepMode);
+        SystemParametersInfoA(SPI_SETCURSORSHADOW, 0, reinterpret_cast<PVOID>(INT_PTR(was.shadow)), 0);
+        SystemParametersInfoA(SPI_SETHOTTRACKING, 0, reinterpret_cast<PVOID>(INT_PTR(was.hot)), 0);
+        SystemParametersInfoA(SPI_SETSHOWIMEUI, was.ime, nullptr, 0);
+    };
     HWND hwnd = MakeWindow(WS_POPUP | WS_VISIBLE, 640, 480);
     SetForegroundWindow(hwnd);
     Pump();
@@ -781,11 +788,24 @@ int RunActivation() {
     const Sys lost = sys();
     hr = dd->TestCooperativeLevel();
     const HRESULT rf = prim->Restore(), rb = back->Restore();
-    CHECK(flipped == 2 && IsIconic(hwnd) && hr == DDERR_NOEXCLUSIVEMODE && gdiIs() == 1 && rf == DDERR_WRONGMODE &&
-              rb == DDERR_IMPLICITLYCREATED && g_appMsgs == 1 && !g_appWp,
+    const int gdi = gdiIs(), told = g_appMsgs;
+    if (OtherTookFocus()) {
+        fprintf(g_out, "SKIP the rest of the activation as XP's: another program's window got the focus as the test's was "
+                       "minimized (run with no other window open, or XVFB=1)\n");
+        back->Release();
+        prim->Release();
+        dd->RestoreDisplayMode();
+        dd->SetCooperativeLevel(hwnd, DDSCL_NORMAL);
+        dd->Release();
+        DestroyWindow(hwnd);
+        settingsBack();
+        return 0;
+    }
+    CHECK(flipped == 2 && IsIconic(hwnd) && hr == DDERR_NOEXCLUSIVEMODE && gdi == 1 && rf == DDERR_WRONGMODE &&
+              rb == DDERR_IMPLICITLYCREATED && told == 1 && !g_appWp,
           "focus lost (WM_ACTIVATEAPP(FALSE) in front): minimized (%d), set aside (0x%08lx), the GDI surface the front "
           "buffer again (%d, after a flip %d), Restore 0x%08lx and 0x%08lx, the game told (%d)",
-          IsIconic(hwnd) != FALSE, hr, gdiIs(), flipped, rf, rb, g_appMsgs);
+          IsIconic(hwnd) != FALSE, hr, gdi, flipped, rf, rb, told);
     CHECK(lost.errorMode == before.errorMode && lost.hot == before.hot && lost.ime == before.ime &&
               lost.shadow == before.shadow && !lost.semaphore,
           "...the settings back as they were (error mode 0x%x, cursor shadow %d, hot tracking %d, IME %d, semaphore %d)",
@@ -970,10 +990,7 @@ int RunActivation() {
           "a program ended in exclusive mode without releasing DirectDraw (exit %lu: 0, hot tracking off there): the settings "
           "as they were (%lu: 10 + hot tracking %d + 2 x cursor shadow %d), the semaphore gone (%d)",
           left, after, before.hot, before.shadow, !sys().semaphore);
-    SetErrorMode(keepMode);
-    SystemParametersInfoA(SPI_SETCURSORSHADOW, 0, reinterpret_cast<PVOID>(INT_PTR(was.shadow)), 0);
-    SystemParametersInfoA(SPI_SETHOTTRACKING, 0, reinterpret_cast<PVOID>(INT_PTR(was.hot)), 0);
-    SystemParametersInfoA(SPI_SETSHOWIMEUI, was.ime, nullptr, 0);
+    settingsBack();
     return 0;
 }
 

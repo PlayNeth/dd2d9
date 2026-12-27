@@ -128,6 +128,6 @@ int main(int argc, char** argv) {
     if (Has(s, "sound and Direct3D threads on any"))
         CHECK(Has(s, "starts in logtest.exe+0x"), "cpus=: a thread of the game's is seen to start, and pinned");
     else fprintf(g_out, "SKIP cpus=: one processor here\n");
-    fclose(g_out);
+    CloseResults(g_out, g_fail);
     return g_fail ? 1 : 0;
 }

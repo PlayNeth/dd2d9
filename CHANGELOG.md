@@ -3,7 +3,12 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
-## Unreleased
+## 2.4.1
+- **A movie over a frame the GPU drew doesn't flicker** (Rockman X3's intro, since 2.0.0). dd2d9
+  presents an unchanged frame again four times a second, but not over a movie Windows' player
+  shows in the window. A frame `gpu2d` or Direct3D drew counted as changed each time, and blanked
+  the movie. Nor is one presented over another DirectDraw object's newer frame in the same window
+  any more (`ddtest mouse`).
 - Tests: `losstest loss` takes the adapter away for 3 seconds, as a driver that restarts does
   (`dfshim.dll`'s `DfshimGone`), and checks that a new 9Ex device draws once it is back.
 - Tests: with `gpups=off` on DXVK, `ddtest texops` and `statetest` failed on table fog, which is then
@@ -18,6 +23,12 @@ so a later change doesn't undo it without knowing why.
 - Tests beside a desktop's other programs: `ddtest desktop8` follows its window where a window manager
   moves it, the PrintScreen checks wait for a clipboard another program has open, and the
   `mousemerge` ones are skipped where the display moved the pointer too and the moves' sum says so.
+  `ddtest overlay`'s windowed check follows its window as well, and `desktop8` says what it saw,
+  when and in which window, where it fails. Another window open there gets the focus as the test's
+  is minimized (Deskpad, Openbox): `ddtest mouse` waits for its window to be back in front, and
+  `default` skips the activation checks that can't hold then, saying so.
+- `tools/runtests.sh` says when a test program stopped early and counts that as a failure (each one
+  ends its results with a line of its own now). It passed for a run with nothing failed.
 
 ## 2.4.0
 - **dd2d9 draws through a Direct3D 9Ex device** (`d3d9ex=on`, the default). Windows takes a

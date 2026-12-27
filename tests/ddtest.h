@@ -68,6 +68,7 @@ int Awareness();
 int RunSettingsChild();
 int RunSettings();
 void BringBack(HWND h);
+bool OtherTookFocus();
 IDirectDrawSurface7* MakeSurface(IDirectDraw7* dd, int w, int h, DWORD bpp, DWORD r, DWORD g, DWORD b);
 IDirectDrawSurface7* Make32(IDirectDraw7* dd, int w, int h);
 void Put32(IDirectDrawSurface7* s, const DWORD* px, int n);

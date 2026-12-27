@@ -363,7 +363,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     if (wdcWinG) DeleteDC(wdcWinG);
     if (wingBmp) DeleteObject(wingBmp);
     if (wing) FreeLibrary(wing);
-    fprintf(g_out, "== %d failure(s)\n", g_fail);
-    fclose(g_out);
+    CloseResults(g_out, g_fail);
     return g_fail ? 1 : 0;
 }

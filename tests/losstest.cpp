@@ -1168,6 +1168,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
         fprintf(g_out, "FAIL losstest loss | threads | threads3d | stall | cpus N\n");
         failed = 1;
     }
-    fclose(g_out);
+    CloseResults(g_out, failed);
     return failed ? 1 : 0;
 }

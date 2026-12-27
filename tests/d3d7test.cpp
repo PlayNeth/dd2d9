@@ -950,7 +950,6 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     fprintf(g_out, "== d3d7test %dx%dx%d\n", w, h, bpp);
     D3d7Test test = {w, h, bpp};
     int r = test.Run();
-    fprintf(g_out, "== %d failure(s)\n", g_fail);
-    fclose(g_out);
+    CloseResults(g_out, g_fail);
     return r | (g_fail ? 2 : 0);
 }

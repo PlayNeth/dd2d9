@@ -206,6 +206,7 @@ private:
     RECT lastSrc_ = {0, 0, 0, 0};
     const Surface* lastPrimary_ = nullptr;
     const Buffer* lastBuf_ = nullptr;
+    bool gpuShown_ = false;  // the window shows that buffer, straight from its render target
 
     uint64_t convertSeq_ = 0;
     uint64_t presentedSeq_ = 0;

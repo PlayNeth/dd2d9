@@ -370,6 +370,19 @@ int RunSettings() {
     return 0;
 }
 
+// Under Wine, the test's window just minimized: whether another program's window has got the focus, as
+// a window manager gives it to the next one (the foreground window is the desktop's then; with no other
+// window it stays the test's). The game is deactivated for real there, and comes back when the window
+// manager says so: checks that send the activation themselves, and read what comes of it at once, can't
+// hold.
+bool OtherTookFocus() {
+    for (int i = 0; i < 25; i++) {
+        if (GetForegroundWindow() == GetDesktopWindow()) return true;
+        Pump();
+        Sleep(20);
+    }
+    return false;
+}
 
 // The game's window back in front after a focus loss, as the user brings it back: minimized,
 // restored (from its taskbar button) and activated, which ddraw.dll then tells the game (it
@@ -499,7 +512,10 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
             RunDrawnPrimary(32) | RunFormats() | RunYuvSurfaces() | RunOwnDc() | RunKeyRanges() | RunLifetime() |
             RunCoopModes() | RunHookedModules() | RunEndLog() | RunSettings() | RunActivation() | RunPrintScreen() |
             RunScreenPalette() | RunGamma() | RunMeasured();
-    fprintf(g_out, "== %d failure(s)\n", g_fail);
-    fclose(g_out);
+    if (strstr(cmd, "leave") || strstr(cmd, "endlog") || strstr(cmd, "settings")) {
+        fprintf(g_out, "== child: %d failure(s)\n", g_fail);  // (another ddtest's, which writes the last line)
+        fclose(g_out);
+    } else
+        CloseResults(g_out, g_fail);
     return r | (g_fail ? 2 : 0);
 }

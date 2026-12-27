@@ -41,6 +41,12 @@ inline FILE* OpenResults(const char* name, const char* mode) {
     return fopen(path, mode);
 }
 
+// The results' last line, which tools/runtests.sh looks for: without it the program stopped early.
+inline void CloseResults(FILE* f, int fails) {
+    fprintf(f, "== %d failure(s)\n", fails);
+    fclose(f);
+}
+
 inline void Pump() {
     MSG msg;
     while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {

@@ -591,6 +591,6 @@ int main() {
     Exclusive();
     ManyBackBuffers();
     DestroyWindow(g_hwnd);
-    fclose(g_out);
+    CloseResults(g_out, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -271,6 +271,7 @@ void Presenter::ReleaseGpuResources() {
     sharpW_ = sharpH_ = 0;
     stW_ = stH_ = 0;
     stagingStale_ = true;
+    gpuShown_ = false;
     gammaCopy_.fail = colorCopy_.fail = preFail_ = sharpFail_ = pal8Fail_ = FailedSize();  // (a new device may make them)
     gammaLutFailed_ = false;
 }
@@ -395,6 +396,7 @@ struct Presenter::Frame {
     bool windowed = false;         // overlays' destination keys also see what GDI drew (CaptureGdi)
     bool cpuOverlays = false;      // overlays laid over the frame on the CPU (no pixel shaders)
     bool gpuFrame = false;         // snap.buf's render target is the newest copy: presented from it
+    bool gpuSame = false;          // so was the last one, and nothing changed since
     // The primary's colour controls, and whether the CPU applies them (see TakeFrame).
     bool colorOn = false, colorCpu = false;
     ColorTransform color;
@@ -476,8 +478,9 @@ void Presenter::Loop() {
         // A video Windows' player draws into the window (video.cpp): an unchanged frame isn't
         // presented again over it (the refresh four times a second would blank it).
         // Nor is it over another object's newer frame in the same window (see ClaimWindow).
-        if (IsRectEmpty(&f.area) && !f.snap.buf && f.overlays.empty() &&
-            (VideoOnWindow(f.hwnd) || OtherShowsWindow(f.hwnd, this))) {
+        const bool unchanged = f.gpuSame || (IsRectEmpty(&f.area) && !f.snap.buf);
+        if (unchanged && f.overlays.empty() && (VideoOnWindow(f.hwnd) || OtherShowsWindow(f.hwnd, this))) {
+            if (f.snap.buf) f.snap.buf->Release();
             PublishPresented(f.seq);
             continue;
         }
@@ -550,6 +553,7 @@ bool Presenter::LookAtWindow(Frame& f) {
         ReleaseWindows(this);  // showing nothing: the others' frames refresh again
         active_ = false;
         stagingStale_ = true;  // the device may go meanwhile: start over with a full frame
+        gpuShown_ = false;
         return false;
     }
     RECT cr;
@@ -629,6 +633,10 @@ bool Presenter::TakeFrame(Frame& f) {
             f.gammaChanged = f.gammaVersion != lastGammaVersion_;
             lastGammaVersion_ = f.gammaVersion;
             f.colorCpu = f.colorOn && ColorOnCpu(f.sw, f.sh);
+            // The very frame the window shows, straight from its render target: taken whole again
+            // below (nothing else holds it), but not a new one (see Loop).
+            f.gpuSame = gpuShown_ && !all && IsRectEmpty(&changed) && EqualRect(&f.src, &lastSrc_) && p == lastPrimary_ &&
+                        p->buf == lastBuf_ && !p->dcOut && !p->lockCount && !f.gammaChanged;
             // The staging surface holds the last converted frame: a partial update
             // needs it to show this very surface and buffer, at the same position.
             all = all || stagingStale_ || !EqualRect(&f.src, &lastSrc_) || p != lastPrimary_ || p->buf != lastBuf_ ||
@@ -800,7 +808,7 @@ void Presenter::ShowFrame(Frame& f, int64_t pacedPeriod) {
         gpu.Unlock();
         if (f.snap.buf) f.snap.buf->Release();
         stagingStale_ = true;
-        active_ = false;
+        gpuShown_ = active_ = false;
         PublishPresented(f.seq);  // (a Flip waiting for this frame goes on: none is coming)
         return;
     }
@@ -828,8 +836,9 @@ void Presenter::ShowFrame(Frame& f, int64_t pacedPeriod) {
     f.heldTime = Seconds() - got;
     gpu.Unlock();
     active_ = SUCCEEDED(hr);
+    gpuShown_ = active_ && f.gpuFrame && f.source;
     if (FAILED(hr)) DD2D9_LOG("Present failed: 0x%08lx", hr);
-    else if (!IsRectEmpty(&f.area)) ClaimWindow(f.hwnd, this);  // a changed frame: the window shows this one
+    else if (!IsRectEmpty(&f.area) && !f.gpuSame) ClaimWindow(f.hwnd, this);  // a changed frame: the window shows this one
     PublishPresented(f.seq);
     if (SUCCEEDED(hr)) {
         lastPresent_ = now;
