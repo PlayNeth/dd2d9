@@ -1,7 +1,7 @@
 // dfshim.dll: a Direct3D 9 without INTZ but with AMD's DF24 and DF16 depth textures, as older
 // Radeons and Intel's GPUs have them, to run dd2d9's path for those (Wine's Direct3D has INTZ
 // alone). Copied as d3d9.dll beside the program, with d3d9=game in dd2d9.ini (and Wine's
-// d3d9=n,b), it loads the system's d3d9.dll and patches its objects: INTZ and RESZ aren't
+// d3d9=n,b), it loads the system's d3d9.dll and stands before its objects: INTZ and RESZ aren't
 // there, and a DF24 or DF16 depth texture is made as INTZ. It writes a line to dfshim.txt
 // beside it as it is loaded, and at the end the depth textures it made.
 //
@@ -44,9 +44,9 @@ constexpr D3DFORMAT kDf16 = D3DFORMAT(MAKEFOURCC('D', 'F', '1', '6'));
 // The methods' places in the vtables: IDirect3D9's CheckDeviceFormat and CreateDevice,
 // IDirect3D9Ex's CreateDeviceEx, IDirect3DDevice9's CreateTexture.
 constexpr int kCheckDeviceFormat = 10, kGetDeviceCaps = 14, kCreateDevice = 16, kCreateDeviceEx = 20, kCreateTexture = 23;
-constexpr int kDeviceGetDeviceCaps = 7, kCreatePixelShader = 106;
+constexpr int kGetDirect3D = 6, kDeviceGetDeviceCaps = 7, kClear = 43, kCreateVertexShader = 91, kCreatePixelShader = 106;
 constexpr int kDrawPrimitiveUP = 83, kDrawIndexedPrimitiveUP = 84, kSetVertexDeclaration = 87;
-constexpr int kRelease = 2, kTestCooperativeLevel = 3, kCreateAdditionalSwapChain = 13, kReset = 16, kPresent = 17;
+constexpr int kTestCooperativeLevel = 3, kCreateAdditionalSwapChain = 13, kReset = 16, kPresent = 17;
 constexpr int kSwapChainPresent = 3;
 bool g_noDepth, g_noShaders, g_clip, g_fifo, g_noEx;  // DFSHIM
 
@@ -59,14 +59,89 @@ using CreateTextureFn = HRESULT(WINAPI*)(IDirect3DDevice9*, UINT, UINT, UINT, DW
                                          IDirect3DTexture9**, HANDLE*);
 using CapsFn = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, D3DCAPS9*);
 using DeviceCapsFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DCAPS9*);
-using CreateShaderFn = HRESULT(WINAPI*)(IDirect3DDevice9*, const DWORD*, IDirect3DPixelShader9**);
-CheckFn g_check;
-CreateDeviceFn g_createDevice;
-CreateDeviceExFn g_createDeviceEx;
-CreateTextureFn g_createTexture;
-CapsFn g_caps;
-DeviceCapsFn g_deviceCaps;
-CreateShaderFn g_createShader;
+using CreateVsFn = HRESULT(WINAPI*)(IDirect3DDevice9*, const DWORD*, IDirect3DVertexShader9**);
+using ClearFn = HRESULT(WINAPI*)(IDirect3DDevice9*, DWORD, const D3DRECT*, DWORD, D3DCOLOR, float, DWORD);
+
+CRITICAL_SECTION g_cs;
+
+// Direct3D 9's objects are given out as these, which stand before them: each has a method table
+// of its own, whose methods are the ones here, or pass the call on to the object. Nothing of
+// the object itself is changed. Patching the table all objects of a class share failed on
+// Windows (others patch it too, each time an object is made, and took ours for the real
+// method: the two called each other until the stack ran out), and so did giving the object
+// another table (Windows' Direct3D 9 then crashed).
+struct Proxy {
+    void** vtbl;
+    void* real;
+    Proxy* owner;  // a device's Direct3D 9 object; a swap chain's device
+};
+constexpr int kObjectSlots = 22, kDeviceSlots = 134, kSwapChainSlots = 13;  // (the 9Ex interfaces')
+
+template <typename T>
+T* RealOf(T* proxy) {
+    return static_cast<T*>(reinterpret_cast<Proxy*>(proxy)->real);
+}
+// The object's own method, called with RealOf the proxy.
+template <typename Fn>
+Fn Real(void* proxy, int slot) {
+    return reinterpret_cast<Fn>((*static_cast<void***>(RealOf(proxy)))[slot]);
+}
+
+// Code that calls the object's method `slot` in place of the proxy's, made once for all of them.
+void* Forward(int slot) {
+    static BYTE* const code = [] {
+        BYTE* const m = static_cast<BYTE*>(VirtualAlloc(nullptr, kDeviceSlots * 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        for (int i = 0; m && i < kDeviceSlots; i++) {
+            const BYTE op[] = {0x8B, 0x44, 0x24, 0x04,   // mov eax, [esp+4]  (the proxy)
+                               0x8B, 0x40, 0x04,         // mov eax, [eax+4]  (real)
+                               0x89, 0x44, 0x24, 0x04,   // mov [esp+4], eax
+                               0x8B, 0x00,               // mov eax, [eax]
+                               0xFF, 0xA0};              // jmp [eax + slot * 4]
+            const DWORD at = DWORD(i) * 4;
+            memcpy(m + i * 32, op, sizeof(op));
+            memcpy(m + i * 32 + sizeof(op), &at, 4);
+        }
+        return m;
+    }();
+    return code + slot * 32;
+}
+
+struct Method {
+    int slot;
+    void* fn;
+};
+template <typename Fn>
+Method Ours(int slot, Fn* fn) {
+    return {slot, reinterpret_cast<void*>(fn)};
+}
+
+void Forget(IUnknown* o);  // (a device let go: below)
+HRESULT WINAPI ProxyQueryInterface(IUnknown* o, REFIID iid, void** out) {
+    const HRESULT hr = Real<HRESULT(WINAPI*)(void*, REFIID, void**)>(o, 0)(RealOf(o), iid, out);
+    if (SUCCEEDED(hr) && out && *out == RealOf(o)) *out = o;
+    return hr;
+}
+ULONG WINAPI ProxyRelease(IUnknown* o) {
+    const ULONG left = Real<ULONG(WINAPI*)(void*)>(o, 2)(RealOf(o));
+    if (!left) {
+        Forget(o);
+        delete[] reinterpret_cast<Proxy*>(o)->vtbl;
+        delete reinterpret_cast<Proxy*>(o);
+    }
+    return left;
+}
+
+// *object replaced by a proxy of it, with these methods of ours.
+template <typename T, size_t N>
+void Stand(T** object, int slots, void* owner, const Method (&methods)[N]) {
+    void** const vtbl = new void*[size_t(slots)];
+    for (int i = 0; i < slots; i++) vtbl[i] = Forward(i);
+    vtbl[0] = reinterpret_cast<void*>(ProxyQueryInterface);
+    vtbl[2] = reinterpret_cast<void*>(ProxyRelease);
+    for (const Method& m : methods)
+        if (m.fn) vtbl[m.slot] = m.fn;
+    *object = reinterpret_cast<T*>(new Proxy{vtbl, *object, static_cast<Proxy*>(owner)});
+}
 
 void NoShaders(D3DCAPS9* caps) {
     caps->PixelShaderVersion = D3DPS_VERSION(0, 0);
@@ -74,13 +149,13 @@ void NoShaders(D3DCAPS9* caps) {
 }
 
 HRESULT WINAPI GetDeviceCaps(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, D3DCAPS9* caps) {
-    const HRESULT hr = g_caps(d, adapter, type, caps);
+    const HRESULT hr = Real<CapsFn>(d, kGetDeviceCaps)(RealOf(d), adapter, type, caps);
     if (SUCCEEDED(hr) && caps) NoShaders(caps);
     return hr;
 }
 
 HRESULT WINAPI DeviceGetDeviceCaps(IDirect3DDevice9* d, D3DCAPS9* caps) {
-    const HRESULT hr = g_deviceCaps(d, caps);
+    const HRESULT hr = Real<DeviceCapsFn>(d, kDeviceGetDeviceCaps)(RealOf(d), caps);
     if (SUCCEEDED(hr) && caps) NoShaders(caps);
     return hr;
 }
@@ -97,7 +172,7 @@ HRESULT WINAPI CheckDeviceFormat(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, D
         if (g_noDepth || !(usage & D3DUSAGE_DEPTHSTENCIL) || rtype != D3DRTYPE_TEXTURE) return D3DERR_NOTAVAILABLE;
         f = kIntz;
     }
-    return g_check(d, adapter, type, display, usage, rtype, f);
+    return Real<CheckFn>(d, kCheckDeviceFormat)(RealOf(d), adapter, type, display, usage, rtype, f);
 }
 
 HRESULT WINAPI CreateTexture(IDirect3DDevice9* d, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT f, D3DPOOL pool,
@@ -108,7 +183,79 @@ HRESULT WINAPI CreateTexture(IDirect3DDevice9* d, UINT w, UINT h, UINT levels, D
         InterlockedIncrement(f == kDf24 ? &g_made24 : &g_made16);
         f = kIntz;
     }
-    return g_createTexture(d, w, h, levels, usage, f, pool, out, shared);
+    return Real<CreateTextureFn>(d, kCreateTexture)(RealOf(d), w, h, levels, usage, f, pool, out, shared);
+}
+
+// A DF24 or DF16 Z buffer has no stencil, and dd2d9 clears its depth alone. INTZ, which stands in
+// for it here, has one: cleared with it, as a real one would be all there is of it.
+HRESULT WINAPI Clear(IDirect3DDevice9* d, DWORD n, const D3DRECT* rects, DWORD flags, D3DCOLOR color, float z, DWORD stencil) {
+    IDirect3DSurface9* depth = nullptr;
+    if ((flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL)) == D3DCLEAR_ZBUFFER && SUCCEEDED(d->GetDepthStencilSurface(&depth)) && depth) {
+        D3DSURFACE_DESC desc;
+        if (SUCCEEDED(depth->GetDesc(&desc)) && desc.Format == kIntz) flags |= D3DCLEAR_STENCIL, stencil = 0;
+        depth->Release();
+    }
+    return Real<ClearFn>(d, kClear)(RealOf(d), n, rects, flags, color, z, stencil);
+}
+
+// Windows' Direct3D 9 checks a vertex shader as it is made, and refuses one that breaks vs_2_0's
+// rules; Wine's and DXVK take it. The rules dd2d9's shaders could break (what is wrong, or null):
+// no modifier on a result (_sat), 256 instruction slots, 16 static flow instructions (if, loop), one constant and one input register
+// read by an instruction, nothing read from a temporary register before it is written.
+const char* Vs20Wrong(const DWORD* t) {
+    if (*t++ != D3DVS_VERSION(2, 0)) return nullptr;
+    DWORD written[12] = {}, slots = 0, flows = 0;
+    for (; (*t & D3DSI_OPCODE_MASK) != D3DSIO_END; t += 1 + ((*t >> 24) & 0xF)) {
+        const DWORD op = *t & D3DSI_OPCODE_MASK, n = (*t >> 24) & 0xF;
+        if (op == D3DSIO_DEF || op == D3DSIO_DCL || op == D3DSIO_COMMENT) {
+            if (op == D3DSIO_COMMENT) t += *t >> 16;  // (its length is there, not in bits 24 to 27)
+            continue;
+        }
+        const bool flow = op == D3DSIO_IF || op == D3DSIO_LOOP || op == D3DSIO_ENDIF || op == D3DSIO_ENDLOOP;
+        slots += op == D3DSIO_IF || op == D3DSIO_LOOP || op == D3DSIO_POW ? 3 : op == D3DSIO_ENDLOOP ? 2 : 1;
+        flows += op == D3DSIO_IF || op == D3DSIO_LOOP;
+        if (flow) continue;
+        const DWORD dst = t[1], mask = (dst >> 16) & 0xF;
+        if (dst & D3DSP_DSTMOD_MASK) return "a modifier on a result (_sat)";
+        DWORD constant = ~0u, input = ~0u;
+        const DWORD read = op == D3DSIO_DP3 ? 7 : op == D3DSIO_DP4 ? 15 : mask;
+        for (DWORD i = 2; i <= n; i++) {
+            const DWORD src = t[i], reg = src & D3DSP_REGNUM_MASK;
+            const DWORD type = ((src & D3DSP_REGTYPE_MASK) >> 28) | ((src & D3DSP_REGTYPE_MASK2) >> 8);
+            if (type == D3DSPR_CONST) {
+                const DWORD which = src & (D3DSP_REGNUM_MASK | D3DVS_ADDRESSMODE_MASK);
+                if (constant != ~0u && constant != which) return "two constant registers read by one instruction";
+                constant = which;
+            } else if (type == D3DSPR_INPUT) {
+                if (input != ~0u && input != reg) return "two input registers read by one instruction";
+                input = reg;
+            } else if (type == D3DSPR_TEMP) {
+                if (reg >= 12) return "a temporary register past r11";
+                for (DWORD c = 0; c < 4; c++)
+                    if ((read & (1u << c)) && !(written[reg] & (1u << ((src >> (16 + 2 * c)) & 3)))) return "a temporary register read before it is written";
+            }
+            if (src & D3DVS_ADDRMODE_RELATIVE) i++;  // (the address register's own word)
+        }
+        const DWORD type = ((dst & D3DSP_REGTYPE_MASK) >> 28) | ((dst & D3DSP_REGTYPE_MASK2) >> 8);
+        if (type == D3DSPR_TEMP) {
+            if ((dst & D3DSP_REGNUM_MASK) >= 12) return "a temporary register past r11";
+            written[dst & D3DSP_REGNUM_MASK] |= mask;
+        }
+    }
+    return slots > 256 ? "more than 256 instruction slots" : flows > 16 ? "more than 16 static flow instructions" : nullptr;
+}
+HRESULT WINAPI CreateVertexShader(IDirect3DDevice9* d, const DWORD* code, IDirect3DVertexShader9** out) {
+    if (const char* wrong = Vs20Wrong(code)) {
+        char path[MAX_PATH + 16];
+        snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);
+        if (FILE* f = fopen(path, "a")) {
+            fprintf(f, "FAIL a vertex shader Windows would refuse: %s\n", wrong);
+            fclose(f);
+        }
+        if (out) *out = nullptr;
+        return D3DERR_INVALIDCALL;
+    }
+    return Real<CreateVsFn>(d, kCreateVertexShader)(RealOf(d), code, out);
 }
 
 // ---- lost devices (see the top). The devices alive, each with the thread that made it and
@@ -119,7 +266,6 @@ struct Device {
     int state;
     bool ex;
 };
-CRITICAL_SECTION g_cs;
 Device g_devices[8];
 struct Counts {  // (DfshimCounts' answer, as tests/losstest.cpp declares it)
     LONG devicesMade, resets, resetsRefused, resetsFailed;
@@ -132,15 +278,8 @@ DWORD g_askedAt;  // (that first answer; 0: none since DfshimLose(2))
 using TestFn = HRESULT(WINAPI*)(IDirect3DDevice9*);
 using ResetFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 using PresentFn = HRESULT(WINAPI*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
-using ReleaseFn = ULONG(WINAPI*)(IUnknown*);
 using CreateSwapFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*, IDirect3DSwapChain9**);
 using SwapPresentFn = HRESULT(WINAPI*)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
-TestFn g_test;
-ResetFn g_reset;
-PresentFn g_present;
-ReleaseFn g_release;
-CreateSwapFn g_createSwap;
-SwapPresentFn g_swapPresent;
 
 Device* Find(IDirect3DDevice9* d) {  // (g_cs held)
     for (Device& e : g_devices)
@@ -173,9 +312,10 @@ bool IsEx(IDirect3DDevice9* d) {
 HRESULT Presents(IDirect3DDevice9* d) { return !StateOf(d) ? S_OK : IsEx(d) ? D3DERR_DEVICEHUNG : D3DERR_DEVICELOST; }
 
 HRESULT WINAPI TestCooperativeLevel(IDirect3DDevice9* d) {
-    if (IsEx(d)) return g_test(d);
+    if (IsEx(d)) return Real<TestFn>(d, kTestCooperativeLevel)(RealOf(d));
     const int state = StateOf(d);
-    return state == 1 ? D3DERR_DEVICELOST : state == 2 ? D3DERR_DEVICENOTRESET : g_test(d);
+    return state == 1 ? D3DERR_DEVICELOST : state == 2 ? D3DERR_DEVICENOTRESET
+                                                                                : Real<TestFn>(d, kTestCooperativeLevel)(RealOf(d));
 }
 
 HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
@@ -186,7 +326,7 @@ HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
     else Waited();
     LeaveCriticalSection(&g_cs);
     if (wrongThread) return D3DERR_INVALIDCALL;
-    const HRESULT hr = g_reset(d, pp);
+    const HRESULT hr = Real<ResetFn>(d, kReset)(RealOf(d), pp);
     EnterCriticalSection(&g_cs);
     e = Find(d);
     if (SUCCEEDED(hr)) {
@@ -225,40 +365,26 @@ void Queue() {
 HRESULT WINAPI Present(IDirect3DDevice9* d, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty) {
     Queue();
     const HRESULT hr = Presents(d);
-    return FAILED(hr) ? hr : g_present(d, src, dst, h, dirty);
+    return FAILED(hr) ? hr : Real<PresentFn>(d, kPresent)(RealOf(d), src, dst, h, dirty);
 }
 
 HRESULT WINAPI SwapPresent(IDirect3DSwapChain9* s, const RECT* src, const RECT* dst, HWND h, const RGNDATA* dirty, DWORD flags) {
     Queue();
-    IDirect3DDevice9* d = nullptr;
-    HRESULT hr = S_OK;
-    if (SUCCEEDED(s->GetDevice(&d)) && d) {
-        hr = Presents(d);
-        g_release(d);
-    }
-    return FAILED(hr) ? hr : g_swapPresent(s, src, dst, h, dirty, flags);
+    const HRESULT hr = Presents(reinterpret_cast<IDirect3DDevice9*>(reinterpret_cast<Proxy*>(s)->owner));
+    return FAILED(hr) ? hr : Real<SwapPresentFn>(s, kSwapChainPresent)(RealOf(s), src, dst, h, dirty, flags);
 }
 
-ULONG WINAPI DeviceRelease(IUnknown* d) {
-    const ULONG left = g_release(d);
-    if (!left) {
-        EnterCriticalSection(&g_cs);
-        if (Device* e = Find(reinterpret_cast<IDirect3DDevice9*>(d))) *e = Device{};
-        LeaveCriticalSection(&g_cs);
-    }
-    return left;
+void Forget(IUnknown* o) {
+    EnterCriticalSection(&g_cs);
+    if (Device* e = Find(reinterpret_cast<IDirect3DDevice9*>(o))) *e = Device{};
+    LeaveCriticalSection(&g_cs);
 }
 
-// A vtable entry replaced (once: the vtable is shared by the objects of its kind).
-template <typename Fn>
-void Patch(void* object, int slot, Fn fn, Fn* old) {
-    void** entry = *static_cast<void***>(object) + slot;
-    if (*entry == reinterpret_cast<void*>(fn)) return;
-    DWORD prot;
-    if (!VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &prot)) return;
-    *old = reinterpret_cast<Fn>(*entry);
-    *entry = reinterpret_cast<void*>(fn);
-    VirtualProtect(entry, sizeof(void*), prot, &prot);
+HRESULT WINAPI DeviceGetDirect3D(IDirect3DDevice9* d, IDirect3D9** out) {
+    if (!out) return D3DERR_INVALIDCALL;
+    *out = reinterpret_cast<IDirect3D9*>(reinterpret_cast<Proxy*>(d)->owner);
+    (*out)->AddRef();
+    return D3D_OK;
 }
 
 // clip: where the vertex declaration set last has its POSITIONT (stream 0), or -1.
@@ -268,9 +394,6 @@ using SetDeclFn = HRESULT(WINAPI*)(IDirect3DDevice9*, IDirect3DVertexDeclaration
 using DrawUpFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
 using DrawIndexedUpFn = HRESULT(WINAPI*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT,
                                          const void*, UINT);
-SetDeclFn g_setDecl;
-DrawUpFn g_drawUp;
-DrawIndexedUpFn g_drawIndexedUp;
 HRESULT WINAPI SetVertexDeclaration(IDirect3DDevice9* d, IDirect3DVertexDeclaration9* decl) {
     g_positionT = -1;
     D3DVERTEXELEMENT9 e[MAXD3DDECLLENGTH + 1];
@@ -278,7 +401,7 @@ HRESULT WINAPI SetVertexDeclaration(IDirect3DDevice9* d, IDirect3DVertexDeclarat
     if (decl && SUCCEEDED(decl->GetDeclaration(e, &n)))
         for (UINT i = 0; i < n && e[i].Stream != 0xFF; i++)
             if (e[i].Stream == 0 && e[i].Usage == D3DDECLUSAGE_POSITIONT) g_positionT = e[i].Offset;
-    return g_setDecl(d, decl);
+    return Real<SetDeclFn>(d, kSetVertexDeclaration)(RealOf(d), decl);
 }
 UINT VertexCount(D3DPRIMITIVETYPE type, UINT prims) {
     switch (type) {
@@ -304,28 +427,32 @@ bool DepthOut(const void* verts, UINT first, UINT count, UINT stride) {
 }
 HRESULT WINAPI DrawUp(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT prims, const void* verts, UINT stride) {
     if (DepthOut(verts, 0, VertexCount(type, prims), stride)) return D3D_OK;
-    return g_drawUp(d, type, prims, verts, stride);
+    return Real<DrawUpFn>(d, kDrawPrimitiveUP)(RealOf(d), type, prims, verts, stride);
 }
 HRESULT WINAPI DrawIndexedUp(IDirect3DDevice9* d, D3DPRIMITIVETYPE type, UINT minIndex, UINT vertices, UINT prims,
                              const void* indices, D3DFORMAT format, const void* verts, UINT stride) {
     if (DepthOut(verts, minIndex, vertices, stride)) return D3D_OK;
-    return g_drawIndexedUp(d, type, minIndex, vertices, prims, indices, format, verts, stride);
+    return Real<DrawIndexedUpFn>(d, kDrawIndexedPrimitiveUP)(RealOf(d), type, minIndex, vertices, prims, indices, format, verts, stride);
 }
 
 HRESULT WINAPI CreateSwapChain(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp, IDirect3DSwapChain9** out) {
-    const HRESULT hr = g_createSwap(d, pp, out);
-    if (SUCCEEDED(hr) && out && *out) Patch(*out, kSwapChainPresent, &SwapPresent, &g_swapPresent);
+    const HRESULT hr = Real<CreateSwapFn>(d, kCreateAdditionalSwapChain)(RealOf(d), pp, out);
+    if (SUCCEEDED(hr) && out && *out) Stand(out, kSwapChainSlots, d, {Ours(kSwapChainPresent, SwapPresent)});
     return hr;
 }
 
 // A device made: `made` its creation's result.
-HRESULT NoteDevice(HRESULT made, IDirect3DDevice9** out, bool ex) {
+HRESULT NoteDevice(HRESULT made, void* d3d, IDirect3DDevice9** out, bool ex) {
     if (SUCCEEDED(made)) {
-        Patch(*out, kTestCooperativeLevel, &TestCooperativeLevel, &g_test);
-        Patch(*out, kReset, &Reset, &g_reset);
-        Patch(*out, kPresent, &Present, &g_present);
-        Patch(*out, kCreateAdditionalSwapChain, &CreateSwapChain, &g_createSwap);
-        Patch(reinterpret_cast<IUnknown*>(*out), kRelease, &DeviceRelease, &g_release);
+        Stand(out, kDeviceSlots, d3d,
+              {Ours(kGetDirect3D, DeviceGetDirect3D),
+              Ours(kTestCooperativeLevel, TestCooperativeLevel), Ours(kReset, Reset), Ours(kPresent, Present),
+              Ours(kCreateAdditionalSwapChain, CreateSwapChain), Ours(kCreateTexture, CreateTexture),
+              Ours(kClear, Clear), Ours(kCreateVertexShader, CreateVertexShader),
+              Ours(kSetVertexDeclaration, g_clip ? SetVertexDeclaration : nullptr), Ours(kDrawPrimitiveUP, g_clip ? DrawUp : nullptr),
+              Ours(kDrawIndexedPrimitiveUP, g_clip ? DrawIndexedUp : nullptr),
+              Ours(kDeviceGetDeviceCaps, g_noShaders ? DeviceGetDeviceCaps : nullptr),
+              Ours(kCreatePixelShader, g_noShaders ? CreatePixelShader : nullptr)});
         EnterCriticalSection(&g_cs);
         g_counts.devicesMade++;
         if (ex) g_counts.devicesEx++;
@@ -335,16 +462,6 @@ HRESULT NoteDevice(HRESULT made, IDirect3DDevice9** out, bool ex) {
                 break;
             }
         LeaveCriticalSection(&g_cs);
-        Patch(*out, kCreateTexture, &CreateTexture, &g_createTexture);
-        if (g_clip) {
-            Patch(*out, kSetVertexDeclaration, &SetVertexDeclaration, &g_setDecl);
-            Patch(*out, kDrawPrimitiveUP, &DrawUp, &g_drawUp);
-            Patch(*out, kDrawIndexedPrimitiveUP, &DrawIndexedUp, &g_drawIndexedUp);
-        }
-        if (g_noShaders) {
-            Patch(*out, kDeviceGetDeviceCaps, &DeviceGetDeviceCaps, &g_deviceCaps);
-            Patch(*out, kCreatePixelShader, &CreatePixelShader, &g_createShader);
-        }
     }
     return made;
 }
@@ -380,20 +497,59 @@ bool Making(IDirect3D9* d) {
 HRESULT WINAPI CreateDevice(IDirect3D9* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                             D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     if (!Making(d)) return D3DERR_NOTAVAILABLE;
-    return NoteDevice(g_createDevice(d, adapter, type, focus, flags, pp, out), out, false);
+    return NoteDevice(Real<CreateDeviceFn>(d, kCreateDevice)(RealOf(d), adapter, type, focus, flags, pp, out), d, out, false);
 }
 
 HRESULT WINAPI CreateDeviceEx(IDirect3D9Ex* d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                               D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** out) {
     if (g_noEx) return D3DERR_NOTAVAILABLE;
     if (!Making(d)) return D3DERR_NOTAVAILABLE;
-    return NoteDevice(g_createDeviceEx(d, adapter, type, focus, flags, pp, mode, out), reinterpret_cast<IDirect3DDevice9**>(out), true);
+    return NoteDevice(Real<CreateDeviceExFn>(d, kCreateDeviceEx)(RealOf(d), adapter, type, focus, flags, pp, mode, out), d,
+                      reinterpret_cast<IDirect3DDevice9**>(out), true);
 }
 }  // namespace
+
+// Where a crash was, for a test run on a machine elsewhere: the exception, and what on the stack
+// lies in a module's code (dfshim.txt, the first two only).
+static void Where(FILE* f, const void* p) {
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(p), &m))
+        GetModuleFileNameA(m, name, sizeof(name));
+    const char* const slash = strrchr(name, '\\');
+    fprintf(f, " %s+0x%lx", slash ? slash + 1 : name, DWORD(reinterpret_cast<ULONG_PTR>(p) - reinterpret_cast<ULONG_PTR>(m)));
+}
+static LONG CALLBACK Crashed(EXCEPTION_POINTERS* e) {
+    static LONG told;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || InterlockedIncrement(&told) > 2) return EXCEPTION_CONTINUE_SEARCH;
+    char path[MAX_PATH + 16];
+    snprintf(path, sizeof(path), "%sdfshim.txt", g_dir);
+    if (FILE* f = fopen(path, "a")) {
+        fprintf(f, "access violation at");
+        Where(f, e->ExceptionRecord->ExceptionAddress);
+        fprintf(f, " (%s 0x%lx); on the stack:", e->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading",
+                DWORD(e->ExceptionRecord->ExceptionInformation[1]));
+        const auto* sp = reinterpret_cast<void* const*>(e->ContextRecord->Esp);
+        MEMORY_BASIC_INFORMATION mi;
+        if (VirtualQuery(sp, &mi, sizeof(mi))) {
+            const auto* const end = reinterpret_cast<void* const*>(static_cast<BYTE*>(mi.BaseAddress) + mi.RegionSize);
+            for (int n = 0; sp < end && n < 24; sp++) {
+                MEMORY_BASIC_INFORMATION at;
+                if (!VirtualQuery(*sp, &at, sizeof(at)) || at.Type != MEM_IMAGE || !(at.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) continue;
+                Where(f, *sp);
+                n++;
+            }
+        }
+        fprintf(f, "\n");
+        fclose(f);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
     if (reason == DLL_PROCESS_ATTACH) {
         InitializeCriticalSection(&g_cs);
+        AddVectoredExceptionHandler(1, Crashed);
         g_counts.waitMs = -1;
         GetModuleFileNameA(inst, g_dir, MAX_PATH);
         if (char* slash = strrchr(g_dir, '\\')) slash[1] = 0;
@@ -486,11 +642,12 @@ static FARPROC System(const char* name) {
     return sys ? GetProcAddress(sys, name) : nullptr;
 }
 
-static void PatchObject(IDirect3D9* d) {
-    NoteObject(d);
-    Patch(d, kCheckDeviceFormat, &CheckDeviceFormat, &g_check);
-    Patch(d, kCreateDevice, &CreateDevice, &g_createDevice);
-    if (g_noShaders) Patch(d, kGetDeviceCaps, &GetDeviceCaps, &g_caps);
+template <typename T>
+static void StandForObject(T** out) {
+    Stand(out, kObjectSlots, nullptr,
+          {Ours(kCheckDeviceFormat, CheckDeviceFormat), Ours(kCreateDevice, CreateDevice), Ours(kCreateDeviceEx, CreateDeviceEx),
+           Ours(kGetDeviceCaps, g_noShaders ? static_cast<CapsFn>(GetDeviceCaps) : nullptr)});
+    NoteObject(*out);
 }
 
 // (d3d9.h declares them without dllexport, which Clang warns of here: the same functions, exported.)
@@ -501,7 +658,7 @@ static void PatchObject(IDirect3D9* d) {
 extern "C" __declspec(dllexport) IDirect3D9* WINAPI Direct3DCreate9(UINT sdk) {
     static const auto create = reinterpret_cast<decltype(&Direct3DCreate9)>(reinterpret_cast<void*>(System("Direct3DCreate9")));
     IDirect3D9* d = create ? create(sdk) : nullptr;
-    if (d) PatchObject(d);
+    if (d) StandForObject(&d);
     return d;
 }
 
@@ -509,8 +666,7 @@ extern "C" __declspec(dllexport) HRESULT WINAPI Direct3DCreate9Ex(UINT sdk, IDir
     static const auto create = reinterpret_cast<decltype(&Direct3DCreate9Ex)>(reinterpret_cast<void*>(System("Direct3DCreate9Ex")));
     const HRESULT hr = create ? create(sdk, out) : D3DERR_NOTAVAILABLE;
     if (FAILED(hr)) return hr;
-    PatchObject(*out);
-    Patch(*out, kCreateDeviceEx, &CreateDeviceEx, &g_createDeviceEx);
+    StandForObject(out);
     return hr;
 }
 #ifdef __clang__

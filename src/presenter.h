@@ -57,6 +57,7 @@ private:
     static DWORD WINAPI ThreadProc(void* self);
     void Loop();
     struct Frame;  // (presenter.cpp) one turn of the loop, and its steps in order:
+    void PaintOthers();  // (ddwindowed.cpp)
     int64_t WaitTurn();
     bool LookAtWindow(Frame& f);
     bool DeviceReady(Frame& f);
@@ -108,6 +109,9 @@ private:
     bool loggedWaits_ = false;
     bool blitted_ = false;     // the primary is blitted to, not flipped (as of the last look)
     int64_t lastPresent_ = 0;  // QueryPerformanceCounter at the last present (the presenter's thread)
+    HWND newWnd_ = nullptr;    // the window last presented into, its size, and since when (GetTickCount)
+    UINT newW_ = 0, newH_ = 0;
+    DWORD newSince_ = 0;
 
     bool usingGpu_ = false;            // presenting through the shared device (an owner of it)
     enum class PresentKind { kNone, kStaging32, kPal8, kNative16 };

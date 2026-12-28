@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.4.1',
+  version : '2.5.0',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -41,7 +41,7 @@ ddraw = shared_library('ddraw',
     'src/d3d6drv.cpp', 'src/d3d6exec.cpp', 'src/d3d6obj.cpp', 'src/d3d6vp.cpp', 'src/d3d6xform.cpp',
     'src/d3d7draw.cpp', 'src/d3d7obj.cpp', 'src/d3d7pipe.cpp', 'src/d3d7sb.cpp', 'src/d3d7state.cpp',
     'src/d3dxlate.cpp', 'src/ddcaps.cpp', 'src/ddcreate.cpp', 'src/ddgdi.cpp', 'src/ddhook.cpp', 'src/gdiscreen.cpp',
-    'src/ddmode.cpp', 'src/ddraw.cpp', 'src/ddscreen.cpp', 'src/ddtiming.cpp', 'src/ddvideoport.cpp',
+    'src/ddmode.cpp', 'src/ddraw.cpp', 'src/ddscreen.cpp', 'src/ddtiming.cpp', 'src/ddvideoport.cpp', 'src/ddwindowed.cpp',
     'src/ddwindow.cpp', 'src/format.cpp', 'src/fourcc.cpp', 'src/gpu.cpp', 'src/gpu2d.cpp', 'src/gpucontext.cpp',
     'src/gpudepth.cpp', 'src/gpudraw.cpp', 'src/gpulit.cpp', 'src/gpulitx.cpp', 'src/gpups.cpp', 'src/gpupsctx.cpp', 'src/gpuformat.cpp', 'src/gpukept.cpp', 'src/gpusurf.cpp', 'src/gputex.cpp',
     'src/dinputmouse.cpp', 'src/hooks.cpp', 'src/input.cpp', 'src/inputpaint.cpp', 'src/lock.cpp', 'src/log.cpp',
@@ -126,19 +126,24 @@ executable('d3d7test', 'tests/d3d7test.cpp', 'tests/d3d7test_texture.cpp', 'test
 
 # What a ddraw.dll and its driver answer (see the comments of fmtprobe.cpp and fmtprobe2.cpp). Built
 # without SSE (the project's -msse2 undone): it is run on machines of the time, a Pentium II
-# among them, where dd2d9 itself doesn't run.
+# among them, where dd2d9 itself doesn't run. (Marked for Windows 4.0: XP and 98 don't start a program
+# marked for a later one, as the linker's own 6.0 is. And with Windows' own printf: the toolchain's
+# is built with SSE2.)
+old_cpu = ['-march=pentium', '-mno-sse2', '-mno-sse', '-mno-mmx', '-mfpmath=387', '-D__USE_MINGW_ANSI_STDIO=0']
+old_windows = ['-Wl,--major-os-version=4', '-Wl,--minor-os-version=0', '-Wl,--major-subsystem-version=4',
+               '-Wl,--minor-subsystem-version=0']
 executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp', 'tests/fmtprobe_exclusive.cpp',
   'tests/fmtprobe_tries.cpp', 'tests/fmtprobe_surfaces.cpp', 'tests/fmtprobe_screen.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('advapi32')],
-  cpp_args : ['-march=pentium', '-mno-sse2', '-mno-sse', '-mno-mmx', '-mfpmath=387'],
-  link_args : static_link + ['-mwindows'],
+  cpp_args : old_cpu,
+  link_args : static_link + ['-mwindows'] + old_windows,
   install : false)
 # fmtprobe's gamma calibrator (tests/fmtcal.cpp), put beside it.
 shared_library('fmtcal', 'tests/fmtcal.cpp',
   name_prefix : '',
-  cpp_args : ['-march=pentium', '-mno-sse2', '-mno-sse', '-mno-mmx', '-mfpmath=387'],
-  link_args : static_link + ['-Wl,--kill-at'],
+  cpp_args : old_cpu,
+  link_args : static_link + ['-Wl,--kill-at'] + old_windows,
   install : false)
 
 # A DLL that reads the machine's memory (tests/hooktool.cpp), for ddtest's check of the
@@ -191,6 +196,15 @@ executable('d3dimbench', 'tests/d3dimbench.cpp',
   link_args : static_link + ['-mwindows'],
   install : false)
 
+# dx9mix: a Direct3D 9 game that also uses DirectDraw.
+executable('dx9mix', 'tests/dx9mix.cpp',
+  dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('d3d9'), cpp.find_library('gdi32'),
+                  cpp.find_library('user32')],
+  link_args : static_link + ['-mwindows'],
+  install : false)
+
+# wintests: runs tools/runtests.sh's runs on Windows itself.
+executable('wintests', 'tests/wintests.cpp', link_args : static_link, install : false)
 
 # ddtrace: a separate logging ddraw.dll for developers (tools/ddtrace/README.md).
 subdir('tools/ddtrace')

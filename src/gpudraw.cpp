@@ -1115,7 +1115,10 @@ void GpuContext::Impl::Drawn(bool zEnabled, bool flat, const RECT& flatRect) {
     }
     g->serial = ++g_drawSerial;
     gpu.NoteDraw();
-    if (rt->isPrimary) rt->MarkDirtyIfVisible();  // drawn into the front surface itself
+    if (rt->isPrimary) {  // drawn into the front surface itself
+        rt->dd->NoteDrawn(nullptr);
+        rt->MarkDirtyIfVisible();
+    }
 }
 
 }  // namespace dd2d9

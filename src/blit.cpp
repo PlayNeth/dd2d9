@@ -132,6 +132,10 @@ HRESULT Surface::Blt(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DD
     }
     // A fill takes no source rectangle.
     const bool usesSource = !(flags & (DDBLT_ROP | fills)) || ((flags & DDBLT_ROP) && fx->dwROP == SRCCOPY);
+    if (isPrimary) {
+        const DWORD keys = DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE | DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE;
+        dd->FollowWindow((flags & keys) || (clipper && clipper->hwnd != dd->PresentWindow()) ? nullptr : &d);
+    }
     const HRESULT hr = BltLocked(dstRect, usesSource ? src : nullptr, srcRect, flags, fx, true, srcOldIface);
     // fpslimit: a game that shows its frames by blitting them to the primary (windowed, or
     // without a flip chain) is paced at successful blits covering half of its screen or
@@ -254,7 +258,7 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     p.spal = src->EffectivePalette();
     p.dpal = buf->fmt.pal8 ? EffectivePalette() : nullptr;
     DrawBlit(buf, d, sb, s, p, clips);
-    MarkClipsDirty(this, clips);
+    MarkClipsDirty(this, clips, p.srcKey.on || p.dstKey.on);
     return DD_OK;
 }
 
@@ -305,6 +309,7 @@ HRESULT Surface::BltFast(DWORD x, DWORD y, Surface* src, RECT* srcRect, DWORD tr
     if (clipper) return DDERR_BLTFASTCANTCLIP;
     RECT d = {LONG(x), LONG(y), LONG(int64_t(x) + w), LONG(int64_t(y) + h)};
     RECT sr = s;
+    if (isPrimary) dd->FollowWindow();
     return BltLocked(&d, src, &sr, flags, nullptr, false);
 }
 

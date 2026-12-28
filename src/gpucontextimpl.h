@@ -174,6 +174,7 @@ struct GpuContext::Impl final : Gpu::Owner {
         if (litVs) litVs->Release();
         if (tlVs) tlVs->Release();
         litVs = tlVs = nullptr;
+        litVsFailed = tlVsFailed = false;
         litVariants.Clear();
         planesSent = 0;
         if (dynIb) dynIb->Release();
@@ -220,6 +221,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     // dd2d9's vertex shaders (gpulit.cpp), released with the device.
     IDirect3DVertexShader9* litVs = nullptr;
     IDirect3DVertexShader9* tlVs = nullptr;
+    bool litVsFailed = false, tlVsFailed = false;  // (refused by this device: not asked for at every draw)
     ShaderCache<LitKey, IDirect3DVertexShader9> litVariants;  // (gpulitx.cpp)
     IDirect3DVertexShader9* LitVariant(const LitKey& key);  // null: can't be (kept so)
     // User clip planes: the game's (world space, for the fixed pipeline), and which of D3D9's
@@ -227,7 +229,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     float planes[6][4] = {};
     DWORD planesSent = 0;
     void GamePlanes();  // the game's again
-    void SetVs(const DWORD* code, IDirect3DVertexShader9** vs);
+    void SetVs(const DWORD* code, IDirect3DVertexShader9** vs, bool* refused = nullptr);
     // The vertex shader bound and its constants, set only where they differ from what this
     // device was last given (gpulit.cpp: only dd2d9's draws set them; QuadPass's passes put
     // the shader back; anything else that may change them moves g_deviceStateEpoch).

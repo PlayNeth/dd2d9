@@ -8,6 +8,20 @@
 namespace dd2d9 {
 
 CRITICAL_SECTION g_lock;
+LockWanted g_lockWanted = 0;
+
+void EnterAsPresenter(CRITICAL_SECTION* cs, LockWanted* wanted) {
+    if (TryEnterCriticalSection(cs)) return;
+    InterlockedIncrement(wanted);
+    EnterCriticalSection(cs);
+    InterlockedDecrement(wanted);
+}
+
+void LetPresenterIn(const LockWanted* wanted) {
+    const int64_t until = QpcNow() + QpcFreq() / 1000;
+    while (*wanted && QpcNow() < until)
+        if (!SwitchToThread()) YieldProcessor();
+}
 CRITICAL_SECTION g_displayLock;
 
 void EnterDisplayLock() {

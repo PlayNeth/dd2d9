@@ -10,8 +10,9 @@ namespace dd2d9 {
 
 // Reports the union of the drawn rectangles to the presenter (primary surface only).
 template <class Clips>
-inline void MarkClipsDirty(Surface* s, const Clips& clips) {
+inline void MarkClipsDirty(Surface* s, const Clips& clips, bool keyed = false) {
     if (!s->isPrimary) return;
+    s->dd->NoteBlt(s->clipper, clips, keyed);
     for (const RECT& c : clips) s->MarkDirtyIfVisible(&c);
 }
 

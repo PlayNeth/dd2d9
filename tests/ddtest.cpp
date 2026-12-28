@@ -509,7 +509,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     else
         r = RunUnit() | RunExecute() | RunTargetGone() | RunLargeTarget() | RunPalTarget() |
             RunComputeSphereVisibility() | RunDrawnPrimary(8) |
-            RunDrawnPrimary(32) | RunFormats() | RunYuvSurfaces() | RunOwnDc() | RunKeyRanges() | RunLifetime() |
+            RunDrawnPrimary(32) | RunFormats() | RunYuvSurfaces() | RunNewWindows() | RunWindowsDrawn() | RunOwnDc() | RunKeyRanges() | RunLifetime() |
             RunCoopModes() | RunHookedModules() | RunEndLog() | RunSettings() | RunActivation() | RunPrintScreen() |
             RunScreenPalette() | RunGamma() | RunMeasured();
     if (strstr(cmd, "leave") || strstr(cmd, "endlog") || strstr(cmd, "settings")) {

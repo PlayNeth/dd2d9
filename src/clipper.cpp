@@ -185,6 +185,23 @@ void Clipper::Region(const Surface* target, std::vector<RECT>* out) const {
         RECT cr;
         GetClientRect(hwnd, &cr);
         if (target->isPrimary) MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&cr), 2);  // screen coordinates
+        // A child of it dd2d9 presents (ddwindowed.cpp) keeps its picture where the window clips
+        // its children, as the visible region ddraw.dll clips to leaves them out.
+        const HWND shown = target->isPrimary ? target->dd->PresentWindow() : nullptr;
+        RECT child;
+        if (shown && shown != hwnd && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CLIPCHILDREN) && IsChild(hwnd, shown) &&
+            GetClientRect(shown, &child)) {
+            MapWindowPoints(shown, nullptr, reinterpret_cast<POINT*>(&child), 2);
+            if (IntersectRect(&child, &child, &cr)) {
+                const RECT around[] = {{cr.left, cr.top, cr.right, child.top},
+                                       {cr.left, child.top, child.left, child.bottom},
+                                       {child.right, child.top, cr.right, child.bottom},
+                                       {cr.left, child.bottom, cr.right, cr.bottom}};
+                for (const RECT& r : around)
+                    if (!IsRectEmpty(&r)) out->push_back(r);
+                return;
+            }
+        }
         out->push_back(cr);
         return;
     }

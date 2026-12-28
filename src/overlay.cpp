@@ -343,6 +343,13 @@ static void TakeAlpha(OverlayLayer* l, const Surface* s, const Surface* primary)
     l->destH = primary->buf->h;
 }
 
+bool OverlaysShownOn(const Surface* primary) {
+    if (!g_overlayZ) return false;
+    for (Surface* s : *g_overlayZ)
+        if (s->overlayDest == primary && s->OverlayShown()) return true;
+    return false;
+}
+
 void TakeOverlays(const Surface* primary, std::vector<OverlayLayer*>* out) {
     if (!g_overlayZ) return;
     for (auto it = g_overlayZ->rbegin(); it != g_overlayZ->rend(); ++it) {

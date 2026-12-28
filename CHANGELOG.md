@@ -3,6 +3,45 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.5.0
+- **On Windows, the GPU lights vertices.** Windows refused dd2d9's lighting vertex shader (since 1.12.0):
+  it used `_sat`, which vertex shader 2.0 doesn't have, and 17 static flow instructions where 16
+  are allowed; Wine and DXVK let both through. Direct3D 3 to 6 draws of untransformed vertices, and
+  Direct3D 7 ones with more than 8 lights, blended vertices or generated texture coordinates, were
+  transformed and lit on the CPU there: `d3dimbench`'s draws of them are two to eight times as fast
+  on an Intel notebook now. `dfshim.dll` refuses such a shader now, as Windows does.
+- **On Windows, a Direct3D game that flips without vsync is shown as smoothly as it draws.** The
+  thread that shows the frames waited for locks the game gave back only to take again at once, and
+  Windows gave them to the game: on an Intel notebook, 5 frames a second reached the screen of
+  the 700 drawn (`losstest stall`). The game lets it in now when it is waiting: 60 a second.
+- **A windowed program's drawing shows in whichever of its windows it draws into**, as on XP
+  (`fmtprobe`'s section 39, measured with the Voodoo3 and in VirtualBox): a second window beside
+  the one given to `SetCooperativeLevel`, a child window (its parent beside it is left alone, and
+  was painted over before), one of a `WS_CLIPCHILDREN` parent, and one no clipper or
+  `SetCooperativeLevel` ever named. dd2d9 showed only the window given to `SetCooperativeLevel`.
+  A window nothing was drawn into yet keeps its own look rather than turning black. Not where XP
+  drew too: the desktop and other programs' windows.
+- **A window moved takes its picture along.** It turned black until the program drew again.
+- An unchanged frame isn't shown again over what a windowed game draws in the same window with
+  another graphics API: a Direct3D 9 game that kept a DirectDraw primary had its picture and
+  dd2d9's taking turns (`dx9mix`).
+- **A picture drawn once into a window that was just made, resized or shown again is there at once.** Under Wine
+  the window's own blank image could come over it a few dozen milliseconds later, and dd2d9 showed
+  the picture again only at its next refresh, a quarter of a second on: a menu or a still screen
+  flashed white. For that first quarter of a second it is shown again every 30 ms.
+- Tests: `wintests.exe` runs `tools/runtests.sh`'s runs on Windows itself. `dx9mix` checks a Direct3D 9
+  game that also uses DirectDraw. `fmtprobe` asks which windows a windowed primary's blits show in,
+  and runs on Windows XP and 98 and on processors without SSE2 again (the newer toolchain had marked
+  it for Windows Vista, and its `printf` is built with SSE2).
+  `ddtest desktop8` allows a new window's blank moment.
+- Tests on Windows: `dfshim.dll` stands before Direct3D 9's objects rather than patch the method
+  table they share, which ended in a stack overflow there. It writes down where a crash was. A DF24
+  or DF16 stand-in is cleared with its stencil. `gditest` asks for the real cursor where Windows
+  has one function for both, `losstest threads` takes the frames one processor's time slices allow,
+  and `gpups=off` skips the fog checks Intel's driver takes from z. `losstest` allows what a real
+  mode change and Windows' time slices do, and times the presents' waits under Wine only: Windows'
+  compositor has no queue for them.
+
 ## 2.4.1
 - **A movie over a frame the GPU drew doesn't flicker** (Rockman X3's intro, since 2.0.0). dd2d9
   presents an unchanged frame again four times a second, but not over a movie Windows' player

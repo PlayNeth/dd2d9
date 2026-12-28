@@ -109,6 +109,8 @@ int RunComputeSphereVisibility();
 int RunFormats();
 int RunDesktop8();
 int RunYuvSurfaces();
+int RunNewWindows();
+int RunWindowsDrawn();
 int RunOwnDc();
 int RunKeyRanges();
 int RunLifetime();

@@ -128,8 +128,13 @@ public:
     // single calls, this one sequences of them).
     // (The outermost Lock draws gpu2d's queued sprites first: see FlushSpritesOnLock.)
     void Lock() {
+        if (wanted_ && lock_.OwningThread != reinterpret_cast<HANDLE>(ULONG_PTR(GetCurrentThreadId()))) LetPresenterIn(&wanted_);
         EnterCriticalSection(&lock_);
-        if (++lockDepth_ == 1 && spritesPending) FlushSpritesOnLock(*this);
+        Locked();
+    }
+    void LockAsPresenter() {  // (see EnterAsPresenter; Unlock as after Lock)
+        EnterAsPresenter(&lock_, &wanted_);
+        Locked();
     }
     void Unlock() {
         --lockDepth_;
@@ -243,6 +248,10 @@ private:
     void NotePresented(HRESULT hr);
 
     CRITICAL_SECTION lock_;
+    void Locked() {
+        if (++lockDepth_ == 1 && spritesPending) FlushSpritesOnLock(*this);
+    }
+    LockWanted wanted_ = 0;  // the presenter waits for lock_
     int lockDepth_ = 0;  // (the owning thread's Lock calls in, Lock held)
     IDirect3D9* d3d_ = nullptr;
     IDirect3DDevice9* dev_ = nullptr;
@@ -298,6 +307,7 @@ private:
 class GpuGuard {
 public:
     explicit GpuGuard(Gpu& g) : g_(g) { g_.Lock(); }
+    GpuGuard(Gpu& g, Guard::Presenter) : g_(g) { g_.LockAsPresenter(); }
     ~GpuGuard() { g_.Unlock(); }
     GpuGuard(const GpuGuard&) = delete;
     GpuGuard& operator=(const GpuGuard&) = delete;

@@ -464,22 +464,33 @@ void Presenter::CountPresent(const Frame& f) {
     statsDevice_ = statsDeviceMax_ = statsHeld_ = statsHeldMax_ = statsWait_ = statsWaitMax_ = 0;
 }
 
+// How often a frame is shown again though nothing changed (a window exposed, moved...), in ms:
+// sooner while the window is new or newly sized. Wine paints such a window's own blank image a few
+// dozen ms later, over a frame that came before it, and that was all to be seen of a program that
+// had drawn once (a menu, a still picture) until the next refresh.
+constexpr DWORD kRefreshMs = 250, kRefreshNewMs = 30;
+
 void Presenter::Loop() {
     while (running_) {
-        // Also refresh periodically (window exposed, moved...). D3D9 may create
-        // windows on the thread that owns a device, so keep its messages flowing.
-        MsgWaitForMultipleObjects(1, &dirtyEvent_, FALSE, 250, QS_ALLINPUT);
+        // Also refresh periodically. D3D9 may create windows on the thread that owns a device, so
+        // keep its messages flowing.
+        const bool fresh = newWnd_ && GetTickCount() - newSince_ < kRefreshMs;
+        MsgWaitForMultipleObjects(1, &dirtyEvent_, FALSE, fresh ? kRefreshNewMs : kRefreshMs, QS_ALLINPUT);
         MSG msg;
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
         if (!running_) break;
         const int64_t pacedPeriod = WaitTurn();
+        PaintOthers();
         Frame f;
         if (!LookAtWindow(f) || !DeviceReady(f) || !TakeFrame(f)) continue;
         // A video Windows' player draws into the window (video.cpp): an unchanged frame isn't
         // presented again over it (the refresh four times a second would blank it).
-        // Nor is it over another object's newer frame in the same window (see ClaimWindow).
+        // Nor is it over another object's newer frame in the same window (see ClaimWindow), or
+        // over what a windowed game draws there with another graphics API (a Direct3D 9 game
+        // that keeps a primary: its picture and dd2d9's took turns).
         const bool unchanged = f.gpuSame || (IsRectEmpty(&f.area) && !f.snap.buf);
-        if (unchanged && f.overlays.empty() && (VideoOnWindow(f.hwnd) || OtherShowsWindow(f.hwnd, this))) {
+        if (unchanged && f.overlays.empty() &&
+            (VideoOnWindow(f.hwnd) || OtherShowsWindow(f.hwnd, this) || (f.windowed && GameUsesOtherApi()))) {
             if (f.snap.buf) f.snap.buf->Release();
             PublishPresented(f.seq);
             continue;
@@ -532,7 +543,7 @@ bool Presenter::LookAtWindow(Frame& f) {
     bool havePrimary;
     bool superseded;
     {
-        Guard l;
+        Guard l{Guard::Presenter{}};
         // In the background (focus lost) nothing is shown, and no device may be
         // created: the window is about to be minimized.
         // A game that made a new DirectDraw object without releasing this one
@@ -542,7 +553,9 @@ bool Presenter::LookAtWindow(Frame& f) {
         // the game restores it: showing it would cover what the game draws now.
         superseded = dd_->Superseded();
         havePrimary = dd_->primary != nullptr && !dd_->primary->IsLost() && !dd_->Suspended() && !superseded;
+        if (havePrimary) dd_->FollowWindow();
         if (havePrimary) f.hwnd = dd_->PresentWindow();
+        if (f.hwnd && !dd_->WindowDrawn(f.hwnd)) f.hwnd = nullptr;  // (windowed: nothing to show there yet)
         if (f.hwnd) f.src = dd_->PresentSource(f.hwnd);
         if (f.hwnd) f.target = dd_->PresentTarget(f.hwnd);
         f.modeSource = dd_->ShowsMode() && dd_->Exclusive();
@@ -554,6 +567,7 @@ bool Presenter::LookAtWindow(Frame& f) {
         active_ = false;
         stagingStale_ = true;  // the device may go meanwhile: start over with a full frame
         gpuShown_ = false;
+        newWnd_ = nullptr;  // (shown again, it starts blank like a new one)
         return false;
     }
     RECT cr;
@@ -573,7 +587,7 @@ bool Presenter::DeviceReady(Frame& f) {
     bool ready;
     {
         Gpu& gpu = dd_->GetGpu();
-        GpuGuard g(gpu);
+        GpuGuard g(gpu, Guard::Presenter{});
         if (!usingGpu_) {
             gpu.AddOwner(this);
             usingGpu_ = true;
@@ -593,7 +607,7 @@ bool Presenter::DeviceReady(Frame& f) {
     // or the game lost focus, don't present.
     bool supersededNow;
     {
-        Guard l;
+        Guard l{Guard::Presenter{}};
         supersededNow = dd_->Superseded();
     }
     if (dd_->Suspended() || supersededNow) {
@@ -610,7 +624,7 @@ bool Presenter::TakeFrame(Frame& f) {
     // never wait for the conversion.
     bool primaryExists = false;
     {
-        Guard l;
+        Guard l{Guard::Presenter{}};
         const double t0 = Seconds();
         Surface* p = dd_->primary;
         if (p) {
@@ -799,7 +813,7 @@ void Presenter::ShowFrame(Frame& f, int64_t pacedPeriod) {
     // taking the staging surface with it.
     Gpu& gpu = dd_->GetGpu();
     const double asked = Seconds();
-    gpu.Lock();
+    gpu.LockAsPresenter();
     const double got = Seconds();
     f.deviceTime = got - asked;
     gpu.CloseScene();  // a game's Direct3D scene: D3D9 presents only outside one
@@ -842,6 +856,10 @@ void Presenter::ShowFrame(Frame& f, int64_t pacedPeriod) {
     PublishPresented(f.seq);
     if (SUCCEEDED(hr)) {
         lastPresent_ = now;
+        if (f.hwnd != newWnd_ || f.bw != newW_ || f.bh != newH_) {
+            newWnd_ = f.hwnd, newW_ = f.bw, newH_ = f.bh;
+            newSince_ = GetTickCount();
+        }
         if (pacedPeriod) {
             int64_t from = presentAt, to = now;
             if (timed) gpu.PresentWaited(&from, &to, presentAt + pacedPeriod * 3 / 4);  // (not into the next one's turn)

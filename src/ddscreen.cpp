@@ -36,6 +36,7 @@ int DrawScaleOf(DWORD w, DWORD h) {
 
 HWND DDraw::PresentWindow() const {
     if (deviceWnd_ && IsWindowVisible(deviceWnd_)) return deviceWnd_;  // (see UpdateDeviceWindow)
+    if (shownWnd_ && !Exclusive() && IsWindowVisible(shownWnd_)) return shownWnd_;  // (see NoteBlt)
     if (hwnd_ && IsWindow(hwnd_)) return hwnd_;
     if (primary && primary->clipper && primary->clipper->hwnd && IsWindow(primary->clipper->hwnd))
         return primary->clipper->hwnd;

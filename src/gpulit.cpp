@@ -19,9 +19,10 @@ static const DWORD kTlVs[] = {
 #include "gpulit_tl.inc"
 };
 
-void GpuContext::Impl::SetVs(const DWORD* code, IDirect3DVertexShader9** vs) {
-    if (*vs) return;
+void GpuContext::Impl::SetVs(const DWORD* code, IDirect3DVertexShader9** vs, bool* refused) {
+    if (*vs || (refused && *refused)) return;
     if (FAILED(dev->CreateVertexShader(code, vs))) {
+        if (refused) *refused = true;
         *vs = nullptr;
         static bool logged;
         if (!logged) {
@@ -97,7 +98,7 @@ void GpuContext::Impl::VsConstI0(const int* data) {
 }
 
 bool GpuContext::Impl::TlVs() {
-    SetVs(kTlVs, &tlVs);
+    SetVs(kTlVs, &tlVs, &tlVsFailed);
     return tlVs != nullptr;
 }
 
@@ -169,7 +170,7 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
         variant->on = 0;
         for (int i = 0; i < 14; i++) variant->on = uint16_t(variant->on | (lp.b[i] ? 1 << i : 0));
     } else {
-        p.SetVs(kLitVs, &p.litVs);
+        p.SetVs(kLitVs, &p.litVs, &p.litVsFailed);
     }
     IDirect3DVertexShader9* const vs = variant ? p.LitVariant(*variant) : p.litVs;
     if (!vs) return false;
@@ -199,6 +200,8 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     const SentClip sent(lp.rectFromVp ? vpRect : lp.rect, p.vpSent, p.PixelShift());
     ToSentClip(lp.toClip, sent, &c[0][0]);
     memcpy(&c[4][0], lp.c, sizeof lp.c);
+    c[11][1] = lp.b[12] ? 1.0f : 0.0f;  // (the specular alpha the material's)
+    if (!lp.b[6] && !lp.b[7] && !lp.b[8]) c[22][1] = 1e30f, c[22][3] = 1.0f;  // (no such fog: none, from lit.vsa's linear one)
     p.UseVs(vs);
     if (variant) {
         if (variant->blend) {

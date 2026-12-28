@@ -258,7 +258,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR cmd, int) {
     SetCursorPos(320, 240);
     POINT real = {};
     using PhysFn = BOOL(WINAPI*)(POINT*);
-    const auto phys = reinterpret_cast<PhysFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("user32.dll"), "GetPhysicalCursorPos")));
+    // (Asked of the loader itself: Windows 10 has one function for this and GetCursorPos, for
+    // which GetProcAddress gives dd2d9's, in the game's coordinates.)
+    struct LdrString {
+        USHORT length, maximum;
+        char* text;
+    } name = {20, 21, const_cast<char*>("GetPhysicalCursorPos")};
+    using LdrFn = LONG(NTAPI*)(HMODULE, LdrString*, ULONG, void**);
+    const auto ldr = reinterpret_cast<LdrFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrGetProcedureAddress")));
+    void* found = nullptr;
+    if (ldr) ldr(GetModuleHandleA("user32.dll"), &name, 0, &found);
+    const auto phys = reinterpret_cast<PhysFn>(found);
     if (phys && phys(&real)) {
         const int ex = ix + int(320 * scale), ey = iy + int(240 * scale);
         snprintf(line, sizeof(line), "SetCursorPos(320, 240): the image's middle on the screen (%ld,%ld; want %d,%d)", real.x,

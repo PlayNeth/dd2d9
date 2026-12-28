@@ -12,8 +12,16 @@ struct Buffer {
     uint8_t* Row(int y) const { return bits + y * pitch; }
 };
 
+class Clipper;
+// What MarkClipsDirty tells the DirectDraw object (blitint.h).
+struct DDraw {
+    void NoteBlt(const Clipper*, const std::vector<RECT>&, bool) {}
+};
+
 class Surface {
 public:
+    DDraw* dd = nullptr;
+    Clipper* clipper = nullptr;
     Buffer* buf = nullptr;
     bool isPrimary = false;
     void MarkDirtyIfVisible(const RECT*) {}

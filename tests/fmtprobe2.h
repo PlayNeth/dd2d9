@@ -78,6 +78,7 @@ void YuvFills(IDirectDraw7* dd);
 void Calibrator();
 void CalibratorRegistered();
 void PrintScreenCopy();
+void WindowedPictures(IDirectDraw7* dd);
 void ScreenPalette();
 void PaletteFlags();
 int SectionIndex(void (*run)());

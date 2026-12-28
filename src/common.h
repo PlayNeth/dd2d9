@@ -181,8 +181,24 @@ extern volatile LONG g_deferredCount;  // queued work on any thread: the fast ch
 void RunWhenUnlocked(void (*fn)(void*), void* arg);
 void RunDeferred();  // this thread's queued work, once it no longer holds g_lock
 
+// The presenter's turn at a lock the game's threads take. A game drawing without a pause leaves
+// such a lock only to take it again a moment later, before a thread waiting for it has woken:
+// Windows gives it to whoever comes first, and the presenter got it a few times a second (a
+// Direct3D game that flips without vsync: 5 frames shown a second of the 700 it drew). So the
+// presenter says that it waits (EnterAsPresenter), and the game's threads let it in before they
+// take the lock again (LetPresenterIn; for a millisecond at most, whatever became of it).
+using LockWanted = volatile LONG;
+void EnterAsPresenter(CRITICAL_SECTION* cs, LockWanted* wanted);
+void LetPresenterIn(const LockWanted* wanted);
+extern LockWanted g_lockWanted;  // (g_lock's)
+
 struct Guard {
-    Guard() { EnterCriticalSection(&g_lock); }
+    Guard() {
+        if (g_lockWanted && !LockHeldByMe()) LetPresenterIn(&g_lockWanted);
+        EnterCriticalSection(&g_lock);
+    }
+    struct Presenter {};
+    explicit Guard(Presenter) { EnterAsPresenter(&g_lock, &g_lockWanted); }
     ~Guard() {
         LeaveCriticalSection(&g_lock);
         if (g_deferredCount && !LockHeldByMe()) RunDeferred();
@@ -373,6 +389,9 @@ class DDraw;
 // (CreateSurface) while dd2d9's gdifullscreen mode is shown: that mode makes way for it (true:
 // it did). Holding none of dd2d9's locks.
 bool GdiFullscreenYield(const DDraw* taker);
+// The game draws with another graphics API too (OpenGL, Glide, Direct3D 8 or later, Vulkan), as
+// far as its modules' imports and lookups tell. No lock held.
+bool GameUsesOtherApi();
 // The game's GetProcAddress on module `m` (compat.cpp): one of another graphics API's (OpenGL,
 // Glide, Direct3D 8 or later, Vulkan) tells gdifullscreen= the game doesn't draw with GDI.
 void GdiFullscreenProcLookup(HMODULE m);

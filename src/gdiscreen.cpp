@@ -14,6 +14,9 @@
 
 #include <tlhelp32.h>
 
+#include <atomic>
+#include <string>
+
 namespace dd2d9 {
 HRESULT CreateDDraw(REFIID riid, void** out, bool initialized, const GUID* guid, bool ownUse);  // (main.cpp)
 }
@@ -78,6 +81,24 @@ bool ImportsOtherApi(HMODULE m) {
     return false;
 }
 
+// One of the game's modules imports one of kOtherApis: which (its path), or empty.
+std::wstring ImporterOfOtherApi() {
+    // (Tool help, not K32EnumProcessModules: Vista's kernel32 has none.)
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+    if (snap == INVALID_HANDLE_VALUE) return {};
+    std::wstring found;
+    MODULEENTRY32W me = {};
+    me.dwSize = sizeof(me);
+    for (BOOL more = Module32FirstW(snap, &me); more; more = Module32NextW(snap, &me)) {
+        // (Windows' modules and dd2d9's own aren't the game's.)
+        if (CalledFromWindows(me.modBaseAddr) || !ImportsOtherApi(me.hModule)) continue;
+        found = me.szExePath;
+        break;
+    }
+    CloseHandle(snap);
+    return found;
+}
+
 bool OtherApi() {
     if (g_otherApi >= 0) return g_otherApi == 1;
     g_otherApi = 0;
@@ -85,23 +106,12 @@ bool OtherApi() {
         DD2D9_LOG("gdifullscreen: the game looked up functions of another graphics API (OpenGL, Glide, Direct3D 8 or "
                   "later, Vulkan): its display changes left to Windows");
         g_otherApi = 1;
-        return true;
-    }
-    // (Tool help, not K32EnumProcessModules: Vista's kernel32 has none.)
-    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    MODULEENTRY32W me = {};
-    me.dwSize = sizeof(me);
-    for (BOOL more = Module32FirstW(snap, &me); more; more = Module32NextW(snap, &me)) {
-        // (Windows' modules and dd2d9's own aren't the game's.)
-        if (CalledFromWindows(me.modBaseAddr) || !ImportsOtherApi(me.hModule)) continue;
+    } else if (const std::wstring module = ImporterOfOtherApi(); !module.empty()) {
         DD2D9_LOG("gdifullscreen: %ls imports another graphics API (OpenGL, Glide, Direct3D 8 or later, Vulkan): the "
                   "game's display changes left to Windows",
-                  me.szExePath);
+                  module.c_str());
         g_otherApi = 1;
-        break;
     }
-    CloseHandle(snap);
     return g_otherApi == 1;
 }
 
@@ -285,8 +295,7 @@ bool GdiFullscreenChange(bool hasMode, bool sized, DWORD w, DWORD h, DWORD flags
 }
 
 void GdiFullscreenProcLookup(HMODULE m) {
-    // (Nothing to tell once it's told or decided: most lookups end here.)
-    if (g_otherApiLookedUp || g_otherApi >= 0 || !m || !Enabled()) return;
+    if (g_otherApiLookedUp || !m) return;  // (told already)
     for (HMODULE known : g_notOtherApi)
         if (known == m) return;
     for (const char* api : kOtherApis)
@@ -295,6 +304,19 @@ void GdiFullscreenProcLookup(HMODULE m) {
             return;
         }
     g_notOtherApi[ULONG(InterlockedIncrement(&g_notOtherApiNext)) % 8] = m;
+}
+
+bool GameUsesOtherApi() {
+    static std::atomic<int> uses{0};
+    static std::atomic<ULONGLONG> asked{0};
+    if (uses.load() || g_otherApiLookedUp) return true;
+    // (A game may load its renderer later: asked again now and then.)
+    const ULONGLONG now = GetTickCount64();
+    if (asked.load() && now - asked.load() < 2000) return false;
+    asked.store(now);
+    if (ImporterOfOtherApi().empty()) return false;
+    uses.store(1);
+    return true;
 }
 
 bool GdiFullscreenYield(const DDraw* taker) {

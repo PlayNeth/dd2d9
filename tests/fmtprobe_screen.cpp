@@ -1195,3 +1195,159 @@ void PaletteFlags() {
     DestroyWindow(hwnd);
     ChangeDisplaySettingsA(nullptr, 0);
 }
+
+// Which windows a windowed primary's blits show in: the cooperative level's, another of the
+// program's, a child window, none (the desktop); with a clipper on the window and without one.
+// The screen is read back with GetPixel, a moment after each blit.
+namespace {
+struct Windowed {
+    IDirectDraw7* dd = nullptr;
+    IDirectDrawSurface7* prim = nullptr;
+    IDirectDrawClipper* clip = nullptr;
+    // A fill of the window's client area (or of `r`, on the screen) through the primary.
+    HRESULT Fill(HWND h, bool clipper, COLORREF c, const RECT* r = nullptr) {
+        if (clipper) clip->SetHWnd(0, h);
+        prim->SetClipper(clipper ? clip : nullptr);
+        RECT client;
+        GetClientRect(h, &client);
+        MapWindowPoints(h, nullptr, reinterpret_cast<POINT*>(&client), 2);
+        RECT to = r ? *r : client;
+        DDPIXELFORMAT pf = {};
+        pf.dwSize = sizeof(pf);
+        prim->GetPixelFormat(&pf);
+        // (Colours of full channels only: each mask whole or not at all.)
+        DDBLTFX fx = {};
+        fx.dwSize = sizeof(fx);
+        fx.dwFillColor = (GetRValue(c) ? pf.dwRBitMask : 0) | (GetGValue(c) ? pf.dwGBitMask : 0) | (GetBValue(c) ? pf.dwBBitMask : 0);
+        return prim->Blt(&to, nullptr, nullptr, DDBLT_COLORFILL | DDBLT_WAIT, &fx);
+    }
+};
+DWORD OnScreen(int x, int y) {
+    HDC dc = GetDC(nullptr);
+    const COLORREF c = GetPixel(dc, x, y);
+    ReleaseDC(nullptr, dc);
+    return c == CLR_INVALID ? 0xFFFFFFFF : RGB(GetBValue(c), GetGValue(c), GetRValue(c));  // 0xRRGGBB
+}
+DWORD InWindow(HWND h, int x, int y) {
+    POINT p = {x, y};
+    ClientToScreen(h, &p);
+    return OnScreen(p.x, p.y);
+}
+HWND Shown(const char* cls, int x, int y, int w, int h, HWND parent, DWORD style) {
+    HWND hwnd = CreateWindowExA(0, cls, "fmtprobe", style | WS_VISIBLE, x, y, w, h, parent, nullptr, GetModuleHandleA(nullptr), nullptr);
+    UpdateWindow(hwnd);
+    Pump(100);
+    return hwnd;
+}
+}  // namespace
+
+void WindowedPictures(IDirectDraw7* dd) {
+    P("\nA windowed primary's blits, and the windows they show in (colours 0xrrggbb read from the screen; windows are painted grey):\n");
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = DefWindowProcA;
+    wc.hInstance = GetModuleHandleA(nullptr);
+    wc.lpszClassName = "fmtprobe windowed";
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH));
+    RegisterClassA(&wc);
+    const char* cls = wc.lpszClassName;
+    const COLORREF red = RGB(255, 0, 0), green = RGB(0, 255, 0), blue = RGB(0, 0, 255), yellow = RGB(255, 255, 0);
+    const DWORD top = WS_POPUP | WS_BORDER;
+    Windowed w;
+    w.dd = dd;
+    HWND a = Shown(cls, 20, 20, 240, 180, nullptr, top);
+    HRESULT hr = dd->SetCooperativeLevel(a, DDSCL_NORMAL);
+    DDSURFACEDESC2 d = {};
+    d.dwSize = sizeof(d);
+    d.dwFlags = DDSD_CAPS;
+    d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    const HRESULT hp = dd->CreateSurface(&d, &w.prim, nullptr), hc = dd->CreateClipper(0, &w.clip, nullptr);
+    P("  SetCooperativeLevel(window A, NORMAL) 0x%08lx, the primary 0x%08lx, a clipper 0x%08lx\n", hr, hp, hc);
+    if (w.prim && w.clip) {
+        hr = w.Fill(a, true, red);
+        Pump(2500);  // (dd2d9 and other wrappers make a device first)
+        P("  A filled red, with a clipper on it: 0x%08lx, A 0x%06lx\n", hr, InWindow(a, 100, 100));
+        HWND b = Shown(cls, 300, 20, 240, 180, nullptr, top);
+        hr = w.Fill(b, true, green);
+        Pump(600);
+        P("  another window B filled green, with a clipper on it: 0x%08lx, B 0x%06lx, A 0x%06lx\n", hr, InWindow(b, 100, 100),
+          InWindow(a, 100, 100));
+        hr = w.Fill(b, false, blue);
+        Pump(600);
+        P("  B filled blue, with no clipper: 0x%08lx, B 0x%06lx, A 0x%06lx\n", hr, InWindow(b, 100, 100), InWindow(a, 100, 100));
+        RECT over = {200, 60, 400, 100};
+        const DWORD between = OnScreen(280, 80);
+        hr = w.Fill(a, false, yellow, &over);
+        Pump(600);
+        P("  200,60-400,100 filled yellow with no clipper: 0x%08lx, A at its right 0x%06lx, between the windows 0x%06lx (0x%06lx "
+          "before), B at its left 0x%06lx\n",
+          hr, OnScreen(230, 80), OnScreen(280, 80), between, OnScreen(330, 80));
+        hr = w.Fill(a, true, green, &over);
+        Pump(600);
+        P("  the same filled green with a clipper on A: 0x%08lx, A 0x%06lx, between 0x%06lx, B 0x%06lx\n", hr, OnScreen(230, 80),
+          OnScreen(280, 80), OnScreen(330, 80));
+        DestroyWindow(b);
+        InvalidateRect(nullptr, nullptr, TRUE);
+        Pump(300);
+        w.Fill(a, true, red);
+        Pump(300);
+        InvalidateRect(a, nullptr, TRUE);
+        Pump(20);
+        const DWORD soon = InWindow(a, 100, 100);
+        Pump(600);
+        P("  A filled red, then repainted by its own window class: 0x%06lx, 0.6 s later 0x%06lx\n", soon, InWindow(a, 100, 100));
+        w.Fill(a, true, red);
+        Pump(300);
+        SetWindowPos(a, nullptr, 60, 240, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        Pump(600);
+        P("  A filled red, then moved: 0x%06lx at its new place, 0x%06lx at the old one\n", InWindow(a, 100, 100), OnScreen(100, 60));
+        SetWindowPos(a, nullptr, 20, 20, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        Pump(300);
+        for (const DWORD style : {DWORD(0), DWORD(WS_CLIPCHILDREN)}) {
+            HWND parent = Shown(cls, 300, 20, 240, 180, nullptr, top | style), child = Shown(cls, 20, 20, 160, 100, parent, WS_CHILD);
+            hr = dd->SetCooperativeLevel(parent, DDSCL_NORMAL);
+            const HRESULT hf = w.Fill(child, true, blue);
+            Pump(600);
+            P("  a child window filled blue, with a clipper on it, SetCooperativeLevel on its parent%s (0x%08lx): 0x%08lx, the child "
+              "0x%06lx, the parent beside it 0x%06lx\n",
+              style ? " with WS_CLIPCHILDREN" : "", hr, hf, InWindow(child, 60, 60), InWindow(parent, 8, 8));
+            const HRESULT hg = w.Fill(parent, true, green);
+            Pump(600);
+            P("    the parent filled green, with a clipper on it: 0x%08lx, the child 0x%06lx, beside it 0x%06lx\n", hg,
+              InWindow(child, 60, 60), InWindow(parent, 8, 8));
+            dd->SetCooperativeLevel(a, DDSCL_NORMAL);
+            DestroyWindow(parent);
+            Pump(100);
+        }
+    }
+    if (w.prim) w.prim->Release();
+    if (w.clip) w.clip->Release();
+    w.prim = nullptr, w.clip = nullptr;
+    DestroyWindow(a);
+    // No window given at all.
+    IDirectDraw7* none = NewDD7();
+    if (!none) return;
+    hr = none->SetCooperativeLevel(nullptr, DDSCL_NORMAL);
+    none->CreateSurface(&d, &w.prim, nullptr);
+    none->CreateClipper(0, &w.clip, nullptr);
+    if (w.prim && w.clip) {
+        HWND e = Shown(cls, 20, 20, 240, 180, nullptr, top);
+        const HRESULT h1 = w.Fill(e, true, red);
+        Pump(2500);
+        const DWORD c1 = InWindow(e, 100, 100);
+        const HRESULT h2 = w.Fill(e, false, green);
+        Pump(600);
+        P("  SetCooperativeLevel(NULL, NORMAL) 0x%08lx: a window filled red with a clipper on it 0x%08lx, 0x%06lx; green with none "
+          "0x%08lx, 0x%06lx\n",
+          hr, h1, c1, h2, InWindow(e, 100, 100));
+        DestroyWindow(e);
+        HWND f = Shown(cls, 300, 20, 240, 180, nullptr, top);
+        const HRESULT h3 = w.Fill(f, false, blue);
+        Pump(1500);
+        P("    a new window filled blue, none ever clipped to it: 0x%08lx, 0x%06lx\n", h3, InWindow(f, 100, 100));
+        DestroyWindow(f);
+    }
+    if (w.clip) w.clip->Release();
+    if (w.prim) w.prim->Release();
+    none->Release();
+    InvalidateRect(nullptr, nullptr, TRUE);
+}

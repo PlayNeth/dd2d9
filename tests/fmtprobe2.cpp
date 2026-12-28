@@ -1105,6 +1105,8 @@ static const Section kSections[] = {
     {"PrintScreen", PrintScreenCopy, 180},
     {"GDI's palette of the screen", ScreenPalette, 120},
     {"palette entries read back", PaletteFlags, 120},
+    {"a windowed primary and the program's windows",
+     [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { WindowedPictures(dd7); }); }, 120},
 };
 
 int SectionIndex(void (*run)()) {

@@ -3,6 +3,8 @@
 #pragma once
 #include "objects.h"
 
+#include <atomic>
+
 namespace dd2d9 {
 
 class DDraw {
@@ -56,6 +58,25 @@ public:
     void DisplayMode(DWORD* w, DWORD* h, DWORD* bpp) const;
     DWORD RefreshRate() const { return refresh_; }
     HWND PresentWindow() const;
+    // A windowed primary's drawing, and the windows it shows in (ddwindowed.cpp). g_lock held.
+    // A blit through clipper `c` (or none): the rectangles it drew, before or after it did.
+    void NoteBlt(const Clipper* c, const std::vector<RECT>& drawn, bool keyed);
+    void NoteDrawn(const RECT* area);   // drawn otherwise: through a lock, GDI or Direct3D (null: anywhere)
+    bool WindowDrawn(HWND shown) const;  // something was, into the window presented: until then it keeps its own look
+    // Before the primary is drawn into or shown: where its window has moved since, what the
+    // window showed is at its new place. `over`: what is about to be drawn over whole, opaque
+    // (null: nothing): not copied where that is all of the window.
+    void FollowWindow(const RECT* over = nullptr);
+    struct OtherDrawn {
+        HWND hwnd;  // null: whichever of the program's windows are there
+        POINT at;   // its client area's place on the screen
+        RECT area;
+    };
+    bool OthersWait() const { return othersWait_.load(); }  // for the presenter: whether to take them (no lock)
+    void TakeOthers(std::vector<OtherDrawn>* out) {
+        out->swap(others_);
+        othersWait_.store(false);
+    }
     RECT PresentSource(HWND hwnd) const;
     RECT PresentTarget(HWND hwnd) const;  // g_lock held
     // Where the game's display mode is shown on the real screen, when that isn't 1:1 at the
@@ -238,6 +259,14 @@ private:
     HWND lclWnd_ = nullptr;
     HWND focusWnd_ = nullptr;
     HWND deviceWnd_ = nullptr;
+    // ddwindowed.cpp's (g_lock): the window presented in place of hwnd_, the one drawn into
+    // last of those presented, where it was then, and what was drawn into others.
+    HWND shownWnd_ = nullptr, drawnWnd_ = nullptr, followedWnd_ = nullptr;
+    RECT followed_ = {};
+    std::vector<OtherDrawn> others_;
+    std::atomic<bool> othersWait_{false};
+    void NoteOther(HWND h, const RECT& r);
+    void DrawnInto(HWND shown);
     void DestroyDeviceWindow();
     void UpdateDeviceWindow();
     DWORD coop_ = 0;

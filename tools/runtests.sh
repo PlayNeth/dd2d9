@@ -95,6 +95,7 @@ run() {
     local note=
     [ -f "$d/$file" ] || note=" (no $file: exit code $code)"
     if [ -n "$SHIM" ] && ! [ -f "$d/dfshim.txt" ]; then note="$note (dfshim.dll wasn't used)"; bad=1; fi
+    if [ -f "$d/dfshim.txt" ] && grep -q '^FAIL' "$d/dfshim.txt"; then note="$note ($(grep -m 1 '^FAIL' "$d/dfshim.txt"))"; bad=1; fi
     local early=
     if [ -f "$d/$file" ] && ! tail -n 1 "$d/$file" | grep -q '^== [0-9]* failure'; then
         early=1
@@ -175,7 +176,7 @@ run dx9-threads3d-allcpus $'cpus=0\nd3d9ex=off' b losstest.txt losstest.exe thre
 SHIM=noex
 run noex-texops      'log=1'              b   ddtest.txt   ddtest.exe texops
 SHIM=fifo
-run stall            $'display=window\nfilter=point' b losstest.txt losstest.exe stall
+run stall            $'display=window\nfilter=point\nlog=1' b losstest.txt losstest.exe stall
 SHIM=
 # d3d9ex=off: a Direct3D 9 device, with managed textures.
 run dx9-default      $'log=1\nd3d9ex=off' b   ddtest.txt   ddtest.exe
@@ -189,6 +190,8 @@ run mipmaps          $'log=1\nmipmaps=on' b   d3d7test.txt d3d7test.exe 640 480 
 run statetest        'display=borderless' b   statetest.txt statetest.exe
 run statetest-ffp    $'display=borderless\ngpups=off' b statetest.txt statetest.exe
 run statetest-dx9    $'display=borderless\nd3d9ex=off' b statetest.txt statetest.exe
+run dx9mix           'log=1'              b   dx9mix.txt   dx9mix.exe
+run dx9mix-dx9       $'log=1\nd3d9ex=off' b   dx9mix.txt   dx9mix.exe
 run logtest          'log=1'              b   logtest.txt  logtest.exe
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2

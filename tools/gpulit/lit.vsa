@@ -3,7 +3,9 @@
 ; constant register read per instruction.
 ;
 ; c0-c3   the model to D3D9's clip space (rows)      c4-c7   the model to camera space (rows)
-; c8-c10  the normal's matrix (rows)                 c11.x   the material's power
+; c8-c10  the normal's matrix (rows)                 c11.x   the material's power, .y 1 for
+;         a specular alpha that is the material's, 0 for none (not an if: vs_2_0 has room for
+;         16 of them, the loop counted, and Windows refuses a shader with more)
 ; c12-c15 colour sources of the material's diffuse, ambient, specular, emissive: .y the
 ;         vertex diffuse's weight, .z the vertex specular's (the material's own: in c16-c19)
 ; c16-c19 the material's diffuse, ambient, specular, emissive, times their own weight
@@ -11,8 +13,8 @@
 ;         (1e30 where start = end: no fog nearer than it, all fog from it)
 ; c24...  the lights, 8 each (gpulit.cpp)            i0      (lights, 0, 8)
 ; b0 lit, b1 specular, b2 the normal keeps its model length, b3 normalized, b4 local viewer,
-; b5 vertex fog computed, b6 linear, b7 exp, b8 exp2, b9 range fog, b10 vertex diffuse,
-; b11 vertex specular, b12 specular alpha the material's, b13 any spot light, b14 any light,
+; b5 vertex fog computed, b6 linear (as without b7 and b8), b7 exp, b8 exp2, b9 range fog, b10 vertex diffuse,
+; b11 vertex specular, b12 none (c11.y), b13 any spot light, b14 any light,
 ; b15 oT7 the clip-space z and w (gpups: the pixel shader's table fog, see gpups.cpp)
 vs_2_0
 def c21, 1.44269504, 0, 0, 0
@@ -204,13 +206,13 @@ if b0
     endif
   endloop
   endif
-  mov_sat r9.xyz, r7
+  ; (clamped with max and min: vs_2_0 has no _sat, and Windows refuses a shader with one)
+  max r9.xyz, r7, c23.x
+  min r9.xyz, r9, c23.y
   mov r9.w, r4.w
-  mov_sat r10.xyz, r8
-  mov r10.w, c23.x
-  if b12
-    mov r10.w, r6.w
-  endif
+  max r10.xyz, r8, c23.x
+  min r10.xyz, r10, c23.y
+  mul r10.w, r6.w, c11.y
 endif
 ; vertex fog, into the specular alpha
 if b5
@@ -220,11 +222,9 @@ if b5
     rsq r11.x, r11.x
     rcp r11.x, r11.x
   endif
-  mov r11.y, c23.y
-  if b6
-    add r11.y, -r11.x, c22.y
-    mul r11.y, r11.y, c22.w
-  endif
+  ; linear, unless one of the others follows
+  add r11.y, -r11.x, c22.y
+  mul r11.y, r11.y, c22.w
   if b7
     mul r11.y, r11.x, c22.z
     mul r11.y, r11.y, c21.x
@@ -236,7 +236,8 @@ if b5
     mul r11.y, r11.y, c21.x
     exp r11.y, -r11.y
   endif
-  mov_sat r10.w, r11.y
+  max r10.w, r11.y, c23.x
+  min r10.w, r10.w, c23.y
 endif
 mov oD0, r9
 mov oD1, r10

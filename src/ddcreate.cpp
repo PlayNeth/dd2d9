@@ -595,6 +595,7 @@ HRESULT DDraw::CreateSurfaceImpl(const void* inDesc, void** out, IUnknown* outer
         }
         ApplyGamma();  // a new primary starts without a ramp
         gdiBuf_ = front->buf;
+        drawnWnd_ = followedWnd_ = nullptr;  // (nothing drawn into this one yet: see WindowDrawn)
         presenter_->Start();
         MarkDirty();
     }

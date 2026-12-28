@@ -296,6 +296,7 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
         // windowed would otherwise have its D3D device switch the FPU to single precision.
         coop_ = flags | (coop_ & (DDSCL_MULTITHREADED | DDSCL_FPUSETUP | DDSCL_FPUPRESERVE));
         if (hwnd) {
+            if (hwnd != hwnd_) shownWnd_ = nullptr;
             hwnd_ = hwnd;
             gpu_->SetWindowHint(hwnd);
         }

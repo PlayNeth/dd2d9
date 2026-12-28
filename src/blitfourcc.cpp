@@ -189,7 +189,7 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
     // What Direct3D drew into a side that isn't decoded is read back first.
     if (!srcConv) src->CpuAccess(false);
     if (!dstConv) CpuAccess(true, &dr);
-    MarkClipsDirty(this, clips);
+    MarkClipsDirty(this, clips, p.srcKey.on || p.dstKey.on);
     RECT d = dr, s = sr;
     if (td) {
         OffsetRect(&d, -td->w.left, -td->w.top);

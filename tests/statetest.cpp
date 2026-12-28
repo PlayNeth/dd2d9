@@ -194,7 +194,10 @@ void Fog(IDirect3D7* d3d, IDirectDrawSurface7* rt) {
     dev->EndScene();
     const DWORD w = Pixel(rt, 10, 32), z = Pixel(rt, 50, 32);
     dev->Release();
-    CHECK(NearRgb(w, 0x9B9B9B, 2) && NearRgb(z, fromW ? 0 : 0x929292, 2),
+    // (Intel's Windows driver the other way round: from z for both, e^-0.0025 here.)
+    if (!strcmp(ps, "off") && NearRgb(w, 0xFEFEFE, 1))
+        fprintf(g_out, "SKIP table fog from w on transformed vertices: this Direct3D 9 takes it from z (gpups=off)\n");
+    CHECK((NearRgb(w, 0x9B9B9B, 2) || (!strcmp(ps, "off") && NearRgb(w, 0xFEFEFE, 1))) && NearRgb(z, fromW ? 0 : 0x929292, 2),
           "table fog, transformed vertices: EXP of density 0.005 at w 100 0x%06lx (0x9b9b9b), then linear 0.2 to 0.9 at z 0.5 0x%06lx (0x%06x)", w, z,
           fromW ? 0 : 0x929292);
 }

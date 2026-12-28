@@ -684,7 +684,10 @@ void GpuContext::Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, flo
     // Emulated W buffering's scale starts again with each whole depth clear (a frame): one
     // stray near vertex shrinks it for that frame only, not for good.
     if ((flags & D3DCLEAR_ZBUFFER) && whole && p.z && p.z->buf->gpu) p.z->buf->gpu->WStart();
-    if (p.rt->isPrimary) p.rt->MarkDirtyIfVisible();  // drawn into the front surface itself
+    if (p.rt->isPrimary) {  // drawn into the front surface itself
+        p.rt->dd->NoteDrawn(nullptr);
+        p.rt->MarkDirtyIfVisible();
+    }
     if (flags & D3DCLEAR_TARGET) {
         p.rt->buf->cpuStale = true;
         p.rt->buf->gpu->msNewer = p.rt->buf->gpu->ms != nullptr;

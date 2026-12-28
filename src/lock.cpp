@@ -17,6 +17,7 @@ HRESULT Surface::GetDC(HDC* out) {
     if (dcOut) return DDERR_DCALREADYCREATED;  // *out left alone, as ddraw.dll
     if (!out) return DDERR_INVALIDPARAMS;
     *out = nullptr;
+    if (isPrimary) dd->FollowWindow();
     if (dcKept && buf->dc) {
         CpuAccess(true);  // (in step: SyncKeptDc)
         *out = buf->dc;
@@ -71,6 +72,7 @@ HRESULT Surface::ReleaseDC(HDC dc, int ifaceVer) {
         if (dc != buf->dc) return DDERR_INVALIDPARAMS;
         CpuAccess(true);  // (in step: SyncKeptDc)
         BumpUniqueness();  // (an OWNDC surface's is 0: it stays so)
+        if (isPrimary) dd->NoteDrawn(nullptr);
         MarkDirtyIfVisible();
         return DD_OK;
     }
@@ -83,6 +85,7 @@ HRESULT Surface::ReleaseDC(HDC dc, int ifaceVer) {
     dcCounted = false;
     DD2D9_TRACE("ReleaseDC %p%s", static_cast<void*>(this), isPrimary ? " (primary)" : "");
     BumpUniqueness();
+    if (isPrimary) dd->NoteDrawn(nullptr);
     MarkDirtyIfVisible();
     return DD_OK;
 }
@@ -170,6 +173,7 @@ HRESULT Surface::Lock(RECT* r, void* outDesc, DWORD flags) {
     const bool background = dd->DevState() == DDraw::kDevLost && dd->FocusLossOnly() && (!lost || drawableLost) &&
                             (isPrimary || !InPrimaryChain());
     if (CantDraw() && !background) return DDERR_SURFACELOST;
+    if (isPrimary) dd->FollowWindow();
     auto* d = static_cast<DDSURFACEDESC2*>(outDesc);
     const DWORD caps = desc.ddsCaps.dwCaps;
     // XP's fast path for system-memory textures of a DirectDraw object made by
@@ -288,6 +292,7 @@ HRESULT Surface::Unlock(void* pointer, const RECT* rect, int ifaceVer) {
     if (g_config.lockWhole && lockCount > 0) lockArea = {0, 0, buf->w, buf->h};
     if (!readOnly) {
         BumpUniqueness();
+        if (isPrimary) dd->NoteDrawn(&area);
         MarkDirtyIfVisible(g_config.lockWhole ? nullptr : &area);
         KeptDcWritten();
     }

@@ -525,10 +525,14 @@ int RunTexOps() {
         // vertex shader, takes the depth before the division by w: z * w, here 10.)
         char ps[8] = "";
         GetPrivateProfileStringA("dd2d9", "gpups", "on", ps, sizeof(ps), ".\\dd2d9.ini");
-        const bool wined3dExp = exp && !_stricmp(ps, "off") && GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version");
+        const bool own = !_stricmp(ps, "off"), wine = GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version") != nullptr;
+        const bool wined3dExp = exp && own && wine;
         if (wined3dExp && worst > 3)
             fprintf(g_out, "SKIP texops: EXP table fog of transformed vertices with gpups=off under Wine: its D3D9's own (0x%06lx)\n",
                     got);
+        else if (own && !wine && worst > 3)  // (Intel's Windows driver: from z)
+            fprintf(g_out, "SKIP texops: %s table fog of transformed vertices with gpups=off: its D3D9's own (0x%06lx)\n",
+                    exp ? "EXP" : "linear", got);
         else
             CHECK(worst <= 3, "texops: %s table fog of transformed vertices, no projection, past z's reach: from w, 0x%06lx "
                   "(0x%06lx, within 3)", exp ? "EXP" : "linear", got, want);

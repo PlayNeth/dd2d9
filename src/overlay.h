@@ -56,4 +56,7 @@ bool DrawOverlaysGpu(OverlayGpu* g, Gpu& gpu, IDirect3DDevice9* d, const std::ve
                      IDirect3DSurface9* bb, const RECT& src, const RECT& dst, IDirect3DSurface9* keySrc,
                      const RECT& keyRect, const OverlayGdi* gdi, unsigned gdiSeq, const uint8_t (*keyGamma)[256]);
 
+// Whether an overlay is shown over it. g_lock held.
+bool OverlaysShownOn(const Surface* primary);
+
 }  // namespace dd2d9
