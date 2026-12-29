@@ -36,6 +36,12 @@ bool Fills(HWND child, HWND parent) {
 }
 }  // namespace
 
+void DDraw::TakeWindow(HWND hwnd) {
+    if (hwnd != hwnd_) shownWnd_ = nullptr;
+    hwnd_ = hwnd;
+    gpu_->SetWindowHint(hwnd);
+}
+
 bool DDraw::WindowDrawn(HWND shown) const {
     // (A lock or a DC still out may have drawn; an overlay is shown over whatever is there.)
     return Exclusive() || !primary || drawnWnd_ == shown || primary->lockCount || primary->dcOut || primary->dcKept ||
@@ -118,27 +124,33 @@ void DDraw::NoteDrawn(const RECT* area) {
     if (!area || IntersectRect(&in, area, &at)) DrawnInto(shown);
 }
 
-void DDraw::FollowWindow(const RECT* over) {
-    if (Exclusive() || !primary || primary->lockCount || primary->dcOut || primary->IsLost(false)) return;
+bool DDraw::FollowWindow(const RECT* over) {
+    if (Exclusive() || !primary || primary->lockCount || primary->dcOut || primary->IsLost(false)) return false;
     const HWND shown = PresentWindow();
-    if (!shown || drawnWnd_ != shown || IsIconic(GetAncestor(shown, GA_ROOT))) return;
+    if (!shown || drawnWnd_ != shown || IsIconic(GetAncestor(shown, GA_ROOT))) return false;
     const RECT now = ClientOnScreen(shown), was = followed_;
-    const bool same = followedWnd_ == shown;
+    const LONG dx = now.left - was.left, dy = now.top - was.top;
+    const bool moved = followedWnd_ == shown && (dx || dy);
+    if (moved && over && Within(now, *over)) {
+        covered_ = now;
+        return true;
+    }
     followedWnd_ = shown;
     followed_ = now;
-    const LONG dx = now.left - was.left, dy = now.top - was.top;
-    if (!same || (!dx && !dy) || (over && Within(now, *over))) return;
+    if (!moved) return false;
     // Moved: Windows took what the window showed along with it. As much as both places hold.
     const RECT bounds = {0, 0, primary->buf->w, primary->buf->h};
     const LONG w = std::min(now.right - now.left, was.right - was.left), h = std::min(now.bottom - now.top, was.bottom - was.top);
     RECT from = {was.left, was.top, was.left + w, was.top + h}, to;
-    if (!IntersectRect(&from, &from, &bounds)) return;
+    if (!IntersectRect(&from, &from, &bounds)) return false;
     to = from;
     OffsetRect(&to, dx, dy);
-    if (!IntersectRect(&to, &to, &bounds)) return;
+    if (!IntersectRect(&to, &to, &bounds)) return false;
     from = to;
     OffsetRect(&from, -dx, -dy);
+    // (Through no clipper: the one set may be another window's.)
     primary->BltLocked(&to, primary, &from, DDBLT_WAIT, nullptr, false, false);
+    return false;
 }
 
 namespace {

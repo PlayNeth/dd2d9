@@ -498,7 +498,8 @@ void YuvFills(IDirectDraw7* dd) {
                                   {"offscreen, system memory", DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY},
                                   {"overlay, video memory", DDSCAPS_OVERLAY | DDSCAPS_VIDEOMEMORY},
                                   {"texture, video memory", DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY},
-                                  {"texture, system memory", DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY}};
+                                  {"texture, system memory", DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY},
+                                  {"texture, no memory named", DDSCAPS_TEXTURE}};
     for (DWORD code : kCodes)
         for (const Kind& k : kKinds) {
             DDSURFACEDESC2 d = {};

@@ -265,7 +265,7 @@ static HRESULT CheckSurfaceDesc(DDSURFACEDESC2& in, int ddVersion, DWORD display
         if (f.Yuv() || f.Planar()) {
             const bool i420 = f.fourCC == MAKEFOURCC('I', '4', '2', '0') || f.fourCC == MAKEFOURCC('I', 'Y', 'U', 'V');
             if (C & DDSCAPS_TEXTURE) {
-                if (C & DDSCAPS_VIDEOMEMORY) return DDERR_UNSUPPORTEDFORMAT;
+                if (in.ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY) return DDERR_UNSUPPORTEDFORMAT;
                 if (f.Planar()) return DDERR_INVALIDPIXELFORMAT;
             } else if (i420 || (C & DDSCAPS_SYSTEMMEMORY)) {
                 return DDERR_INVALIDPIXELFORMAT;

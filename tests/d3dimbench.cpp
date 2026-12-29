@@ -350,6 +350,83 @@ static int RunD3D6(IDirectDraw4* dd, IDirectDrawSurface4* rt) {
     Log("dip sphere      hash %08x  %7.1f frames/s, %7.1f us a frame in the call (%lu vertices, %lu triangles)", hp,
         frames / (t1 - t0), g_callTime / frames * 1e6, n, DWORD(si.size() / 3));
 
+    // The same sphere from strided data (each part of the vertices in an array of its own): the
+    // same picture.
+    {
+        std::vector<float> pos, normal, uv;
+        for (const D3DVERTEX& s : sv) {
+            pos.insert(pos.end(), {s.x, s.y, s.z});
+            normal.insert(normal.end(), {s.nx, s.ny, s.nz});
+            uv.insert(uv.end(), {s.tu, s.tv});
+        }
+        D3DDRAWPRIMITIVESTRIDEDDATA sd = {};
+        sd.position = {pos.data(), 12};
+        sd.normal = {normal.data(), 12};
+        sd.textureCoords[0] = {uv.data(), 8};
+        auto drawStrided = [&] {
+            D3DRECT r = {0, 0, kW, kH};
+            vp->Clear2(1, &r, D3DCLEAR_TARGET, 0x00101010, 1.0f, 0);
+            dev->BeginScene();
+            const double c0 = Now();
+            dev->DrawIndexedPrimitiveStrided(D3DPT_TRIANGLELIST, D3DFVF_VERTEX, &sd, n, si.data(), DWORD(si.size()), 0);
+            g_callTime += Now() - c0;
+            dev->EndScene();
+        };
+        drawStrided();
+        const uint32_t hs = Pixels(rt, "dip-strided");
+        if (hs != hp) fails++;
+        g_callTime = 0;
+        frames = 0;
+        const double s0 = Now();
+        double s1 = s0;
+        while (s1 - s0 < g_seconds) {
+            drawStrided();
+            frames++;
+            if (!(frames & 7)) Pixels(rt, "dip-strided-t");
+            s1 = Now();
+        }
+        Log("dip strided     hash %08x  %7.1f frames/s, %7.1f us a frame in the call%s", hs, frames / (s1 - s0),
+            g_callTime / frames * 1e6, hs == hp ? "" : " FAIL: not the sphere's");
+    }
+
+    // IDirect3DViewport3::TransformVertices, unclipped and clipped: the vertices, their clip
+    // codes and the extent.
+    for (DWORD flags : {DWORD(D3DTRANSFORM_UNCLIPPED), DWORD(D3DTRANSFORM_CLIPPED)}) {
+        std::vector<D3DLVERTEX> in(n);
+        for (DWORD i = 0; i < n; i++) {
+            in[i] = {};
+            in[i].x = sv[i].x, in[i].y = sv[i].y, in[i].z = sv[i].z;
+            in[i].color = i * 2654435761u, in[i].specular = i * 40503u, in[i].tu = sv[i].tu, in[i].tv = sv[i].tv;
+        }
+        std::vector<D3DTLVERTEX> to(n);
+        std::vector<D3DHVERTEX> clip(n);
+        D3DTRANSFORMDATA td = {};
+        auto transform = [&] {
+            td.dwSize = sizeof(td);
+            td.lpIn = in.data(), td.dwInSize = sizeof(D3DLVERTEX);
+            td.lpOut = to.data(), td.dwOutSize = sizeof(D3DTLVERTEX);
+            td.lpHOut = clip.data();
+            td.drExtent = {1000, 1000, -1000, -1000};
+            DWORD off = 0;
+            return vp->TransformVertices(n, &td, flags, &off);
+        };
+        hr = transform();
+        uint32_t h = Fnv(to.data(), n * sizeof(D3DTLVERTEX));
+        h = Fnv(clip.data(), n * sizeof(D3DHVERTEX), h);
+        h = Fnv(&td.dwClipIntersection, sizeof(DWORD), Fnv(&td.dwClipUnion, sizeof(DWORD), Fnv(&td.drExtent, sizeof(D3DRECT), h)));
+        int iters = 0;
+        const double v0 = Now();
+        double v1 = v0;
+        while (v1 - v0 < g_seconds) {
+            for (int k = 0; k < 16; k++) transform();
+            iters += 16;
+            v1 = Now();
+        }
+        Log("transform %-9s hash %08x  %7.2f Mvert/s (hr 0x%08lx)", flags == D3DTRANSFORM_CLIPPED ? "clipped" : "unclipped", h,
+            double(iters) * n / (v1 - v0) / 1e6, hr);
+        if (FAILED(hr)) fails++;
+    }
+
     // The same sphere through IDirect3DDevice2, one DrawIndexedPrimitive per row of it (a
     // game's sub-meshes of one vertex array): fewer indices than half the vertices, so only
     // those used are transformed (B §8.1). The clip status after the first row and after

@@ -3,6 +3,28 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.5.1
+- **A window moved over another of the program's no longer leaves its picture in it.** With the primary's clipper
+  on one window, the picture that follows another as it moves (since 2.5.0) went through that clipper: the
+  window moved lost its picture and the other got part of it (`ddtest`). The picture is also kept where the
+  blit that was to cover it fails, and isn't moved on by where the window was before full screen.
+- **A thread of the game is no longer starved by another that draws without a pause.** Windows gives a lock to
+  whoever comes first, which was the thread that had just left it. Since 2.5.0 the game lets the thread that
+  shows the frames in; now also another of its own threads, once that has waited for a millisecond
+  (on Windows 11, beside a thread that never pauses: 17 frames in 2.5 seconds before and 149 now in
+  `losstest threads3d`, and 8 turns a second before and 824 now in `locktest`).
+- PrintScreen (`EnablePrintScreen`) is copied where another program has the clipboard open at that moment, as
+  clipboard managers do: tried again for a tenth of a second.
+- A `YUY2` or `UYVY` texture with no memory named is made in system memory, as `ddraw.dll` goes on to its
+  emulation layer where the driver has none. It was refused (`DDERR_UNSUPPORTEDFORMAT`).
+- A gamma ramp changed on a frame the GPU then failed to convert reached only the part of the picture that had
+  changed.
+- Faster on the CPU: the clip status of transformed vertices (Direct3D 7, each draw) in about half the time, strided
+  vertices gathered in a tenth of it, `IDirect3DViewport::TransformVertices` by up to a tenth.
+- Tests: `locktest` is new. `d3dimbench` draws from strided data and times `TransformVertices`. `ddtest`'s
+  PrintScreen and `mousemerge` checks are tried again where something else on the desktop came between,
+  and those of a new device's first frames wait for them on a busy machine.
+
 ## 2.5.0
 - **On Windows, the GPU lights vertices.** Windows refused dd2d9's lighting vertex shader (since 1.12.0):
   it used `_sat`, which vertex shader 2.0 doesn't have, and 17 static flow instructions where 16

@@ -128,12 +128,11 @@ public:
     // single calls, this one sequences of them).
     // (The outermost Lock draws gpu2d's queued sprites first: see FlushSpritesOnLock.)
     void Lock() {
-        if (wanted_ && lock_.OwningThread != reinterpret_cast<HANDLE>(ULONG_PTR(GetCurrentThreadId()))) LetPresenterIn(&wanted_);
-        EnterCriticalSection(&lock_);
+        turns_.Enter(&lock_, lock_.OwningThread == reinterpret_cast<HANDLE>(ULONG_PTR(GetCurrentThreadId())));
         Locked();
     }
-    void LockAsPresenter() {  // (see EnterAsPresenter; Unlock as after Lock)
-        EnterAsPresenter(&lock_, &wanted_);
+    void LockAsPresenter() {  // (see Turns; Unlock as after Lock)
+        turns_.EnterAsPresenter(&lock_);
         Locked();
     }
     void Unlock() {
@@ -251,7 +250,7 @@ private:
     void Locked() {
         if (++lockDepth_ == 1 && spritesPending) FlushSpritesOnLock(*this);
     }
-    LockWanted wanted_ = 0;  // the presenter waits for lock_
+    Turns turns_;  // (lock_'s)
     int lockDepth_ = 0;  // (the owning thread's Lock calls in, Lock held)
     IDirect3D9* d3d_ = nullptr;
     IDirect3DDevice9* dev_ = nullptr;

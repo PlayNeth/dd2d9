@@ -65,8 +65,12 @@ public:
     bool WindowDrawn(HWND shown) const;  // something was, into the window presented: until then it keeps its own look
     // Before the primary is drawn into or shown: where its window has moved since, what the
     // window showed is at its new place. `over`: what is about to be drawn over whole, opaque
-    // (null: nothing): not copied where that is all of the window.
-    void FollowWindow(const RECT* over = nullptr);
+    // (null: nothing). Where that is all of the window nothing is copied, and true returned:
+    // WindowCovered then once it is drawn.
+    bool FollowWindow(const RECT* over = nullptr);
+    void WindowCovered() { followed_ = covered_; }
+    // The window given to SetCooperativeLevel.
+    void TakeWindow(HWND hwnd);
     struct OtherDrawn {
         HWND hwnd;  // null: whichever of the program's windows are there
         POINT at;   // its client area's place on the screen
@@ -262,7 +266,7 @@ private:
     // ddwindowed.cpp's (g_lock): the window presented in place of hwnd_, the one drawn into
     // last of those presented, where it was then, and what was drawn into others.
     HWND shownWnd_ = nullptr, drawnWnd_ = nullptr, followedWnd_ = nullptr;
-    RECT followed_ = {};
+    RECT followed_ = {}, covered_ = {};
     std::vector<OtherDrawn> others_;
     std::atomic<bool> othersWait_{false};
     void NoteOther(HWND h, const RECT& r);

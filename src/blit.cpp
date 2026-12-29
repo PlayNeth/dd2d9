@@ -132,11 +132,15 @@ HRESULT Surface::Blt(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags, DD
     }
     // A fill takes no source rectangle.
     const bool usesSource = !(flags & (DDBLT_ROP | fills)) || ((flags & DDBLT_ROP) && fx->dwROP == SRCCOPY);
+    // (Every ROP done here is opaque, as a fill and a copy without colour keys.)
+    bool covered = false;
     if (isPrimary) {
         const DWORD keys = DDBLT_KEYSRC | DDBLT_KEYSRCOVERRIDE | DDBLT_KEYDEST | DDBLT_KEYDESTOVERRIDE;
-        dd->FollowWindow((flags & keys) || (clipper && clipper->hwnd != dd->PresentWindow()) ? nullptr : &d);
+        const bool whole = !(flags & keys) && (!clipper || clipper->hwnd == dd->PresentWindow());
+        covered = dd->FollowWindow(whole ? &d : nullptr);
     }
     const HRESULT hr = BltLocked(dstRect, usesSource ? src : nullptr, srcRect, flags, fx, true, srcOldIface);
+    if (covered && SUCCEEDED(hr)) dd->WindowCovered();
     // fpslimit: a game that shows its frames by blitting them to the primary (windowed, or
     // without a flip chain) is paced at successful blits covering half of its screen or
     // more: the primary in exclusive mode, else the clipper's window (a windowed game's
@@ -198,7 +202,7 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     // blitted to the screen or another render target): done there, without reading it back.
     const DWORD kPlain = DDBLT_WAIT | DDBLT_ASYNC | DDBLT_DONOTWAIT | DDBLT_ROP;
     if (sb && src != this && sb != buf && !(flags & ~kPlain) && GpuBlt(this, d, src, s, clips)) {
-        MarkClipsDirty(this, clips);
+        MarkClipsDirty(this, useClipper ? clipper : nullptr, clips);
         if (isPrimary) RunWhenUnlocked([](void* g) { static_cast<Gpu*>(g)->KeepUp(); }, &dd->GetGpu());
         return DD_OK;
     }
@@ -211,7 +215,7 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
         GpuSprite(this, d, src, s, clips, (flags & DDBLT_KEYSRC) != 0,
                   (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORLEFTRIGHT),
                   (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN))) {
-        MarkClipsDirty(this, clips);
+        MarkClipsDirty(this, useClipper ? clipper : nullptr, clips);
         return DD_OK;
     }
     // Bump maps (du/dv, not colours), luminance and alpha-only surfaces only copy as they are,
@@ -225,7 +229,7 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     // them (GpuDepthFill). (Nor is it a Z lock: an antialiased one stays so, see GpuCpuAccess.)
     // A colour fill of a render target whose newest pixels are on the GPU: done there.
     if ((flags & DDBLT_COLORFILL) && GpuColorFill(this, clips, fx->dwFillColor)) {
-        MarkClipsDirty(this, clips);
+        MarkClipsDirty(this, useClipper ? clipper : nullptr, clips);
         return DD_OK;
     }
     const bool zfill = (flags & DDBLT_DEPTHFILL) && GpuDepthFillable(buf);
@@ -241,13 +245,13 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
             FillCore(&c, value);
             if (flags & DDBLT_DEPTHFILL) GpuDepthFill(this, c, value);  // a Z buffer Direct3D uses
         }
-        MarkClipsDirty(this, clips);
+        MarkClipsDirty(this, useClipper ? clipper : nullptr, clips);
         return DD_OK;
     }
     if (fill) {  // BLACKNESS, WHITENESS
         // As ddraw.dll's blitter: white leaves the top byte of a 32-bit pixel 0.
         for (RECT& c : clips) FillCore(&c, fx->dwROP == BLACKNESS ? 0 : 0x00FFFFFFu);
-        MarkClipsDirty(this, clips);
+        MarkClipsDirty(this, useClipper ? clipper : nullptr, clips);
         return DD_OK;
     }
 
@@ -258,7 +262,7 @@ HRESULT Surface::BltCore(RECT* dstRect, Surface* src, RECT* srcRect, DWORD flags
     p.spal = src->EffectivePalette();
     p.dpal = buf->fmt.pal8 ? EffectivePalette() : nullptr;
     DrawBlit(buf, d, sb, s, p, clips);
-    MarkClipsDirty(this, clips, p.srcKey.on || p.dstKey.on);
+    MarkClipsDirty(this, useClipper ? clipper : nullptr, clips, p.srcKey.on || p.dstKey.on);
     return DD_OK;
 }
 

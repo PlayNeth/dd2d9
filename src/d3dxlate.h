@@ -75,22 +75,10 @@ inline DWORD ClipCode01(float x, float y, float z, float w) {
     return code;
 }
 
-// The clip code of a transformed vertex (§7.1): against the viewport's rectangle, and z
-// against 0..1 only with a Z buffer on. x, y and z are negated first where rhw is negative;
-// the caller's x and y are left so (the extents grow by them).
-inline DWORD TlClipCode(float* x, float* y, float z, float rhw, const D3DVIEWPORT7& vp, bool zenable) {
-    if (rhw < 0) *x = -*x, *y = -*y, z = -z;
-    DWORD code = 0;
-    if (*x < float(vp.dwX)) code |= D3DCLIP_LEFT;
-    if (*x >= float(vp.dwX + vp.dwWidth)) code |= D3DCLIP_RIGHT;
-    if (*y < float(vp.dwY)) code |= D3DCLIP_TOP;
-    if (*y >= float(vp.dwY + vp.dwHeight)) code |= D3DCLIP_BOTTOM;
-    if (zenable) {
-        if (z < 0) code |= D3DCLIP_FRONT;
-        if (z >= 1) code |= D3DCLIP_BACK;
-    }
-    return code;
-}
+// Strided data gathered into interleaved vertices of `stride` bytes, in FVF order (V §3), the
+// position's `posSize`; false without the memory for them.
+bool GatherStrided(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, UINT posSize, UINT stride,
+                   std::vector<uint8_t>* out);
 
 // ValidateDevice (S §ValidateDevice, §For dd2d9 17): XP asks the driver, and answers
 // E_NOTIMPL without one, which games take for a setup that can't be drawn. dd2d9 has no

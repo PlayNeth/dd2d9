@@ -175,10 +175,7 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
         if (version == 1) ddraw1Coop_ = true;
         Guard l;
         focusWnd_ = hwnd;  // (NULL too)
-        if (hwnd) {
-            hwnd_ = hwnd;
-            gpu_->SetWindowHint(hwnd);
-        }
+        if (hwnd) TakeWindow(hwnd);
         GameImageChanged();
         return DD_OK;
     }
@@ -295,11 +292,9 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
         // SetCooperativeLevel 16). A game that asked to keep its FPU precision and then went
         // windowed would otherwise have its D3D device switch the FPU to single precision.
         coop_ = flags | (coop_ & (DDSCL_MULTITHREADED | DDSCL_FPUSETUP | DDSCL_FPUPRESERVE));
-        if (hwnd) {
-            if (hwnd != hwnd_) shownWnd_ = nullptr;
-            hwnd_ = hwnd;
-            gpu_->SetWindowHint(hwnd);
-        }
+        if (hwnd) TakeWindow(hwnd);
+        // (Where the window was before full screen, or in it, says nothing of the primary now.)
+        if (leaving || acquire) followedWnd_ = nullptr;
         if (restore) modeSet_ = false;
         GameImageChanged();
         ApplyGamma();

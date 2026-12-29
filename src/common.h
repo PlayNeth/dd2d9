@@ -181,24 +181,37 @@ extern volatile LONG g_deferredCount;  // queued work on any thread: the fast ch
 void RunWhenUnlocked(void (*fn)(void*), void* arg);
 void RunDeferred();  // this thread's queued work, once it no longer holds g_lock
 
-// The presenter's turn at a lock the game's threads take. A game drawing without a pause leaves
-// such a lock only to take it again a moment later, before a thread waiting for it has woken:
-// Windows gives it to whoever comes first, and the presenter got it a few times a second (a
-// Direct3D game that flips without vsync: 5 frames shown a second of the 700 it drew). So the
-// presenter says that it waits (EnterAsPresenter), and the game's threads let it in before they
-// take the lock again (LetPresenterIn; for a millisecond at most, whatever became of it).
-using LockWanted = volatile LONG;
-void EnterAsPresenter(CRITICAL_SECTION* cs, LockWanted* wanted);
-void LetPresenterIn(const LockWanted* wanted);
-extern LockWanted g_lockWanted;  // (g_lock's)
+// Turns at a lock the presenter and the game's threads take. A thread drawing without a pause
+// leaves such a lock only to take it again a moment later, before a thread waiting for it has
+// woken: Windows gives it to whoever comes first. The presenter got it a few times a second (a
+// Direct3D game that flips without vsync: 5 frames shown a second of the 700 it drew), and so did
+// one of two game threads beside one that never paused. So those who wait say so, and the others
+// let them in before they take the lock again: the presenter at once, another of the game's threads
+// once it has waited for a millisecond (sooner, and the two would do little but take turns).
+class Turns {
+public:
+    // `mine`: this thread has the lock already (so there is nothing to wait for).
+    void Enter(CRITICAL_SECTION* cs, bool mine) {
+        if (mine) return EnterCriticalSection(cs);
+        if (waiting_) GiveWay();
+        if (!TryEnterCriticalSection(cs)) Wait(cs);
+    }
+    void EnterAsPresenter(CRITICAL_SECTION* cs);
+
+private:
+    void GiveWay();
+    void Wait(CRITICAL_SECTION* cs);
+    volatile LONG waiting_ = 0;    // threads waiting for the lock, the presenter among them
+    volatile LONG presenter_ = 0;  // 1: the presenter waits
+    volatile LONG since_ = 0;      // since when a game's thread has waited (Microseconds)
+    volatile LONG misses_ = 0;     // how often it was given way to and didn't come
+};
+extern Turns g_lockTurns;  // (g_lock's)
 
 struct Guard {
-    Guard() {
-        if (g_lockWanted && !LockHeldByMe()) LetPresenterIn(&g_lockWanted);
-        EnterCriticalSection(&g_lock);
-    }
+    Guard() { g_lockTurns.Enter(&g_lock, LockHeldByMe()); }
     struct Presenter {};
-    explicit Guard(Presenter) { EnterAsPresenter(&g_lock, &g_lockWanted); }
+    explicit Guard(Presenter) { g_lockTurns.EnterAsPresenter(&g_lock); }
     ~Guard() {
         LeaveCriticalSection(&g_lock);
         if (g_deferredCount && !LockHeldByMe()) RunDeferred();

@@ -394,7 +394,14 @@ void CopyPrimaryToClipboard(DDraw* dd, HWND hwnd) {
         p->Unlock(nullptr, nullptr, 7);
     }
     GlobalUnlock(g);
-    if (!locked || !OpenClipboard(hwnd)) {
+    // (Another program may have it open for a moment, a clipboard manager reading what was put there
+    // last: tried for a tenth of a second.)
+    bool open = locked && OpenClipboard(hwnd);
+    for (int i = 0; i < 10 && locked && !open; i++) {
+        Sleep(10);
+        open = OpenClipboard(hwnd) != FALSE;
+    }
+    if (!open) {
         GlobalFree(g);
         return;
     }

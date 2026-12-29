@@ -963,7 +963,7 @@ void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
     if (f.snap.buf) {
         // (A GPU frame whose render target went meanwhile, or a GPU conversion fallback: converted now.)
         if (f.gpuFrame || f.wantGpuPal8 || f.wantGpu16) {
-            if (shownKind_ != PresentKind::kStaging32) f.area = f.src;
+            if (f.gammaChanged || shownKind_ != PresentKind::kStaging32) f.area = f.src;
             const double t0 = Seconds();
             uint32_t* const at = frame_.data() + size_t(f.area.top - f.src.top) * f.sw + (f.area.left - f.src.left);
             Convert(f.snap, f.area, at, int(f.sw * 4));

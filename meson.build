@@ -1,5 +1,5 @@
 project('dd2d9', 'cpp',
-  version : '2.5.0',
+  version : '2.5.1',
   default_options : ['cpp_std=c++17', 'warning_level=2', 'buildtype=release', 'b_ndebug=if-release'])
 
 cpp = meson.get_compiler('cpp')
@@ -200,6 +200,14 @@ executable('d3dimbench', 'tests/d3dimbench.cpp',
 executable('dx9mix', 'tests/dx9mix.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('d3d9'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
+  link_args : static_link + ['-mwindows'],
+  install : false)
+
+# locktest: the turns threads take at dd2d9's locks (src/util.cpp).
+executable('locktest', 'tests/locktest.cpp', 'src/util.cpp', 'shared/clock.cpp', 'shared/logfile.cpp', 'shared/system.cpp',
+  'shared/threads.cpp', 'shared/settings.cpp', 'shared/crashlog.cpp', 'shared/dpi.cpp',
+  include_directories : include_directories('src', 'shared'),
+  dependencies : [cpp.find_library('user32'), cpp.find_library('gdi32')],
   link_args : static_link + ['-mwindows'],
   install : false)
 

@@ -257,7 +257,7 @@ HRESULT WINAPI DD2D9_DllGetClassObject(REFCLSID clsid, REFIID riid, void** out) 
     return hr;
 }
 
-void WINAPI DD2D9_AcquireDDThreadLock() { EnterCriticalSection(&g_lock); }
+void WINAPI DD2D9_AcquireDDThreadLock() { g_lockTurns.Enter(&g_lock, LockHeldByMe()); }
 void WINAPI DD2D9_ReleaseDDThreadLock() {
     LeaveCriticalSection(&g_lock);
     if (g_deferredCount && !LockHeldByMe()) RunDeferred();  // e.g. a DirectDraw object released meanwhile

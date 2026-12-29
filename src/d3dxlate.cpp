@@ -162,4 +162,48 @@ KeyedAlpha KeyedAlphaState(const DWORD* rs, const DWORD* tss0, const Surface* te
     return k;
 }
 
+// One part of the vertices, of a size the compiler knows (a call of memcpy for each took ten
+// times as long).
+template <UINT Size>
+static void GatherPart(uint8_t* to, UINT stride, const D3DDP_PTRSTRIDE& from, DWORD n) {
+    const auto* p = static_cast<const uint8_t*>(from.lpvData);
+    for (DWORD i = 0; i < n; i++) memcpy(to + size_t(i) * stride, p + size_t(i) * from.dwStride, Size);
+}
+
+bool GatherStrided(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, UINT posSize, UINT stride,
+                   std::vector<uint8_t>* out) {
+    try {
+        out->assign(size_t(stride) * n + 16, 0);  // slack: see VertexBuffer7's memory
+    } catch (const std::exception&) {
+        return false;
+    }
+    uint8_t* o = out->data();
+    const auto part = [&](const D3DDP_PTRSTRIDE& from, UINT size) {
+        if (from.lpvData) {
+            switch (size) {
+            case 4: GatherPart<4>(o, stride, from, n); break;
+            case 8: GatherPart<8>(o, stride, from, n); break;
+            case 12: GatherPart<12>(o, stride, from, n); break;
+            case 16: GatherPart<16>(o, stride, from, n); break;
+            case 20: GatherPart<20>(o, stride, from, n); break;
+            case 24: GatherPart<24>(o, stride, from, n); break;
+            case 28: GatherPart<28>(o, stride, from, n); break;
+            case 32: GatherPart<32>(o, stride, from, n); break;
+            }
+        }
+        o += size;
+    };
+    part(d.position, posSize);
+    if (fvf & D3DFVF_NORMAL) part(d.normal, 12);
+    if (fvf & D3DFVF_RESERVED1) o += 4;
+    if (fvf & D3DFVF_DIFFUSE) part(d.diffuse, 4);
+    if (fvf & D3DFVF_SPECULAR) part(d.specular, 4);
+    const DWORD tex = (fvf >> 8) & 0xF;
+    for (DWORD t = 0; t < tex && t < D3DDP_MAXTEXCOORD; t++) {
+        static const UINT kSize[] = {8, 12, 16, 4};
+        part(d.textureCoords[t], kSize[(fvf >> (16 + 2 * t)) & 3]);
+    }
+    return true;
+}
+
 }  // namespace dd2d9

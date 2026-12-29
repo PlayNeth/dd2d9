@@ -128,17 +128,26 @@ DWORD Device7::ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool ex
     return orCodes;
 }
 
-// The clip codes of transformed vertices (§7.1); with `extents`, the extents grown by those
-// inside; each one's code into codes[] when given. Returns the codes' union, *andCodes their
-// intersection.
+// The clip codes of transformed vertices (§7.1): each against the viewport's rectangle, and its z
+// against 0..1 only with a Z buffer on; its x, y and z are negated first where rhw is negative.
+// With `extents`, the extents grown by those inside (negated so); each one's code into codes[]
+// when given. Returns the codes' union, *andCodes their intersection.
 DWORD Device7::TlClipCodes(const uint8_t* v, UINT stride, DWORD n, bool extents, WORD* codes, DWORD* andCodes) {
-    const bool zenable = rs_[D3DRENDERSTATE_ZENABLE] != 0;
+    // x, y and z below their lower bounds: D3DCLIP_LEFT, TOP and FRONT, bits 0, 2 and 4; at the
+    // upper ones or past them: RIGHT, BOTTOM and BACK, the bits after those.
+    static const BYTE kSpread[8] = {0, 1, 4, 5, 16, 17, 20, 21};
+    const int tested = rs_[D3DRENDERSTATE_ZENABLE] != 0 ? 7 : 3;
+    const __m128 lo = _mm_setr_ps(float(vp_.dwX), float(vp_.dwY), 0.0f, 0.0f);
+    const __m128 hi = _mm_setr_ps(float(vp_.dwX + vp_.dwWidth), float(vp_.dwY + vp_.dwHeight), 1.0f, 0.0f);
+    const __m128 sign = _mm_set1_ps(-0.0f), zero = _mm_setzero_ps();
     DWORD orCodes = 0, andC = 0xFFFF;
     for (DWORD i = 0; i < n; i++) {
-        const float* f = reinterpret_cast<const float*>(v + size_t(i) * stride);
-        float x = f[0], y = f[1];
-        const DWORD code = TlClipCode(&x, &y, f[2], f[3], vp_, zenable);
-        if (extents && !code) GrowExtents(x, y);
+        const __m128 f = _mm_loadu_ps(reinterpret_cast<const float*>(v + size_t(i) * stride));
+        const __m128 behind = _mm_cmplt_ps(_mm_shuffle_ps(f, f, 0xFF), zero);
+        const __m128 p = _mm_xor_ps(f, _mm_and_ps(behind, sign));
+        const DWORD code = DWORD(kSpread[_mm_movemask_ps(_mm_cmplt_ps(p, lo)) & tested]) |
+                           DWORD(kSpread[_mm_movemask_ps(_mm_cmpge_ps(p, hi)) & tested]) << 1;
+        if (extents && !code) GrowExtents(_mm_cvtss_f32(p), _mm_cvtss_f32(_mm_shuffle_ps(p, p, 1)));
         orCodes |= code;
         andC &= code;
         if (codes) codes[i] = WORD(code);

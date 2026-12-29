@@ -176,19 +176,19 @@ HRESULT Viewport::TransformVertices(DWORD n, D3DTRANSFORMDATA* d, DWORD flags, D
     float ex[4] = {float(d->drExtent.x1), float(d->drExtent.y1), float(d->drExtent.x2), float(d->drExtent.y2)};
     DWORD andCodes = 0xFFFFFFFF, orCodes = 0;
     bool outsideVp = false;
+    const __m128 row0 = _mm_loadu_ps(&M._11), row1 = _mm_loadu_ps(&M._21);
+    const __m128 row2 = _mm_loadu_ps(&M._31), row3 = _mm_loadu_ps(&M._41);
     for (DWORD i = 0; i < n; i++) {
         const auto* in = reinterpret_cast<const DWORD*>(static_cast<const uint8_t*>(d->lpIn) + size_t(i) * d->dwInSize);
         auto* o = reinterpret_cast<D3DTLVERTEX*>(static_cast<uint8_t*>(d->lpOut) + size_t(i) * d->dwOutSize);
-        const float x = F(in[0]), y = F(in[1]), z = F(in[2]);
-        const float px = x * M._11 + y * M._21 + z * M._31 + M._41;
-        const float py = x * M._12 + y * M._22 + z * M._32 + M._42;
-        const float pz = x * M._13 + y * M._23 + z * M._33 + M._43;
-        const float pw = x * M._14 + y * M._24 + z * M._34 + M._44;
-        DWORD* od = reinterpret_cast<DWORD*>(&o->color);
-        od[0] = in[4];  // DWORDs 4-7 copied as they are: colour, specular, tu, tv
-        od[1] = in[5];
-        od[2] = in[6];
-        od[3] = in[7];
+        alignas(16) float p[4];
+        _mm_store_ps(p, _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(F(in[0])), row0),
+                                                         _mm_mul_ps(_mm_set1_ps(F(in[1])), row1)),
+                                              _mm_mul_ps(_mm_set1_ps(F(in[2])), row2)),
+                                   row3));
+        const float px = p[0], py = p[1], pz = p[2], pw = p[3];
+        // DWORDs 4-7 copied as they are: colour, specular, tu, tv.
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(&o->color), _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + 4)));
         const float rhw = pw != 0.0f ? 1.0f / pw : 2097152.0f;
         WORD code = 0;
         if (clipped) {

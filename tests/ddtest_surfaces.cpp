@@ -770,6 +770,21 @@ int RunWindowsDrawn() {
     }
     CHECK(!left, "8 new windows, each moved as soon as it is drawn into (0x%08lx): %d without their picture (the last %s)", hr, left, got);
     end();
+    // The first window over a second and away again, the clipper still the second's: its own picture.
+    SetWindowPos(a, nullptr, 10, 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    b = window(400, 10, nullptr, 0);
+    if (begin(a)) {
+        fill(a, true, red);
+        hr = fill(b, true, blue);
+        ok = seen({{a, 100, 75, red}, {b, 20, 75, blue}}, got, sizeof(got));
+        SetWindowPos(a, HWND_TOPMOST, 300, 10, 0, 0, SWP_NOSIZE);
+        ok &= seen({{a, 180, 75, red}, {b, 180, 75, blue}}, got, sizeof(got));
+        SetWindowPos(a, nullptr, 10, 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        ok &= seen({{a, 100, 75, red}, {b, 20, 75, blue}, {b, 180, 75, blue}}, got, sizeof(got));
+        CHECK(ok, "one window moved over another and away, the clipper the other's (0x%08lx): each has its own picture (%s)", hr, got);
+    }
+    end();
+    DestroyWindow(b);
     for (const DWORD style : {DWORD(0), DWORD(WS_CLIPCHILDREN)}) {
         HWND parent = window(230, 10, nullptr, style), child = window(20, 20, parent, 0);
         if (begin(parent)) {
@@ -808,21 +823,24 @@ int RunYuvSurfaces() {
     struct Case {
         const char* name;
         DWORD fourcc;
-        HRESULT made[5];  // offscreen video, offscreen system, overlay video, texture video, texture system
+        // Offscreen video, offscreen system, overlay video, texture video, texture system, texture
+        // with no memory named.
+        HRESULT made[6];
         bool filled;      // video memory filled (otherwise DDERR_UNSUPPORTED)
     };
-    static const Case kCases[] = {{"YUY2", MAKEFOURCC('Y', 'U', 'Y', '2'), {ok, bad, ok, tex, ok}, true},
-                                  {"UYVY", MAKEFOURCC('U', 'Y', 'V', 'Y'), {ok, bad, ok, tex, ok}, true},
-                                  {"YV12", MAKEFOURCC('Y', 'V', '1', '2'), {ok, bad, ok, tex, bad}, false},
-                                  {"I420", MAKEFOURCC('I', '4', '2', '0'), {bad, bad, bad, tex, bad}, false},
-                                  {"IYUV", MAKEFOURCC('I', 'Y', 'U', 'V'), {bad, bad, bad, tex, bad}, false}};
-    static const DWORD kKinds[5] = {DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY,
+    static const Case kCases[] = {{"YUY2", MAKEFOURCC('Y', 'U', 'Y', '2'), {ok, bad, ok, tex, ok, ok}, true},
+                                  {"UYVY", MAKEFOURCC('U', 'Y', 'V', 'Y'), {ok, bad, ok, tex, ok, ok}, true},
+                                  {"YV12", MAKEFOURCC('Y', 'V', '1', '2'), {ok, bad, ok, tex, bad, bad}, false},
+                                  {"I420", MAKEFOURCC('I', '4', '2', '0'), {bad, bad, bad, tex, bad, bad}, false},
+                                  {"IYUV", MAKEFOURCC('I', 'Y', 'U', 'V'), {bad, bad, bad, tex, bad, bad}, false}};
+    // (The last not measured: ddraw.dll goes on to the emulation layer where the driver has none.)
+    static const DWORD kKinds[6] = {DDSCAPS_OFFSCREENPLAIN | DDSCAPS_VIDEOMEMORY, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY,
                                     DDSCAPS_OVERLAY | DDSCAPS_VIDEOMEMORY, DDSCAPS_TEXTURE | DDSCAPS_VIDEOMEMORY,
-                                    DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY};
-    static const char* const kKindNames[5] = {"offscreen, video memory", "offscreen, system memory", "overlay, video memory",
-                                              "texture, video memory", "texture, system memory"};
+                                    DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY, DDSCAPS_TEXTURE};
+    static const char* const kKindNames[6] = {"offscreen, video memory", "offscreen, system memory", "overlay, video memory",
+                                              "texture, video memory", "texture, system memory", "texture, no memory named"};
     for (const Case& c : kCases)
-        for (int k = 0; k < 5; k++) {
+        for (int k = 0; k < 6; k++) {
             DDSURFACEDESC2 d = {};
             d.dwSize = sizeof(d);
             d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
@@ -849,7 +867,7 @@ int RunYuvSurfaces() {
                 }
                 sf->Release();
             }
-            const bool video = k != 1 && k != 4;
+            const bool video = k != 1 && k < 4;
             const HRESULT wantFill = c.filled && video ? DD_OK : DDERR_UNSUPPORTED;
             CHECK(hr == c.made[k] && (FAILED(hr) || (fill == wantFill && repeated)),
                   "%s, %s: 0x%08lx; a colour fill 0x%08lx (the low 16 bits repeated %d)", c.name, kKindNames[k], hr, fill, repeated);

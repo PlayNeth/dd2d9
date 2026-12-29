@@ -249,36 +249,6 @@ HRESULT Device7::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, DWORD fvf, void* v, DW
     return DrawCommon(t, fvf, v, FvfSize(fvf), n, idx, ni, false);
 }
 
-// Gathers strided data into interleaved vertices, in FVF order (V §3); false without the
-// memory for them.
-bool Gather(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, std::vector<uint8_t>* out) {
-    const UINT stride = FvfSize(fvf);
-    try {
-        out->assign(size_t(stride) * n + 16, 0);  // slack: see VertexBuffer7's memory
-    } catch (const std::exception&) {
-        return false;
-    }
-    const UINT posSize = FvfSize(fvf & 0x0E);
-    const DWORD tex = (fvf >> 8) & 0xF;
-    for (DWORD i = 0; i < n; i++) {
-        uint8_t* o = out->data() + size_t(i) * stride;
-        auto copy = [&](const D3DDP_PTRSTRIDE& p, UINT size) {
-            if (p.lpvData) memcpy(o, static_cast<const uint8_t*>(p.lpvData) + size_t(i) * p.dwStride, size);
-            o += size;
-        };
-        copy(d.position, posSize);
-        if (fvf & D3DFVF_NORMAL) copy(d.normal, 12);
-        if (fvf & D3DFVF_RESERVED1) o += 4;
-        if (fvf & D3DFVF_DIFFUSE) copy(d.diffuse, 4);
-        if (fvf & D3DFVF_SPECULAR) copy(d.specular, 4);
-        for (DWORD k = 0; k < tex && k < D3DDP_MAXTEXCOORD; k++) {
-            static const UINT kSize[] = {8, 12, 16, 4};
-            copy(d.textureCoords[k], kSize[(fvf >> (16 + 2 * k)) & 3]);
-        }
-    }
-    return true;
-}
-
 HRESULT Device7::DrawPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIMITIVESTRIDEDDATA* d, DWORD n, DWORD) {
     if ((fvf & 0x0E) == D3DFVF_XYZRHW) return D3DERR_INVALIDVERTEXTYPE;
     if (!d || n > 0x01000000) return DDERR_INVALIDPARAMS;  // sizes that wrap a 32-bit size_t

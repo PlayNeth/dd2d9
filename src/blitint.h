@@ -8,11 +8,12 @@
 
 namespace dd2d9 {
 
-// Reports the union of the drawn rectangles to the presenter (primary surface only).
+// Reports the drawn rectangles to the presenter (primary surface only). `through`: the clipper
+// the blit was clipped by, or null.
 template <class Clips>
-inline void MarkClipsDirty(Surface* s, const Clips& clips, bool keyed = false) {
+inline void MarkClipsDirty(Surface* s, const Clipper* through, const Clips& clips, bool keyed = false) {
     if (!s->isPrimary) return;
-    s->dd->NoteBlt(s->clipper, clips, keyed);
+    s->dd->NoteBlt(through, clips, keyed);
     for (const RECT& c : clips) s->MarkDirtyIfVisible(&c);
 }
 

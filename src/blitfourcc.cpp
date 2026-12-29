@@ -89,7 +89,7 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
         if (GpuFourCC(this, dr, src, sr, clips, sk.on, sk.lo, sk.hi,
                       (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORLEFTRIGHT),
                       (flags & DDBLT_DDFX) && (fx->dwDDFX & DDBLTFX_MIRRORUPDOWN))) {
-            MarkClipsDirty(this, clips);
+            MarkClipsDirty(this, useClipper ? clipper : nullptr, clips);
             return DD_OK;
         }
     }
@@ -189,7 +189,7 @@ HRESULT Surface::BltFourCC(RECT* dstRect, Surface* src, RECT* srcRect, DWORD fla
     // What Direct3D drew into a side that isn't decoded is read back first.
     if (!srcConv) src->CpuAccess(false);
     if (!dstConv) CpuAccess(true, &dr);
-    MarkClipsDirty(this, clips, p.srcKey.on || p.dstKey.on);
+    MarkClipsDirty(this, useClipper ? clipper : nullptr, clips, p.srcKey.on || p.dstKey.on);
     RECT d = dr, s = sr;
     if (td) {
         OffsetRect(&d, -td->w.left, -td->w.top);

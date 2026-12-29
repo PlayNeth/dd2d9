@@ -920,32 +920,10 @@ HRESULT Device::F3::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, DWORD fvf, void* v,
     return o->DrawCommon(t, fvf, static_cast<const uint8_t*>(v), FvfSize6(fvf), n, idx, ni, flags, nullptr);
 }
 
-// Strided data gathered into interleaved vertices (texture coordinates: two floats each);
-// false without the memory for them. Into g_gathered (kept from draw to draw, g_lock).
-static std::vector<uint8_t> g_gathered;
-static bool Gather6(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, std::vector<uint8_t>* out) {
-    const UINT stride = FvfSize6(fvf);
-    try {
-        out->assign(size_t(stride) * n, 0);
-    } catch (const std::exception&) {
-        return false;
-    }
-    const UINT posSize = FvfSize6(fvf & 0x0E);
-    const DWORD tex = (fvf >> 8) & 0xF;
-    for (DWORD i = 0; i < n; i++) {
-        uint8_t* o = out->data() + size_t(i) * stride;
-        auto copy = [&](const D3DDP_PTRSTRIDE& p, UINT size) {
-            if (p.lpvData) memcpy(o, static_cast<const uint8_t*>(p.lpvData) + size_t(i) * p.dwStride, size);
-            o += size;
-        };
-        copy(d.position, posSize);
-        if (fvf & D3DFVF_NORMAL) copy(d.normal, 12);
-        if (fvf & D3DFVF_RESERVED1) o += 4;
-        if (fvf & D3DFVF_DIFFUSE) copy(d.diffuse, 4);
-        if (fvf & D3DFVF_SPECULAR) copy(d.specular, 4);
-        for (DWORD t = 0; t < tex && t < D3DDP_MAXTEXCOORD; t++) copy(d.textureCoords[t], 8);
-    }
-    return true;
+static std::vector<uint8_t> g_gathered;  // strided data, interleaved (kept from draw to draw, g_lock)
+// (Texture coordinates of two floats each: the FVF's sizes for them are Direct3D 7's.)
+static bool Gather6(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n) {
+    return GatherStrided(fvf & 0xFFFF, d, n, FvfSize6(fvf & 0x0E), FvfSize6(fvf), &g_gathered);
 }
 
 HRESULT Device::F3::DrawPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIMITIVESTRIDEDDATA* d, DWORD n,
@@ -954,9 +932,8 @@ HRESULT Device::F3::DrawPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWP
     if (!d) return DDERR_INVALIDPARAMS;
     if (n > 0x01000000) return DDERR_INVALIDPARAMS;  // as Direct3D 7's cap (n * stride stays far from 4 GB)
     Guard l;
-    std::vector<uint8_t>& v = g_gathered;
-    if (!Gather6(fvf, *d, n, &v)) return DDERR_OUTOFMEMORY;
-    return o->DrawCommon(t, fvf, v.data(), FvfSize6(fvf), n, nullptr, 0, flags, nullptr);
+    if (!Gather6(fvf, *d, n)) return DDERR_OUTOFMEMORY;
+    return o->DrawCommon(t, fvf, g_gathered.data(), FvfSize6(fvf), n, nullptr, 0, flags, nullptr);
 }
 
 HRESULT Device::F3::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIMITIVESTRIDEDDATA* d, DWORD n,
@@ -965,9 +942,8 @@ HRESULT Device::F3::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D
     if (!d) return DDERR_INVALIDPARAMS;
     if (n > 0x01000000) return DDERR_INVALIDPARAMS;  // as Direct3D 7's cap (n * stride stays far from 4 GB)
     Guard l;
-    std::vector<uint8_t>& v = g_gathered;
-    if (!Gather6(fvf, *d, n, &v)) return DDERR_OUTOFMEMORY;
-    return o->DrawCommon(t, fvf, v.data(), FvfSize6(fvf), n, idx, ni, flags, nullptr);
+    if (!Gather6(fvf, *d, n)) return DDERR_OUTOFMEMORY;
+    return o->DrawCommon(t, fvf, g_gathered.data(), FvfSize6(fvf), n, idx, ni, flags, nullptr);
 }
 
 HRESULT Device::DrawPrimitiveVBI(D3DPRIMITIVETYPE t, VBuf* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni,

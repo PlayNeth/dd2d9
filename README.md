@@ -350,6 +350,8 @@ Each section of the second part, and each of those calls, runs in a process of i
 
 `build/dx9mix.exe` is a Direct3D 9 game that also uses DirectDraw (for the video memory, a splash screen, a primary it keeps), and checks that its own device works as if it were alone. Results go to `dx9mix.txt`.
 
+`build/locktest.exe` measures how long a thread waits for dd2d9's lock beside one that never pauses (two of a game's threads, or the presenter), with Windows' critical section alone and with dd2d9's turns. Results go to `locktest.txt`.
+
 `build/wintests.exe` runs `tools/runtests.sh`'s runs on Windows itself: put it in a folder with that script and the build's `.exe` and `.dll` files in `bin`. Results go to `results\results.txt`; `wintests default mouse` runs just those.
 
 `build/reloadtest.exe [dll]` frees and reloads dd2d9 (by default `ddraw_.dll`) while the game window stays subclassed, as a wrapper loading dd2d9 under another name may do.

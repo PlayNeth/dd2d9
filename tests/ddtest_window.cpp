@@ -297,6 +297,14 @@ static const DWORD kXpScreenPalette[256] = {
     0x660000, 0x990000, 0xcc0000, 0x003300, 0x333300, 0x663300, 0xfffbf0, 0x004e98, 0x808080, 0xff0000, 0x00ff00, 0xffff00,
     0x0000ff, 0xff00ff, 0x00ffff, 0xffffff};
 
+static DWORD WINAPI HoldClipboard(void* has) {
+    for (int i = 0; i < 100 && !OpenClipboard(nullptr); i++) Sleep(20);
+    SetEvent(has);
+    Sleep(40);
+    CloseClipboard();
+    return 0;
+}
+
 int RunPrintScreen() {
     HKEY key = nullptr;
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\DirectDraw", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key,
@@ -314,8 +322,9 @@ int RunPrintScreen() {
             if (OpenClipboard(hwnd)) return true;
         return false;
     };
-    // The clipboard given a text of its own (to tell whether it was replaced), then the key.
-    auto press = [&] {
+    // The clipboard given a text of its own (to tell whether it was replaced), then the key:
+    // `held`, as another program has the clipboard open, for 40 ms.
+    auto press = [&](bool held = false) {
         if (open()) {
             EmptyClipboard();
             if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 7)) {
@@ -327,7 +336,18 @@ int RunPrintScreen() {
             }
             CloseClipboard();
         }
+        HANDLE holder = nullptr, has = nullptr;
+        if (held) {
+            has = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            holder = CreateThread(nullptr, 0, HoldClipboard, has, 0, nullptr);
+            WaitForSingleObject(has, 3000);
+        }
         SendMessageA(hwnd, WM_KEYUP, VK_SNAPSHOT, 0xC1370001);
+        if (holder) {
+            WaitForSingleObject(holder, 3000);
+            CloseHandle(holder);
+        }
+        if (has) CloseHandle(has);
         Pump();
     };
     // What the clipboard holds: `text` (the text left), or the DIB's header, its size, its table
@@ -415,29 +435,34 @@ int RunPrintScreen() {
                 else if (bpp == 16) fillCorners(prim, 2, 0x0841, 0xF800, 0x07E0, 0x001F, 0xFFFF);
                 else fillCorners(prim, 4, 0x102030, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF);
             }
-            press();
-            const Dib got = clipboard();
+            // (Another program may have the clipboard open as dd2d9 wants it, or put something there
+            // itself: up to three tries.)
+            Dib got;
             const BITMAPINFOHEADER& bi = got.bi;
-            const bool header = bi.biSize == 40 && bi.biWidth == 640 && bi.biHeight == 480 && bi.biPlanes == 1 &&
-                                bi.biBitCount == bpp && bi.biSizeImage == 0 && bi.biXPelsPerMeter == 1 && bi.biYPelsPerMeter == 1;
-            bool ok;
-            if (!on) {
-                ok = got.text;
-            } else if (bpp == 8) {
-                bool colours = true;
-                for (int i = 0; i < 256; i++)
-                    colours &= got.table[i] ==
-                               (pal ? DWORD(e[i].peRed) << 16 | DWORD(e[i].peGreen) << 8 | e[i].peBlue : kXpScreenPalette[i]);
-                ok = got.dib && header && bi.biCompression == BI_RGB && bi.biClrUsed == 256 && bi.biClrImportant == 256 &&
-                     got.size == 308264 && colours && got.tl == 1 && got.tr == 2 && got.bl == 3 && got.br == 255 && got.inner == 0;
-            } else {
-                const bool masks = bpp == 16 ? got.table[0] == 0xF800 && got.table[1] == 0x07E0 && got.table[2] == 0x001F
-                                             : got.table[0] == 0xFF0000 && got.table[1] == 0xFF00 && got.table[2] == 0xFF;
-                const bool corners =
-                    bpp == 16 ? got.tl == 0xF800 && got.tr == 0x07E0 && got.bl == 0x001F && got.br == 0xFFFF && got.inner == 0x0841
-                              : got.tl == 0xFF0000 && got.tr == 0xFF00 && got.bl == 0xFF && got.br == 0xFFFFFF && got.inner == 0x102030;
-                ok = got.dib && header && bi.biCompression == BI_BITFIELDS && bi.biClrUsed == 0 && bi.biClrImportant == 0 &&
-                     got.size == (bpp == 16 ? 614452u : 1228852u) && masks && corners;
+            bool ok = false;
+            for (int i = 0; i < 3 && !ok; i++) {
+                press();
+                got = clipboard();
+                const bool header = bi.biSize == 40 && bi.biWidth == 640 && bi.biHeight == 480 && bi.biPlanes == 1 &&
+                                    bi.biBitCount == bpp && bi.biSizeImage == 0 && bi.biXPelsPerMeter == 1 && bi.biYPelsPerMeter == 1;
+                if (!on) {
+                    ok = got.text;
+                } else if (bpp == 8) {
+                    bool colours = true;
+                    for (int i = 0; i < 256; i++)
+                        colours &= got.table[i] ==
+                                   (pal ? DWORD(e[i].peRed) << 16 | DWORD(e[i].peGreen) << 8 | e[i].peBlue : kXpScreenPalette[i]);
+                    ok = got.dib && header && bi.biCompression == BI_RGB && bi.biClrUsed == 256 && bi.biClrImportant == 256 &&
+                         got.size == 308264 && colours && got.tl == 1 && got.tr == 2 && got.bl == 3 && got.br == 255 && got.inner == 0;
+                } else {
+                    const bool masks = bpp == 16 ? got.table[0] == 0xF800 && got.table[1] == 0x07E0 && got.table[2] == 0x001F
+                                                 : got.table[0] == 0xFF0000 && got.table[1] == 0xFF00 && got.table[2] == 0xFF;
+                    const bool corners =
+                        bpp == 16 ? got.tl == 0xF800 && got.tr == 0x07E0 && got.bl == 0x001F && got.br == 0xFFFF && got.inner == 0x0841
+                                  : got.tl == 0xFF0000 && got.tr == 0xFF00 && got.bl == 0xFF && got.br == 0xFFFFFF && got.inner == 0x102030;
+                    ok = got.dib && header && bi.biCompression == BI_BITFIELDS && bi.biClrUsed == 0 && bi.biClrImportant == 0 &&
+                         got.size == (bpp == 16 ? 614452u : 1228852u) && masks && corners;
+                }
             }
             CHECK(ok,
                   "PrintScreen%s, 640x480x%lu%s (0x%08lx): %s; %lu bytes, %ldx%ld, %u bits, compression %lu, %lu colours (%lu "
@@ -446,6 +471,14 @@ int RunPrintScreen() {
                   got.text ? "the clipboard as it was" : got.dib ? "a DIB" : "nothing", static_cast<unsigned long>(got.size), bi.biWidth,
                   bi.biHeight, bi.biBitCount, bi.biCompression, bi.biClrUsed, bi.biClrImportant, got.table[0], got.table[1],
                   got.table[2], got.table[255], got.tl, got.tr, got.bl, got.br, got.inner);
+            if (on && !m) {
+                bool copied = false;
+                for (int i = 0; i < 3 && !copied; i++) {
+                    press(true);
+                    copied = clipboard().dib;
+                }
+                CHECK(copied, "PrintScreen as another program has the clipboard open for 40 ms: %s", copied ? "copied" : "not copied");
+            }
             if (pal) pal->Release();
             if (prim) prim->Release();
         }
@@ -1144,7 +1177,12 @@ void FillGreen(IDirectDraw7* dd, IDirectDrawSurface7** keep) {
 void Expect(HWND hwnd, int mw, int mh, const char* what, bool scaled = true) {
     Settle();
     if (borderless) {
-        const COLORREF mid = Screen(sw / 2, sh / 2), low = Screen(sw / 2, sh - 4);
+        COLORREF mid = Screen(sw / 2, sh / 2), low = Screen(sw / 2, sh - 4);
+        // (A new device's first frame can take longer on a busy machine: up to 3 s.)
+        for (int i = 0; i < 100 && !(mid & 0xFF00 && low & 0xFF00); i++) {
+            Settle(1);
+            mid = Screen(sw / 2, sh / 2), low = Screen(sw / 2, sh - 4);
+        }
         CHECK(mid & 0xFF00 && low & 0xFF00, "audit %s: the picture covers the screen (middle %06lx, bottom %06lx)", what,
               mid, low);
     } else {

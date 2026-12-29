@@ -49,7 +49,9 @@ template <class T> inline bool Reserve(std::vector<T>* v, size_t n) {
 D3DDEVICEDESC7 RgbDesc();  // d3d7obj.cpp
 bool Retired(DWORD s);  // d3d7state.cpp
 bool LightOk(const D3DLIGHT7* l);
-bool Gather(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, std::vector<uint8_t>* out);  // d3d7draw.cpp
+inline bool Gather(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, std::vector<uint8_t>* out) {
+    return GatherStrided(fvf, d, n, FvfSize(fvf & 0x0E), FvfSize(fvf), out);
+}
 void BlendPoint(const float* p, const float* weights, DWORD blend, const D3DMATRIX* const* worlds, float out[4]);  // d3d7pipe.cpp
 bool Invert(const D3DMATRIX& m, float out[16]);
 D3DMATRIX NormalMatrix(const D3DMATRIX& m);

@@ -316,9 +316,15 @@ int RunSettings() {
     CHECK(aware == (perMonitor ? 2 : 1), "dpiaware=on (default): the process handles the display's scaling, %d (%d: %s)",
           aware, perMonitor ? 2 : 1, perMonitor ? "per monitor" : "the system's");
     HWND hwnd = MakeWindow(WS_OVERLAPPEDWINDOW, 320, 240);
-    GetCursorPos(&from);
-    const MouseRead r = ReadMouseMoves(hwnd);
-    GetCursorPos(&to);
+    // (All in one entry but not 64: something else moved the pointer or took the mouse meanwhile, as
+    // it does on a desktop in use. Up to three tries.)
+    MouseRead r;
+    for (int i = 0; i < 3; i++) {
+        GetCursorPos(&from);
+        r = ReadMouseMoves(hwnd);
+        GetCursorPos(&to);
+        if (r.hr != DI_OK || r.entries != 1 || r.x == 64) break;
+    }
     DestroyWindow(hwnd);
     if (r.hr == E_FAIL || (SUCCEEDED(r.hr) && !r.entries)) {
         fprintf(g_out, "SKIP mousemerge: no DirectInput mouse, or the moves sent didn't reach it (0x%08lx)\n", r.hr);
@@ -334,9 +340,14 @@ int RunSettings() {
     hwnd = MakeWindow(WS_OVERLAPPEDWINDOW, 320, 240);
     int entries8 = 0;
     LONG x8 = 0;
-    GetCursorPos(&from);
-    const HRESULT hr8 = ReadMouseMoves8(hwnd, &entries8, &x8);
-    GetCursorPos(&to);
+    HRESULT hr8 = E_FAIL;
+    for (int i = 0; i < 3; i++) {
+        entries8 = 0, x8 = 0;
+        GetCursorPos(&from);
+        hr8 = ReadMouseMoves8(hwnd, &entries8, &x8);
+        GetCursorPos(&to);
+        if (hr8 != DI_OK || entries8 != 1 || x8 == 64) break;
+    }
     DestroyWindow(hwnd);
     if (hr8 == E_FAIL || (SUCCEEDED(hr8) && !entries8))
         fprintf(g_out, "SKIP mousemerge: no DirectInput 8 mouse, or the moves sent didn't reach it (0x%08lx)\n", hr8);

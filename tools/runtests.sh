@@ -193,6 +193,7 @@ run statetest-dx9    $'display=borderless\nd3d9ex=off' b statetest.txt statetest
 run dx9mix           'log=1'              b   dx9mix.txt   dx9mix.exe
 run dx9mix-dx9       $'log=1\nd3d9ex=off' b   dx9mix.txt   dx9mix.exe
 run logtest          'log=1'              b   logtest.txt  logtest.exe
+run locktest         'log=1'              b   locktest.txt locktest.exe
 run cpus-1           'cpus=1'             b   losstest.txt losstest.exe cpus 1
 run cpus-2           'cpus=2'             b   losstest.txt losstest.exe cpus 2
 run cpus-all         'cpus=0'             b   losstest.txt losstest.exe cpus 0
