@@ -298,6 +298,173 @@ void PostActivation(HWND h, const char* why) {
     if (why) DD2D9_LOG("%s: WM_ACTIVATEAPP(TRUE) posted to the game", why);
 }
 
+// ddraw.dll's activation in exclusive mode (FUN_7375dcdc), as measured on XP: its window
+// restored (or maximized) while in front, not by ddraw.dll itself nor while the game
+// handles WM_ACTIVATEAPP, the game is told it's active, by a posted WM_ACTIVATEAPP(TRUE)
+// (Windows told it nothing: the program never stopped being the active one). So a game
+// activated while minimized hears of it once it is restored (WM_ACTIVATEAPP below), and
+// one that minimized itself in front and showed itself again is told it's back: Mega Man
+// X, back from its first Alt+Tab, minimizes and maximizes itself once (its SC_RESTORE);
+// minimized, it marks its surfaces to be restored and draws nothing until WM_ACTIVATEAPP
+// has restored them (Windows 9x took the activation away from a minimized window and gave
+// it back; Windows 11 and Wine leave it in front throughout: its screen stood still, black
+// or the intro's text, until the next Alt+Tab). dd2d9's own addition: an activation still
+// owed is also told once the window is in front another way (WM_ACTIVATE, WM_SETFOCUS: the
+// game's dialog closed, a window manager that restores before it activates).
+void TellRestored(HWND h, UINT msg, WPARAM wp, const HookView& view) {
+    if (view.owned && view.exclusive && !g_inActivation && !view.ownWork && !DisplayLockHeldByMe()) {
+        if (msg == WM_SIZE && (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED) && GetForegroundWindow() == h) {
+            static bool logged;  // (each time an activation was owed, otherwise once)
+            PostActivation(h, g_activationPending.load() || !logged ? "the game's window restored in front" : nullptr);
+            logged = true;
+        } else if (g_activationPending.load() && view.front == 1 && !IsIconic(h) &&
+                   ((msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE) || msg == WM_SETFOCUS)) {
+            PostActivation(h, "the game's window in front again");
+        }
+    }
+}
+
+// WM_ACTIVATEAPP: whether the game is told, and dd2d9's own work with it.
+LRESULT GameActivated(HWND h, WPARAM wp, LPARAM lp, const HookView& view) {
+    g_activationPosted.store(false);  // (dd2d9's or not, one has come)
+    if (!wp) g_foregroundLeft.store(GetForegroundWindow() != h);
+    if (wp && view.owned && view.exclusive) {
+        // As ddraw.dll: activated while minimized, the game hears nothing (nor does dd2d9
+        // set it up) until its window is restored (see above).
+        if (IsIconic(h)) {
+            g_activationPending.store(true);
+            DD2D9_LOG("WM_ACTIVATEAPP(TRUE) to the minimized window: the game is told once it is restored");
+            ScheduleRestore();
+            return 0;
+        }
+        // Activated with another of its windows in front (a dialog), it's told it isn't, and
+        // set aside, as ddraw.dll does: a fullscreen game owns the screen only from its own
+        // window. (Not in display=window, an ordinary window.) Nor while SetCooperativeLevel
+        // takes exclusive mode: ddraw.dll's hook does nothing before that is done, the window
+        // in the foreground. Windows sends this before it changes the foreground window: Nerf
+        // ArenaBlast's splash window still was, and the game, set aside as it started, gave up
+        // on fullscreen.
+        if (view.fullscreen && view.front == 0 && !view.taking) {
+            DD2D9_LOG("WM_ACTIVATEAPP(TRUE) with another of the game's windows in front (%p): passed on as FALSE",
+                      static_cast<void*>(GetForegroundWindow()));
+            wp = FALSE;
+        }
+    }
+    // Set aside with one of its windows still in front: the program is still the active
+    // one, and Windows won't say when it's back.
+    g_activationPending.store(!wp && view.owned && view.exclusive && view.front >= 0);
+    if (wp && !g_appActive.load()) g_altAtActivation.store(GetAsyncKeyState(VK_MENU) < 0);
+    g_appActive.store(wp != 0);
+    const bool outer = !g_inActivation;
+    g_inActivation = true;
+    // (The display lock busy: see RequestWindowWork.)
+    if (TryEnterCriticalSection(&g_displayLock)) {
+        if (h == g_hook.hwnd && g_hook.owner) g_hook.owner->OnActivate(wp != 0, DWORD(lp));
+        LeaveDisplayLock();
+    } else {
+        DeferActivation(h, DWORD(lp));
+    }
+    const LRESULT r = CallOrig(h, WM_ACTIVATEAPP, wp, lp);
+    if (outer) g_inActivation = false;
+    return r;
+}
+
+// As ddraw.dll in exclusive mode: Alt+Tab's Tab let go (not the one that switched to
+// the game), or Alt+Esc's Esc, sets the game aside at once, by a posted
+// WM_ACTIVATEAPP(FALSE): on XP the switcher showed over the desktop, not under the
+// game's screen. Only where the focus loss minimizes the window: one left as it is
+// (minimize=off, i3, sway, DDSCL_NOWINDOWCHANGES) would stay set aside in front where
+// nothing switches (a window manager that lets the game have Alt+Tab), with nothing
+// to restore it from.
+void AltKeyUp(HWND h, WPARAM wp, LPARAM lp, const HookView& view) {
+    const bool tab = wp == VK_TAB && (lp & (1 << 29)) && !g_altAtActivation.load();
+    g_altAtActivation.store(false);
+    if ((tab || wp == VK_ESCAPE) && view.owned && view.exclusive && view.minimizes) {
+        DD2D9_LOG("%s let go with Alt: the game set aside (WM_ACTIVATEAPP(FALSE) posted)", tab ? "Tab" : "Esc");
+        PostMessageW(h, WM_ACTIVATEAPP, FALSE, LPARAM(GetCurrentThreadId()));
+    }
+}
+
+// As ddraw.dll with EnablePrintScreen set: PrintScreen let go in the exclusive window
+// copies the primary to the clipboard (ddgdi.cpp), then the game gets the key-up as
+// ever. (The display lock busy: not copied.)
+void CopyScreen(HWND h) {
+    if (TryEnterCriticalSection(&g_displayLock)) {
+        if (h == g_hook.hwnd && g_hook.owner) {
+            Guard l;
+            CopyPrimaryToClipboard(g_hook.owner, h);
+        }
+        LeaveDisplayLock();
+    }
+}
+
+// The game sizing its covering window back (see FitCover): kept covering, before the
+// game's own handling sees the position. (The display lock held by another thread:
+// left to CheckCover, run once the lock is free; logged, to tell from a miss.)
+void KeepCovered(HWND h, LPARAM lp) {
+    if (TryEnterCriticalSection(&g_displayLock)) {
+        if (h == g_hook.hwnd && g_hook.owner) g_hook.owner->FitCover(h, reinterpret_cast<WINDOWPOS*>(lp));
+        LeaveDisplayLock();
+    } else {
+        const auto* p = reinterpret_cast<const WINDOWPOS*>(lp);
+        if ((p->flags & (SWP_NOSIZE | SWP_NOMOVE)) != (SWP_NOSIZE | SWP_NOMOVE))
+            DD2D9_LOG("the game moves or sizes its window (%dx%d at %d,%d, flags 0x%x) while the display is busy",
+                      p->cx, p->cy, p->x, p->y, p->flags);
+    }
+}
+
+// Covering the screen with the focus lost (OnActivate): painted here, not by the game.
+// A game may take the foreground back as it paints (Need for Speed III's menus:
+// SetForegroundWindow in its WM_PAINT while fullscreen), and switching away paints
+// the window (Alt+Tab's switcher over it): the desktop flashed and the game came
+// back. Also where the window stays visible in the background (DDSCL_NOWINDOWCHANGES,
+// a hidden owner, minimize=off): ddraw.dll would let the game paint it, but what a
+// fullscreen game paints is its screen, shown again when it is back (invalidated then:
+// see OnActivate). Not while coming back (restoring_): its own paints then are the
+// game's.
+// (The display busy: the game's, as before.)
+bool PaintedWhileAway(HWND h) {
+    bool away = false;
+    if (TryEnterCriticalSection(&g_displayLock)) {
+        away = h == g_hook.hwnd && g_hook.owner && g_hook.owner->Away();
+        LeaveDisplayLock();
+    }
+    if (away) {
+        PAINTSTRUCT ps;
+        if (BeginPaint(h, &ps)) EndPaint(h, &ps);
+        else ValidateRect(h, nullptr);  // (or WM_PAINT comes again and again)
+    }
+    return away;
+}
+
+// A window covering its monitor has its frame outside the screen (see CoverMonitor):
+// the default maximum tracking size would shrink it.
+LRESULT OrigMinMaxInfo(HWND h, WPARAM wp, LPARAM lp, const HookView& view) {
+    const LRESULT r = CallOrig(h, WM_GETMINMAXINFO, wp, lp);
+    if (view.covered && lp) {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+        mmi->ptMaxTrackSize.x = std::max<LONG>(mmi->ptMaxTrackSize.x, view.coverSize.cx);
+        mmi->ptMaxTrackSize.y = std::max<LONG>(mmi->ptMaxTrackSize.y, view.coverSize.cy);
+    }
+    return r;
+}
+
+LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+
+// As ddraw.dll: the window is going, and the hook with it. The game's procedure
+// gets the message first; the window's procedure is put back (a later message
+// goes straight to the game's), and dd2d9 no longer counts the window as hooked.
+LRESULT WindowDestroyed(HWND h, WPARAM wp, LPARAM lp) {
+    const WNDPROC orig = g_hook.orig;
+    const bool unicode = g_hook.unicode;
+    const LRESULT r = CallOrig(h, WM_NCDESTROY, wp, lp);
+    if (orig && GetProc(h, unicode) == reinterpret_cast<LONG_PTR>(HookProc)) SetProc(h, unicode, reinterpret_cast<LONG_PTR>(orig));
+    AcquireSRWLockExclusive(&g_windowHookLock);
+    if (h == g_hook.hwnd) g_hook.hwnd = nullptr;
+    ReleaseSRWLockExclusive(&g_windowHookLock);
+    return r;
+}
+
 LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (LogLevel() >= 2) TraceMessage(h, msg, wp, lp);
     switch (msg) {  // where the game's image is on the screen may have changed (GameImage)
@@ -326,90 +493,16 @@ LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         view = ViewHook(h);
     if ((frameChanged || resized) && view.owned && view.exclusive && !view.quietMove)
         RequestWindowWork(h, frameChanged ? kWorkCoverFrame : kWorkCoverMoved);
-    // ddraw.dll's activation in exclusive mode (FUN_7375dcdc), as measured on XP: its window
-    // restored (or maximized) while in front, not by ddraw.dll itself nor while the game
-    // handles WM_ACTIVATEAPP, the game is told it's active, by a posted WM_ACTIVATEAPP(TRUE)
-    // (Windows told it nothing: the program never stopped being the active one). So a game
-    // activated while minimized hears of it once it is restored (WM_ACTIVATEAPP below), and
-    // one that minimized itself in front and showed itself again is told it's back: Mega Man
-    // X, back from its first Alt+Tab, minimizes and maximizes itself once (its SC_RESTORE);
-    // minimized, it marks its surfaces to be restored and draws nothing until WM_ACTIVATEAPP
-    // has restored them (Windows 9x took the activation away from a minimized window and gave
-    // it back; Windows 11 and Wine leave it in front throughout: its screen stood still, black
-    // or the intro's text, until the next Alt+Tab). dd2d9's own addition: an activation still
-    // owed is also told once the window is in front another way (WM_ACTIVATE, WM_SETFOCUS: the
-    // game's dialog closed, a window manager that restores before it activates).
-    if (view.owned && view.exclusive && !g_inActivation && !view.ownWork && !DisplayLockHeldByMe()) {
-        if (msg == WM_SIZE && (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED) && GetForegroundWindow() == h) {
-            static bool logged;  // (each time an activation was owed, otherwise once)
-            PostActivation(h, g_activationPending.load() || !logged ? "the game's window restored in front" : nullptr);
-            logged = true;
-        } else if (g_activationPending.load() && view.front == 1 && !IsIconic(h) &&
-                   ((msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE) || msg == WM_SETFOCUS)) {
-            PostActivation(h, "the game's window in front again");
-        }
-    }
+    TellRestored(h, msg, wp, view);
     if (msg == WM_ACTIVATEAPP) {
-        g_activationPosted.store(false);  // (dd2d9's or not, one has come)
-        if (!wp) g_foregroundLeft.store(GetForegroundWindow() != h);
-        if (wp && view.owned && view.exclusive) {
-            // As ddraw.dll: activated while minimized, the game hears nothing (nor does dd2d9
-            // set it up) until its window is restored (see above).
-            if (IsIconic(h)) {
-                g_activationPending.store(true);
-                DD2D9_LOG("WM_ACTIVATEAPP(TRUE) to the minimized window: the game is told once it is restored");
-                ScheduleRestore();
-                return 0;
-            }
-            // Activated with another of its windows in front (a dialog), it's told it isn't, and
-            // set aside, as ddraw.dll does: a fullscreen game owns the screen only from its own
-            // window. (Not in display=window, an ordinary window.) Nor while SetCooperativeLevel
-            // takes exclusive mode: ddraw.dll's hook does nothing before that is done, the window
-            // in the foreground. Windows sends this before it changes the foreground window: Nerf
-            // ArenaBlast's splash window still was, and the game, set aside as it started, gave up
-            // on fullscreen.
-            if (view.fullscreen && view.front == 0 && !view.taking) {
-                DD2D9_LOG("WM_ACTIVATEAPP(TRUE) with another of the game's windows in front (%p): passed on as FALSE",
-                          static_cast<void*>(GetForegroundWindow()));
-                wp = FALSE;
-            }
-        }
-        // Set aside with one of its windows still in front: the program is still the active
-        // one, and Windows won't say when it's back.
-        g_activationPending.store(!wp && view.owned && view.exclusive && view.front >= 0);
-        if (wp && !g_appActive.load()) g_altAtActivation.store(GetAsyncKeyState(VK_MENU) < 0);
-        g_appActive.store(wp != 0);
-        const bool outer = !g_inActivation;
-        g_inActivation = true;
-        // (The display lock busy: see RequestWindowWork.)
-        if (TryEnterCriticalSection(&g_displayLock)) {
-            if (h == g_hook.hwnd && g_hook.owner) g_hook.owner->OnActivate(wp != 0, DWORD(lp));
-            LeaveDisplayLock();
-        } else {
-            DeferActivation(h, DWORD(lp));
-        }
-        const LRESULT r = CallOrig(h, msg, wp, lp);
-        if (outer) g_inActivation = false;
-        return r;
+        return GameActivated(h, wp, lp, view);
     } else if (msg == WM_ACTIVATE && h == g_hook.hwnd) {
         // Another of the game's windows in front, or the game's back (no WM_ACTIVATEAPP):
         // the cursor let go or confined again (OnWindowActivate). Posted: it runs as things are
         // once the activation is done.
         RequestWindowWork(h, kWorkWindowActivate);
     } else if (msg == WM_SYSKEYUP && h == g_hook.hwnd) {
-        // As ddraw.dll in exclusive mode: Alt+Tab's Tab let go (not the one that switched to
-        // the game), or Alt+Esc's Esc, sets the game aside at once, by a posted
-        // WM_ACTIVATEAPP(FALSE): on XP the switcher showed over the desktop, not under the
-        // game's screen. Only where the focus loss minimizes the window: one left as it is
-        // (minimize=off, i3, sway, DDSCL_NOWINDOWCHANGES) would stay set aside in front where
-        // nothing switches (a window manager that lets the game have Alt+Tab), with nothing
-        // to restore it from.
-        const bool tab = wp == VK_TAB && (lp & (1 << 29)) && !g_altAtActivation.load();
-        g_altAtActivation.store(false);
-        if ((tab || wp == VK_ESCAPE) && view.owned && view.exclusive && view.minimizes) {
-            DD2D9_LOG("%s let go with Alt: the game set aside (WM_ACTIVATEAPP(FALSE) posted)", tab ? "Tab" : "Esc");
-            PostMessageW(h, WM_ACTIVATEAPP, FALSE, LPARAM(GetCurrentThreadId()));
-        }
+        AltKeyUp(h, wp, lp, view);
     } else if (msg == WM_POWER && wp == PWR_SUSPENDREQUEST && h == g_hook.hwnd) {
         // As ddraw.dll in exclusive mode: a suspend request sets the game aside first (a sent
         // WM_ACTIVATEAPP(FALSE) with its own thread), then the game gets the request. Only
@@ -419,16 +512,7 @@ LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(h, WM_ACTIVATEAPP, FALSE, LPARAM(GetCurrentThreadId()));
         }
     } else if (msg == WM_KEYUP && wp == VK_SNAPSHOT && h == g_hook.hwnd && PrintScreenEnabled() && ViewHook(h).exclusive) {
-        // As ddraw.dll with EnablePrintScreen set: PrintScreen let go in the exclusive window
-        // copies the primary to the clipboard (ddgdi.cpp), then the game gets the key-up as
-        // ever. (The display lock busy: not copied.)
-        if (TryEnterCriticalSection(&g_displayLock)) {
-            if (h == g_hook.hwnd && g_hook.owner) {
-                Guard l;
-                CopyPrimaryToClipboard(g_hook.owner, h);
-            }
-            LeaveDisplayLock();
-        }
+        CopyScreen(h);
     } else if (msg == WM_DISPLAYCHANGE) {
         // The owner only under the display lock: TearDown unhooks under it, then frees it.
         // (Busy: usually dd2d9 changing the mode, but also the topmost timer or
@@ -440,55 +524,16 @@ LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             RequestWindowWork(h, kWorkDisplay);
         }
     } else if (msg == WM_WINDOWPOSCHANGING && lp && view.owned && !view.quietMove) {
-        // The game sizing its covering window back (see FitCover): kept covering, before the
-        // game's own handling sees the position. (The display lock held by another thread:
-        // left to CheckCover, run once the lock is free; logged, to tell from a miss.)
-        if (TryEnterCriticalSection(&g_displayLock)) {
-            if (h == g_hook.hwnd && g_hook.owner) g_hook.owner->FitCover(h, reinterpret_cast<WINDOWPOS*>(lp));
-            LeaveDisplayLock();
-        } else {
-            const auto* p = reinterpret_cast<const WINDOWPOS*>(lp);
-            if ((p->flags & (SWP_NOSIZE | SWP_NOMOVE)) != (SWP_NOSIZE | SWP_NOMOVE))
-                DD2D9_LOG("the game moves or sizes its window (%dx%d at %d,%d, flags 0x%x) while the display is busy",
-                          p->cx, p->cy, p->x, p->y, p->flags);
-        }
+        KeepCovered(h, lp);
     } else if ((msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED || msg == WM_SIZE || msg == WM_MOVE) &&
                view.owned && view.quietMove) {
         // dd2d9 covering the screen again behind the game's back (see CheckCover): the
         // window's own handling only, so that the game doesn't size it back.
         return g_hook.unicode ? DefWindowProcW(h, msg, wp, lp) : DefWindowProcA(h, msg, wp, lp);
     } else if (msg == WM_PAINT && h == g_hook.hwnd && g_hook.owner) {
-        // Covering the screen with the focus lost (OnActivate): painted here, not by the game.
-        // A game may take the foreground back as it paints (Need for Speed III's menus:
-        // SetForegroundWindow in its WM_PAINT while fullscreen), and switching away paints
-        // the window (Alt+Tab's switcher over it): the desktop flashed and the game came
-        // back. Also where the window stays visible in the background (DDSCL_NOWINDOWCHANGES,
-        // a hidden owner, minimize=off): ddraw.dll would let the game paint it, but what a
-        // fullscreen game paints is its screen, shown again when it is back (invalidated then:
-        // see OnActivate). Not while coming back (restoring_): its own paints then are the
-        // game's.
-        // (The display busy: the game's, as before.)
-        bool away = false;
-        if (TryEnterCriticalSection(&g_displayLock)) {
-            away = h == g_hook.hwnd && g_hook.owner && g_hook.owner->Away();
-            LeaveDisplayLock();
-        }
-        if (away) {
-            PAINTSTRUCT ps;
-            if (BeginPaint(h, &ps)) EndPaint(h, &ps);
-            else ValidateRect(h, nullptr);  // (or WM_PAINT comes again and again)
-            return 0;
-        }
+        if (PaintedWhileAway(h)) return 0;
     } else if (msg == WM_GETMINMAXINFO) {
-        // A window covering its monitor has its frame outside the screen (see CoverMonitor):
-        // the default maximum tracking size would shrink it.
-        const LRESULT r = CallOrig(h, msg, wp, lp);
-        if (view.covered && lp) {
-            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-            mmi->ptMaxTrackSize.x = std::max<LONG>(mmi->ptMaxTrackSize.x, view.coverSize.cx);
-            mmi->ptMaxTrackSize.y = std::max<LONG>(mmi->ptMaxTrackSize.y, view.coverSize.cy);
-        }
-        return r;
+        return OrigMinMaxInfo(h, wp, lp, view);
     } else if (msg == WM_DPICHANGED && lp && view.owned && view.exclusive && !view.fullscreen) {
         // Window mode, moved to a monitor of another scaling (dpiaware=on): sized as Windows
         // suggests, the scale dd2d9 gave it kept (see ApplyWindow). The game hears of it
@@ -529,19 +574,7 @@ LRESULT CALLBACK HookProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     // Kingdoms 3 centres its movie by the screen it reads then.)
     if (msg == WM_SIZE && (wp == SIZE_RESTORED || wp == SIZE_MAXIMIZED) && h == g_hook.hwnd)
         InterlockedExchange(&g_toldSize, view.owned && view.away ? -1 : LONG(lp));
-    if (msg == WM_NCDESTROY && h == g_hook.hwnd) {
-        // As ddraw.dll: the window is going, and the hook with it. The game's procedure
-        // gets the message first; the window's procedure is put back (a later message
-        // goes straight to the game's), and dd2d9 no longer counts the window as hooked.
-        const WNDPROC orig = g_hook.orig;
-        const bool unicode = g_hook.unicode;
-        const LRESULT r = CallOrig(h, msg, wp, lp);
-        if (orig && GetProc(h, unicode) == reinterpret_cast<LONG_PTR>(HookProc)) SetProc(h, unicode, reinterpret_cast<LONG_PTR>(orig));
-        AcquireSRWLockExclusive(&g_windowHookLock);
-        if (h == g_hook.hwnd) g_hook.hwnd = nullptr;
-        ReleaseSRWLockExclusive(&g_windowHookLock);
-        return r;
-    }
+    if (msg == WM_NCDESTROY && h == g_hook.hwnd) return WindowDestroyed(h, wp, lp);
     return CallOrig(h, msg, wp, lp);
 }
 

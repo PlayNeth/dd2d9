@@ -397,7 +397,7 @@ struct Presenter::Frame {
     bool cpuOverlays = false;      // overlays laid over the frame on the CPU (no pixel shaders)
     bool gpuFrame = false;         // snap.buf's render target is the newest copy: presented from it
     bool gpuSame = false;          // so was the last one, and nothing changed since
-    // The primary's colour controls, and whether the CPU applies them (see TakeFrame).
+    // The primary's colour controls, and whether the CPU applies them (see TakeColors).
     bool colorOn = false, colorCpu = false;
     ColorTransform color;
     uint8_t gamma[3][256];
@@ -617,6 +617,67 @@ bool Presenter::DeviceReady(Frame& f) {
     return true;
 }
 
+// The primary's gamma ramp and colour controls where the GPU can't apply them (no
+// pixel shaders: GammaOnCpu, ColorOnCpu): applied to the frame as the CPU copy is
+// converted (a frame Direct3D drew read back for them); the colour controls to
+// the whole frame as that starts or stops.
+void Presenter::TakeColors(Frame& f) {
+    EnterCriticalSection(&gammaLock_);
+    f.colorOn = colorActive_;
+    f.color = color_;
+    f.gammaOn = gammaActive_;
+    f.gammaVersion = gammaVersion_;
+    memcpy(f.gamma, gammaLut_, sizeof(f.gamma));
+    f.gammaCpu = f.gammaOn && GammaOnCpu(f.sw, f.sh);
+    LeaveCriticalSection(&gammaLock_);
+    f.gammaChanged = f.gammaVersion != lastGammaVersion_;
+    lastGammaVersion_ = f.gammaVersion;
+    f.colorCpu = f.colorOn && ColorOnCpu(f.sw, f.sh);
+}
+
+// Direct3D drew into the primary since the CPU copy was made: shown straight from
+// its render target, the whole frame (the staging surface no longer holds it),
+// a palettized one through its palette (PaletteFrameGpu). One goes through its
+// CPU copy (read back now) instead where that can't be done (no pixel shaders),
+// for a source rectangle outside the surface (a window partly off the screen),
+// which StretchRect would refuse, with overlays laid over it on the CPU, and with a
+// gamma ramp or colour controls the CPU applies.
+void Presenter::TakeFromGpu(Surface* p, Frame& f) {
+    if (p->buf->fmt.pal8 && !palFrame_) {
+        try {
+            palFrame_ = NewPaletteFrame();
+        } catch (const std::bad_alloc&) {
+            // (read back, as without pixel shaders)
+        }
+    }
+    const bool palCpu = p->buf->fmt.pal8 && (!palFrame_ || PaletteFrameFailed(palFrame_));
+    if (!IsRectEmpty(&f.area) && p->buf->gpu && p->buf->cpuStale &&
+        (palCpu || !f.inside || f.cpuOverlays || f.gammaCpu || f.colorCpu)) {
+        GpuCpuAccess(p, false);
+        f.area = f.src;
+    }
+    // (resolution=: also one Direct3D drew larger that the CPU wrote over since, its
+    // writes sent up into it, for the pixels Direct3D drew there to be shown.)
+    const bool larger = g_config.scale != 1 && f.inside && !f.cpuOverlays && !f.gammaCpu && !f.colorCpu;
+    if (!IsRectEmpty(&f.area) && p->buf->gpu && (p->buf->cpuStale || (larger && GpuSyncLarge(p)))) {
+        f.gpuFrame = true;
+        f.area = f.src;
+        stagingStale_ = true;
+    }
+}
+
+// The reference to the primary's pixels, and what they are converted with (g_lock held).
+void Presenter::TakePixels(Surface* p, Frame& f) {
+    f.snap.buf = p->buf;
+    f.snap.buf->AddRef();
+    f.snap.fmt = f.snap.buf->fmt;
+    f.snap.serial = (p->lockCount || p->dcOut) ? NextCpuSerial() : p->buf->cpuSerial;
+    if (f.snap.fmt.pal8) {
+        const Palette* sp = p->ShownPalette();
+        memcpy(f.snap.pal, sp ? sp->entries : dd_->defaultPalette, sizeof(f.snap.pal));
+    }
+}
+
 // What to show of the primary, and what of it changed. False: there is none any more.
 bool Presenter::TakeFrame(Frame& f) {
     // Under g_lock, only find out what changed and take a reference to the
@@ -632,21 +693,7 @@ bool Presenter::TakeFrame(Frame& f) {
             f.seq = ++convertSeq_;
             RECT changed;
             bool all = dd_->TakeDirty(&changed);
-            // The primary's gamma ramp and colour controls where the GPU can't apply them (no
-            // pixel shaders: GammaOnCpu, ColorOnCpu): applied to the frame as the CPU copy is
-            // converted (a frame Direct3D drew read back for them); the colour controls to
-            // the whole frame as that starts or stops.
-            EnterCriticalSection(&gammaLock_);
-            f.colorOn = colorActive_;
-            f.color = color_;
-            f.gammaOn = gammaActive_;
-            f.gammaVersion = gammaVersion_;
-            memcpy(f.gamma, gammaLut_, sizeof(f.gamma));
-            f.gammaCpu = f.gammaOn && GammaOnCpu(f.sw, f.sh);
-            LeaveCriticalSection(&gammaLock_);
-            f.gammaChanged = f.gammaVersion != lastGammaVersion_;
-            lastGammaVersion_ = f.gammaVersion;
-            f.colorCpu = f.colorOn && ColorOnCpu(f.sw, f.sh);
+            TakeColors(f);
             // The very frame the window shows, straight from its render target: taken whole again
             // below (nothing else holds it), but not a new one (see Loop).
             f.gpuSame = gpuShown_ && !all && IsRectEmpty(&changed) && EqualRect(&f.src, &lastSrc_) && p == lastPrimary_ &&
@@ -673,43 +720,9 @@ bool Presenter::TakeFrame(Frame& f) {
             f.inside = f.src.left >= 0 && f.src.top >= 0 && f.src.right <= p->buf->w && f.src.bottom <= p->buf->h;
             if (all || (f.gammaChanged && !p->buf->fmt.pal8)) f.area = f.src;
             else if (!IntersectRect(&f.area, &changed, &f.src)) SetRectEmpty(&f.area);
-            // Direct3D drew into it since the CPU copy was made: shown straight from
-            // its render target, the whole frame (the staging surface no longer holds it),
-            // a palettized one through its palette (PaletteFrameGpu). One goes through its
-            // CPU copy (read back now) instead where that can't be done (no pixel shaders),
-            // for a source rectangle outside the surface (a window partly off the screen),
-            // which StretchRect would refuse, with overlays laid over it on the CPU, and with a
-            // gamma ramp or colour controls the CPU applies.
-            if (p->buf->fmt.pal8 && !palFrame_) {
-                try {
-                    palFrame_ = NewPaletteFrame();
-                } catch (const std::bad_alloc&) {
-                    // (read back, as without pixel shaders)
-                }
-            }
-            const bool palCpu = p->buf->fmt.pal8 && (!palFrame_ || PaletteFrameFailed(palFrame_));
-            if (!IsRectEmpty(&f.area) && p->buf->gpu && p->buf->cpuStale &&
-                (palCpu || !f.inside || f.cpuOverlays || f.gammaCpu || f.colorCpu)) {
-                GpuCpuAccess(p, false);
-                f.area = f.src;
-            }
-            // (resolution=: also one Direct3D drew larger that the CPU wrote over since, its
-            // writes sent up into it, for the pixels Direct3D drew there to be shown.)
-            const bool larger = g_config.scale != 1 && f.inside && !f.cpuOverlays && !f.gammaCpu && !f.colorCpu;
-            if (!IsRectEmpty(&f.area) && p->buf->gpu && (p->buf->cpuStale || (larger && GpuSyncLarge(p)))) {
-                f.gpuFrame = true;
-                f.area = f.src;
-                stagingStale_ = true;
-            }
+            TakeFromGpu(p, f);
             if (!IsRectEmpty(&f.area) || (f.gammaChanged && p->buf->fmt.pal8 && !f.gpuFrame)) {
-                f.snap.buf = p->buf;
-                f.snap.buf->AddRef();
-                f.snap.fmt = f.snap.buf->fmt;
-                f.snap.serial = (p->lockCount || p->dcOut) ? NextCpuSerial() : p->buf->cpuSerial;
-                if (f.snap.fmt.pal8) {
-                    const Palette* sp = p->ShownPalette();
-                    memcpy(f.snap.pal, sp ? sp->entries : dd_->defaultPalette, sizeof(f.snap.pal));
-                }
+                TakePixels(p, f);
             }
             lastSrc_ = f.src;
             lastPrimary_ = p;
@@ -883,6 +896,123 @@ void Presenter::GammaOnSource(IDirect3DDevice9* d, Frame& f) {
     }
 }
 
+// The render target Direct3D drew the frame into. False: it went meanwhile.
+bool Presenter::DrawnSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
+    bool handled = false;
+    shownKind_ = PresentKind::kNone;
+    int times = 1;  // (resolution=: the image so many times its surface's size)
+    if (IDirect3DSurface9* rt = GpuNewestSurface(f.snap.buf, &times)) {
+        rt->AddRef();  // snap.buf may hold the last reference to it: released after Present
+        f.heldRt = rt;
+        f.source = rt;
+        f.sourceRect = {f.src.left * times, f.src.top * times, f.src.right * times, f.src.bottom * times};
+        f.keySrc = rt;
+        f.keyRect = f.sourceRect;
+        f.keyGammaOn = false;  // (before ApplyGammaGpu)
+        if (f.snap.fmt.pal8) {
+            if (IDirect3DSurface9* q = PaletteFrameGpu(gpu, palFrame_, rt, f.src, f.snap.pal)) {
+                f.source = f.keySrc = q;
+                f.sourceRect = f.keyRect = {0, 0, f.src.right - f.src.left, f.src.bottom - f.src.top};
+            } else {
+                MarkDirty();  // (read back from the next frame on)
+            }
+        }
+        GammaOnSource(d, f);
+        f.snap.buf->Release();
+        f.snap.buf = nullptr;
+        handled = true;
+    }
+    return handled;
+}
+
+// An 8- or 16-bit frame converted on the GPU. False: not done there.
+bool Presenter::GpuConvertedSource(IDirect3DDevice9* d, Frame& f) {
+    bool handled = false;
+    if (f.wantGpuPal8) {
+        const bool full = f.needAll || shownKind_ != PresentKind::kPal8;
+        if (IDirect3DSurface9* out = PresentPal8Gpu(d, f.snap.buf, f.snap.serial, f.snap.pal, rawFrame_.data(),
+                                                    int(f.sw), f.src, f.area, full, f.gamma, f.gammaVersion)) {
+            f.source = f.keySrc = out;
+            shownKind_ = PresentKind::kPal8;
+            f.snap.buf->Release();
+            f.snap.buf = nullptr;
+            handled = true;
+            static bool loggedPal8;
+            if (!loggedPal8) {
+                loggedPal8 = true;
+                DD2D9_LOG("presenter: 8-bit palettized frames converted on the GPU");
+            }
+        }
+    } else if (f.wantGpu16) {
+        const bool full = f.needAll || shownKind_ != PresentKind::kNative16;
+        if (IDirect3DSurface9* out =
+                Present16Gpu(d, f.snap.fmt, rawFrame_.data(), int(f.sw * 2), f.src, f.area, full)) {
+            f.source = f.keySrc = out;
+            f.keyGammaOn = false;
+            shownKind_ = PresentKind::kNative16;
+            GammaOnSource(d, f);
+            f.snap.buf->Release();
+            f.snap.buf = nullptr;
+            handled = true;
+            static bool logged16;
+            if (!logged16) {
+                logged16 = true;
+                DD2D9_LOG("presenter: 16-bit frames converted on the GPU");
+            }
+        }
+    }
+    return handled;
+}
+
+// The staging surface, what changed of the CPU's frame copied into it.
+void Presenter::StagingSource(IDirect3DDevice9* d, Frame& f) {
+    // (A GPU frame whose render target went meanwhile, or a GPU conversion fallback: converted now.)
+    if (f.gpuFrame || f.wantGpuPal8 || f.wantGpu16) {
+        if (f.gammaChanged || shownKind_ != PresentKind::kStaging32) f.area = f.src;
+        const double t0 = Seconds();
+        uint32_t* const at = frame_.data() + size_t(f.area.top - f.src.top) * f.sw + (f.area.left - f.src.left);
+        Convert(f.snap, f.area, at, int(f.sw * 4));
+        f.convertTime = Seconds() - t0;
+    }
+    if (EnsureStaging(d, f.sw, f.sh)) {
+        f.source = f.keySrc = staging_;
+        RECT dst = {f.area.left - f.src.left, f.area.top - f.src.top, f.area.right - f.src.left, f.area.bottom - f.src.top};
+        D3DLOCKED_RECT lr;
+        if (!IsRectEmpty(&dst) && SUCCEEDED(staging_->LockRect(&lr, &dst, 0))) {
+            const size_t rowBytes = size_t(dst.right - dst.left) * 4;
+            for (LONG y = dst.top; y < dst.bottom; y++)
+                memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y - dst.top) * lr.Pitch,
+                       frame_.data() + size_t(y) * f.sw + dst.left, rowBytes);
+            staging_->UnlockRect();
+            shownKind_ = PresentKind::kStaging32;
+        } else if (!IsRectEmpty(&dst)) {
+            stagingStale_ = true;  // convert everything next time
+            shownKind_ = PresentKind::kNone;
+        }
+    } else {
+        f.source = f.keySrc = nullptr;
+        stagingStale_ = true;
+        shownKind_ = PresentKind::kNone;
+    }
+    f.snap.buf->Release();
+}
+
+// The primary's pixels unchanged: what the last frame was converted into.
+void Presenter::ShownSource(IDirect3DDevice9* d, Frame& f) {
+    IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
+    if (shownKind_ == PresentKind::kPal8 && convOut_) {
+        f.source = f.keySrc = convOut_;
+    } else if (shownKind_ == PresentKind::kNative16 && cur16) {
+        f.source = f.keySrc = cur16;
+        f.keyGammaOn = false;
+        GammaOnSource(d, f);
+    } else if (staging_) {
+        f.source = f.keySrc = staging_;
+    } else {
+        f.source = f.keySrc = nullptr;
+    }
+}
+
 // The surface shown: a render target, or what the frame was converted into, sent to the GPU now.
 void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
     // The frame's source: the render target as it is, or the staging surface the CPU copy
@@ -900,109 +1030,12 @@ void Presenter::ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f) {
         LeaveCriticalSection(&gammaLock_);
     }
     bool handled = false;
-    if (f.gpuFrame && f.snap.buf) {
-        shownKind_ = PresentKind::kNone;
-        int times = 1;  // (resolution=: the image so many times its surface's size)
-        if (IDirect3DSurface9* rt = GpuNewestSurface(f.snap.buf, &times)) {
-            rt->AddRef();  // snap.buf may hold the last reference to it: released after Present
-            f.heldRt = rt;
-            f.source = rt;
-            f.sourceRect = {f.src.left * times, f.src.top * times, f.src.right * times, f.src.bottom * times};
-            f.keySrc = rt;
-            f.keyRect = f.sourceRect;
-            f.keyGammaOn = false;  // (before ApplyGammaGpu)
-            if (f.snap.fmt.pal8) {
-                if (IDirect3DSurface9* q = PaletteFrameGpu(gpu, palFrame_, rt, f.src, f.snap.pal)) {
-                    f.source = f.keySrc = q;
-                    f.sourceRect = f.keyRect = {0, 0, f.src.right - f.src.left, f.src.bottom - f.src.top};
-                } else {
-                    MarkDirty();  // (read back from the next frame on)
-                }
-            }
-            GammaOnSource(d, f);
-            f.snap.buf->Release();
-            f.snap.buf = nullptr;
-            handled = true;
-        }
-    }
-    if (!f.gpuFrame && f.snap.buf) {
-        if (f.wantGpuPal8) {
-            const bool full = f.needAll || shownKind_ != PresentKind::kPal8;
-            if (IDirect3DSurface9* out = PresentPal8Gpu(d, f.snap.buf, f.snap.serial, f.snap.pal, rawFrame_.data(),
-                                                        int(f.sw), f.src, f.area, full, f.gamma, f.gammaVersion)) {
-                f.source = f.keySrc = out;
-                shownKind_ = PresentKind::kPal8;
-                f.snap.buf->Release();
-                f.snap.buf = nullptr;
-                handled = true;
-                static bool loggedPal8;
-                if (!loggedPal8) {
-                    loggedPal8 = true;
-                    DD2D9_LOG("presenter: 8-bit palettized frames converted on the GPU");
-                }
-            }
-        } else if (f.wantGpu16) {
-            const bool full = f.needAll || shownKind_ != PresentKind::kNative16;
-            if (IDirect3DSurface9* out =
-                    Present16Gpu(d, f.snap.fmt, rawFrame_.data(), int(f.sw * 2), f.src, f.area, full)) {
-                f.source = f.keySrc = out;
-                f.keyGammaOn = false;
-                shownKind_ = PresentKind::kNative16;
-                GammaOnSource(d, f);
-                f.snap.buf->Release();
-                f.snap.buf = nullptr;
-                handled = true;
-                static bool logged16;
-                if (!logged16) {
-                    logged16 = true;
-                    DD2D9_LOG("presenter: 16-bit frames converted on the GPU");
-                }
-            }
-        }
-    }
+    if (f.gpuFrame && f.snap.buf) handled = DrawnSource(gpu, d, f);
+    if (!f.gpuFrame && f.snap.buf) handled = GpuConvertedSource(d, f);
     if (f.snap.buf) {
-        // (A GPU frame whose render target went meanwhile, or a GPU conversion fallback: converted now.)
-        if (f.gpuFrame || f.wantGpuPal8 || f.wantGpu16) {
-            if (f.gammaChanged || shownKind_ != PresentKind::kStaging32) f.area = f.src;
-            const double t0 = Seconds();
-            uint32_t* const at = frame_.data() + size_t(f.area.top - f.src.top) * f.sw + (f.area.left - f.src.left);
-            Convert(f.snap, f.area, at, int(f.sw * 4));
-            f.convertTime = Seconds() - t0;
-        }
-        if (EnsureStaging(d, f.sw, f.sh)) {
-            f.source = f.keySrc = staging_;
-            RECT dst = {f.area.left - f.src.left, f.area.top - f.src.top, f.area.right - f.src.left, f.area.bottom - f.src.top};
-            D3DLOCKED_RECT lr;
-            if (!IsRectEmpty(&dst) && SUCCEEDED(staging_->LockRect(&lr, &dst, 0))) {
-                const size_t rowBytes = size_t(dst.right - dst.left) * 4;
-                for (LONG y = dst.top; y < dst.bottom; y++)
-                    memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y - dst.top) * lr.Pitch,
-                           frame_.data() + size_t(y) * f.sw + dst.left, rowBytes);
-                staging_->UnlockRect();
-                shownKind_ = PresentKind::kStaging32;
-            } else if (!IsRectEmpty(&dst)) {
-                stagingStale_ = true;  // convert everything next time
-                shownKind_ = PresentKind::kNone;
-            }
-        } else {
-            f.source = f.keySrc = nullptr;
-            stagingStale_ = true;
-            shownKind_ = PresentKind::kNone;
-        }
-        f.snap.buf->Release();
+        StagingSource(d, f);
     } else if (!handled && !f.gpuFrame) {
-        IDirect3DSurface9* const cur16 = staging16_[st16Cur_];
-        if (shownKind_ == PresentKind::kPal8 && convOut_) {
-            f.source = f.keySrc = convOut_;
-        } else if (shownKind_ == PresentKind::kNative16 && cur16) {
-            f.source = f.keySrc = cur16;
-            f.keyGammaOn = false;
-            GammaOnSource(d, f);
-        } else if (staging_) {
-            f.source = f.keySrc = staging_;
-        } else {
-            f.source = f.keySrc = nullptr;
-        }
+        ShownSource(d, f);
     }
 }
 

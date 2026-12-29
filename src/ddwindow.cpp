@@ -213,6 +213,109 @@ void DDraw::MinimizeGameWindow() {
     }
 }
 
+// OnActivate, the focus lost (g_displayLock held).
+void DDraw::FocusLost(DWORD thread) {
+    // Before SetDisplayMode, the window covers the screen at the desktop mode (see ApplyWindow).
+    const int display = DisplayKind();
+    backgrounded_ = true;  // see SetCooperativeLevel: leaving exclusive mode now loses the surfaces
+    ConfineCursor(false);
+    // Window mode is an ordinary window; switch and borderless cover the screen.
+    const bool cover = display != kDisplayWindow && !suspended_;
+    // DDSCL_NOWINDOWCHANGES: the mode goes back, the window is left alone (as ddraw.dll:
+    // neither minimized nor made non-topmost; spec: re/spec/window-procedure.md), unless
+    // borderless covered it anyway (WindowChanges).
+    const bool windowChanges = WindowChanges();
+    const bool minimize = windowChanges && MinimizeOnFocusLoss();  // (minimize=: see MinimizeGameWindow)
+    if (cover) {
+        // Why the window is left as it is, if it is (logged).
+        const char* kept = !windowChanges ? "DDSCL_NOWINDOWCHANGES"
+                           : g_config.minimize == kMinimizeOff ? "minimize=off"
+                           : !minimize ? "minimize=auto, under "
+                           : IsWindowVisible(hwnd_) ? nullptr : "hidden";
+        if (!kept)
+            DD2D9_LOG("focus lost: %s", switched_ ? "restoring the desktop display mode" : "minimizing");
+        else
+            DD2D9_LOG("focus lost: %snot minimizing (%s%s)", switched_ ? "restoring the desktop display mode, " : "", kept,
+                      windowChanges && g_config.minimize == kMinimizeAuto && !minimize ? g_tilingWm : "");
+        // As ddraw.dll, first: the primary's flip chain back to the GDI surface (measured on
+        // XP: afterwards GetGDISurface is the front buffer).
+        FlipToGDISurface(true);
+        suspended_ = true;      // the presenter must not create a new device from here on
+        GameImageChanged();
+        if (windowChanges) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    // From here on the surfaces are lost and can't be restored; back in front they can (see
+    // UpdateLostSurfaces). Window mode stays an ordinary, visible window: the game keeps running.
+    if (display != kDisplayWindow) {
+        InterlockedExchange(&deviceState_, kDevLost);
+        focusLossOnly_ = true;  // unless a mode change comes on top (InvalidateSurfaces)
+    }
+    // Minimizing takes the keyboard focus away (WM_KILLFOCUS): the game sees it lost. As
+    // ddraw.dll, the popup of the game's that was active is noted first: back in front, it
+    // gets the focus again.
+    // Unlike ddraw.dll, before the desktop's mode is back, which can take a quarter of a second
+    // and more: a game that takes the foreground back while its window isn't minimized (Need for
+    // Speed III) did so meanwhile, and Alt+Tab led straight back into it.
+    if (cover && minimize && IsWindowVisible(hwnd_)) {  // a hidden one stays so
+        lastPopup_ = GetLastActivePopup(hwnd_);
+        if (lastPopup_ == hwnd_) lastPopup_ = nullptr;
+        MinimizeGameWindow();
+    }
+    if (!cover) return;
+    if (switched_) {
+        ChangeDisplay(nullptr, 0);
+        switched_ = false;
+        UpdateRefreshRate();
+    }
+    ExclusiveSettings(false);
+    UpdateDeviceWindow();  // hidden
+    LogFocusThief(thread, GetForegroundWindow());
+}
+
+// OnActivate, the focus back after a loss that undid the display setup (g_displayLock held).
+void DDraw::SetUpAgain() {
+    DD2D9_LOG("focus regained: setting up %lux%lu again", modeW_, modeH_);
+    ExclusiveSettings(true);  // as ddraw.dll, first
+    // The game's screen from here on, for what it asks while its window comes back (see
+    // ImageOnScreen): Heroes of the Three Kingdoms 3, handling its restore, read the
+    // monitor's size and blitted its movie centred in a 1920x1080 screen.
+    restoring_ = true;
+    GameImageChanged();
+    if (WindowChanges()) {
+        // (Shown as ddraw.dll shows it, without activating it: the activation is under way.
+        // Activated while minimized, the game isn't told until its window is restored, see
+        // HookProc: here only when its owner was minimized, or from RunWindowWork.)
+        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+        // Its owner, minimized on focus loss (MinimizeGameWindow), back too, and the
+        // window with it; restored from its taskbar button, the owner passes the focus on
+        // to the window, as clicking the window would.
+        const HWND owner = GetAncestor(hwnd_, GA_ROOTOWNER);
+        if (owner && owner != hwnd_) {
+            if (IsIconic(owner)) ShowWindow(owner, SW_SHOWNOACTIVATE);
+            if (hiddenWithOwner_ && !IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_SHOWNA);
+            if (GetForegroundWindow() == owner) SetForegroundWindow(hwnd_);
+        }
+        hiddenWithOwner_ = false;
+        // Its own style back, given a taskbar button in the background (MinimizeGameWindow;
+        // the button stays until it is next hidden).
+        if (taskbarExChanged_) {
+            const LONG bits = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_APPWINDOW;
+            SetWindowLongW(hwnd_, GWL_EXSTYLE, (GetWindowLongW(hwnd_, GWL_EXSTYLE) & ~bits) | taskbarEx_);
+            taskbarExChanged_ = false;
+        }
+    }
+    ApplyWindow();
+    // Only now: until the mode is switched back the presenter must not create
+    // a device (it would make a windowed one, then replace it right away).
+    suspended_ = false;
+    restoring_ = false;
+    // Painted by the game again: what dd2d9 answered for it while away (see HookProc).
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    UpdateDeviceWindow();
+    GameImageChanged();
+    MarkDirty();
+}
+
 // Called with g_displayLock held.
 void DDraw::OnActivate(bool active, DWORD thread) {
     if (!Exclusive() || !alive) return;
@@ -223,106 +326,13 @@ void DDraw::OnActivate(bool active, DWORD thread) {
         DeferActivation(hwnd_, thread);
         return;
     }
-    // Before SetDisplayMode, the window covers the screen at the desktop mode (see ApplyWindow).
-    const int display = DisplayKind();
     if (!active) {
-        backgrounded_ = true;  // see SetCooperativeLevel: leaving exclusive mode now loses the surfaces
-        ConfineCursor(false);
-        // Window mode is an ordinary window; switch and borderless cover the screen.
-        const bool cover = display != kDisplayWindow && !suspended_;
-        // DDSCL_NOWINDOWCHANGES: the mode goes back, the window is left alone (as ddraw.dll:
-        // neither minimized nor made non-topmost; spec: re/spec/window-procedure.md), unless
-        // borderless covered it anyway (WindowChanges).
-        const bool windowChanges = WindowChanges();
-        const bool minimize = windowChanges && MinimizeOnFocusLoss();  // (minimize=: see MinimizeGameWindow)
-        if (cover) {
-            // Why the window is left as it is, if it is (logged).
-            const char* kept = !windowChanges ? "DDSCL_NOWINDOWCHANGES"
-                               : g_config.minimize == kMinimizeOff ? "minimize=off"
-                               : !minimize ? "minimize=auto, under "
-                               : IsWindowVisible(hwnd_) ? nullptr : "hidden";
-            if (!kept)
-                DD2D9_LOG("focus lost: %s", switched_ ? "restoring the desktop display mode" : "minimizing");
-            else
-                DD2D9_LOG("focus lost: %snot minimizing (%s%s)", switched_ ? "restoring the desktop display mode, " : "", kept,
-                          windowChanges && g_config.minimize == kMinimizeAuto && !minimize ? g_tilingWm : "");
-            // As ddraw.dll, first: the primary's flip chain back to the GDI surface (measured on
-            // XP: afterwards GetGDISurface is the front buffer).
-            FlipToGDISurface(true);
-            suspended_ = true;      // the presenter must not create a new device from here on
-            GameImageChanged();
-            if (windowChanges) SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        // From here on the surfaces are lost and can't be restored; back in front they can (see
-        // UpdateLostSurfaces). Window mode stays an ordinary, visible window: the game keeps running.
-        if (display != kDisplayWindow) {
-            InterlockedExchange(&deviceState_, kDevLost);
-            focusLossOnly_ = true;  // unless a mode change comes on top (InvalidateSurfaces)
-        }
-        // Minimizing takes the keyboard focus away (WM_KILLFOCUS): the game sees it lost. As
-        // ddraw.dll, the popup of the game's that was active is noted first: back in front, it
-        // gets the focus again.
-        // Unlike ddraw.dll, before the desktop's mode is back, which can take a quarter of a second
-        // and more: a game that takes the foreground back while its window isn't minimized (Need for
-        // Speed III) did so meanwhile, and Alt+Tab led straight back into it.
-        if (cover && minimize && IsWindowVisible(hwnd_)) {  // a hidden one stays so
-            lastPopup_ = GetLastActivePopup(hwnd_);
-            if (lastPopup_ == hwnd_) lastPopup_ = nullptr;
-            MinimizeGameWindow();
-        }
-        if (!cover) return;
-        if (switched_) {
-            ChangeDisplay(nullptr, 0);
-            switched_ = false;
-            UpdateRefreshRate();
-        }
-        ExclusiveSettings(false);
-        UpdateDeviceWindow();  // hidden
-        LogFocusThief(thread, GetForegroundWindow());
+        FocusLost(thread);
         return;
     }
     InterlockedCompareExchange(&deviceState_, kDevNotRestored, kDevLost);
     if (suspended_) {
-        DD2D9_LOG("focus regained: setting up %lux%lu again", modeW_, modeH_);
-        ExclusiveSettings(true);  // as ddraw.dll, first
-        // The game's screen from here on, for what it asks while its window comes back (see
-        // ImageOnScreen): Heroes of the Three Kingdoms 3, handling its restore, read the
-        // monitor's size and blitted its movie centred in a 1920x1080 screen.
-        restoring_ = true;
-        GameImageChanged();
-        if (WindowChanges()) {
-            // (Shown as ddraw.dll shows it, without activating it: the activation is under way.
-            // Activated while minimized, the game isn't told until its window is restored, see
-            // HookProc: here only when its owner was minimized, or from RunWindowWork.)
-            if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
-            // Its owner, minimized on focus loss (MinimizeGameWindow), back too, and the
-            // window with it; restored from its taskbar button, the owner passes the focus on
-            // to the window, as clicking the window would.
-            const HWND owner = GetAncestor(hwnd_, GA_ROOTOWNER);
-            if (owner && owner != hwnd_) {
-                if (IsIconic(owner)) ShowWindow(owner, SW_SHOWNOACTIVATE);
-                if (hiddenWithOwner_ && !IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_SHOWNA);
-                if (GetForegroundWindow() == owner) SetForegroundWindow(hwnd_);
-            }
-            hiddenWithOwner_ = false;
-            // Its own style back, given a taskbar button in the background (MinimizeGameWindow;
-            // the button stays until it is next hidden).
-            if (taskbarExChanged_) {
-                const LONG bits = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_APPWINDOW;
-                SetWindowLongW(hwnd_, GWL_EXSTYLE, (GetWindowLongW(hwnd_, GWL_EXSTYLE) & ~bits) | taskbarEx_);
-                taskbarExChanged_ = false;
-            }
-        }
-        ApplyWindow();
-        // Only now: until the mode is switched back the presenter must not create
-        // a device (it would make a windowed one, then replace it right away).
-        suspended_ = false;
-        restoring_ = false;
-        // Painted by the game again: what dd2d9 answered for it while away (see HookProc).
-        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
-        UpdateDeviceWindow();
-        GameImageChanged();
-        MarkDirty();
+        SetUpAgain();
     } else {
         OnWindowActivate(true);
     }
@@ -732,6 +742,61 @@ bool DDraw::CoverSize(HWND h, SIZE* out) const {
     return true;
 }
 
+// ApplyWindow, window mode: the client area the mode's size, centred in the work area `wa`.
+void DDraw::CenterWindow(LONG style, LONG exStyle, const RECT& wa) {
+    Uncover();
+    // The display's scaling (dpiaware=on; 96 DPI is 100%), as far as the work area takes
+    // the window whole: 640x480 at 150% a 960x720 client area, its image scaled with it.
+    const UINT dpi = WindowDpi(hwnd_);
+    const bool menu = GetMenu(hwnd_) != nullptr;
+    RECT frame = {0, 0, 0, 0};
+    AdjustWindowRectForDpi(&frame, DWORD(style), menu, DWORD(exStyle), dpi);
+    double scale = dpi / 96.0;
+    // (aspect=: the mode's size made that shape, the side it falls short on longer.)
+    double baseW = modeW_, baseH = modeH_;
+    if (AspectDiffers(modeW_, modeH_)) {
+        const double shape = double(g_config.aspectW) / g_config.aspectH;
+        if (baseH * shape > baseW) baseW = baseH * shape;
+        else baseH = baseW / shape;
+    }
+    if (scale > 1.0) {
+        const double fitW = double(wa.right - wa.left - (frame.right - frame.left)) / baseW;
+        const double fitH = double(wa.bottom - wa.top - (frame.bottom - frame.top)) / baseH;
+        scale = std::max(1.0, std::min(scale, std::min(fitW, fitH)));
+    }
+    RECT r = {0, 0, LONG(baseW * scale + 0.5), LONG(baseH * scale + 0.5)};
+    AdjustWindowRectForDpi(&r, DWORD(style), menu, DWORD(exStyle), dpi);
+    if (scale != 1.0)
+        DD2D9_LOG("window mode at %u DPI: the client area %ldx%ld (%d%%)", dpi, LONG(baseW * scale + 0.5),
+                  LONG(baseH * scale + 0.5), int(scale * 100 + 0.5));
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int x = std::max<int>(wa.left, wa.left + ((wa.right - wa.left) - w) / 2);
+    int y = std::max<int>(wa.top, wa.top + ((wa.bottom - wa.top) - h) / 2);
+    SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
+}
+
+// ApplyWindow, the other modes: the window covers the monitor.
+void DDraw::CoverScreen() {
+    // As ddraw.dll: if it's in front, shown (without activating it) and topmost; one
+    // behind another window keeps its place, and stays hidden if it is, until it gets
+    // there (see OnActivate).
+    const HWND fg = GetForegroundWindow();
+    const bool front = fg == hwnd_ || !fg || fg == GetDesktopWindow();  // not behind another window
+    CoverMonitor(front ? HWND_TOPMOST : nullptr,
+                 SWP_NOACTIVATE | (front ? SWP_SHOWWINDOW : SWP_NOZORDER));
+    if (front) ConfineCursor(true);
+    // The mode's size, as the window sized to it would have told the game (see g_toldSize).
+    if (modeSet_ && g_toldSize != LONG(MAKELPARAM(modeW_, modeH_)) && !IsIconic(hwnd_)) {
+        DD2D9_LOG("the game's window is told its mode's size, %lux%lu (WM_SIZE)", modeW_, modeH_);
+        // (Sent from the window's own thread, as SetWindowPos would; posted from another,
+        // which may be waiting for a lock held here.)
+        if (GetWindowThreadProcessId(hwnd_, nullptr) == GetCurrentThreadId())
+            SendMessageW(hwnd_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(modeW_, modeH_));
+        else
+            PostMessageW(hwnd_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(modeW_, modeH_));
+    }
+}
+
 // Exclusive mode: set the display up the way the configuration asks.
 //   switch:     change the real display mode and cover the screen (original DirectDraw behaviour);
 //               falls back to borderless if the monitor refuses the mode
@@ -787,57 +852,8 @@ void DDraw::ApplyWindow() {
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(GameMonitor(hwnd_), &mi);
-    if (display == kDisplayWindow) {
-        Uncover();
-        // The display's scaling (dpiaware=on; 96 DPI is 100%), as far as the work area takes
-        // the window whole: 640x480 at 150% a 960x720 client area, its image scaled with it.
-        const UINT dpi = WindowDpi(hwnd_);
-        const bool menu = GetMenu(hwnd_) != nullptr;
-        const RECT& wa = mi.rcWork;
-        RECT frame = {0, 0, 0, 0};
-        AdjustWindowRectForDpi(&frame, DWORD(style), menu, DWORD(exStyle), dpi);
-        double scale = dpi / 96.0;
-        // (aspect=: the mode's size made that shape, the side it falls short on longer.)
-        double baseW = modeW_, baseH = modeH_;
-        if (AspectDiffers(modeW_, modeH_)) {
-            const double shape = double(g_config.aspectW) / g_config.aspectH;
-            if (baseH * shape > baseW) baseW = baseH * shape;
-            else baseH = baseW / shape;
-        }
-        if (scale > 1.0) {
-            const double fitW = double(wa.right - wa.left - (frame.right - frame.left)) / baseW;
-            const double fitH = double(wa.bottom - wa.top - (frame.bottom - frame.top)) / baseH;
-            scale = std::max(1.0, std::min(scale, std::min(fitW, fitH)));
-        }
-        RECT r = {0, 0, LONG(baseW * scale + 0.5), LONG(baseH * scale + 0.5)};
-        AdjustWindowRectForDpi(&r, DWORD(style), menu, DWORD(exStyle), dpi);
-        if (scale != 1.0)
-            DD2D9_LOG("window mode at %u DPI: the client area %ldx%ld (%d%%)", dpi, LONG(baseW * scale + 0.5),
-                      LONG(baseH * scale + 0.5), int(scale * 100 + 0.5));
-        int w = r.right - r.left, h = r.bottom - r.top;
-        int x = std::max<int>(wa.left, wa.left + ((wa.right - wa.left) - w) / 2);
-        int y = std::max<int>(wa.top, wa.top + ((wa.bottom - wa.top) - h) / 2);
-        SetWindowPos(hwnd_, nullptr, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW);
-    } else {
-        // As ddraw.dll: if it's in front, shown (without activating it) and topmost; one
-        // behind another window keeps its place, and stays hidden if it is, until it gets
-        // there (see OnActivate).
-        const HWND fg = GetForegroundWindow();
-        const bool front = fg == hwnd_ || !fg || fg == GetDesktopWindow();  // not behind another window
-        CoverMonitor(front ? HWND_TOPMOST : nullptr,
-                     SWP_NOACTIVATE | (front ? SWP_SHOWWINDOW : SWP_NOZORDER));
-        if (front) ConfineCursor(true);
-        // The mode's size, as the window sized to it would have told the game (see g_toldSize).
-        if (modeSet_ && g_toldSize != LONG(MAKELPARAM(modeW_, modeH_)) && !IsIconic(hwnd_)) {
-            DD2D9_LOG("the game's window is told its mode's size, %lux%lu (WM_SIZE)", modeW_, modeH_);
-            // (Sent from the window's own thread, as SetWindowPos would; posted from another,
-            // which may be waiting for a lock held here.)
-            if (GetWindowThreadProcessId(hwnd_, nullptr) == GetCurrentThreadId())
-                SendMessageW(hwnd_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(modeW_, modeH_));
-            else
-                PostMessageW(hwnd_, WM_SIZE, SIZE_RESTORED, MAKELPARAM(modeW_, modeH_));
-        }
-    }
+    if (display == kDisplayWindow) CenterWindow(style, exStyle, mi.rcWork);
+    else CoverScreen();
     applying_ = false;
     static const char* kNames[] = {"display mode switched", "centered window", "borderless window"};
     if (modeSet_) DD2D9_LOG("%lux%lu: %s", modeW_, modeH_, kNames[display]);

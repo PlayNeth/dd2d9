@@ -395,45 +395,94 @@ void KnowAgain(const std::map<MCIDEVICEID, CmdDevice>& closed, MCIERROR e) {
               unsigned(closed.size()), closed.size() == 1 ? "" : "s");
 }
 
+// MCI_OPEN: a device opened in a child window of the game's is known from then on.
+MCIERROR OpenDevice(SendCommandFn real, MCIDEVICEID id, DWORD_PTR flags, DWORD_PTR parms) {
+    const MCIERROR e = real(id, MCI_OPEN, flags, parms);
+    // (The A and W structures have the same layout: the strings aren't read.)
+    const auto* o = reinterpret_cast<const MCI_DGV_OPEN_PARMSA*>(parms);
+    if (e == 0 && o && (flags & MCI_DGV_OPEN_PARENT) && o->hWndParent && (flags & MCI_DGV_OPEN_WS) &&
+        (o->dwStyle & WS_CHILD)) {
+        const HWND own = DeviceWindow(o->wDeviceID);  // (not under g_videoLock: an MCI call)
+        EnterCriticalSection(&g_videoLock);
+        if (!g_cmdDevices) g_cmdDevices = new std::map<MCIDEVICEID, CmdDevice>;
+        (*g_cmdDevices)[o->wDeviceID] = CmdDevice{o->hWndParent, true, o->hWndParent, false, false, own};
+        RecountAll();
+        LeaveCriticalSection(&g_videoLock);
+        DD2D9_LOG("video device %u: opened in a child window of %p", o->wDeviceID, static_cast<void*>(o->hWndParent));
+    }
+    return e;
+}
+
+// MCI_CLOSE. Forgotten before it closes, and known again if the close fails: the device goes on
+// playing then. Harukaze closes its CD player, whose ID its intro movie then gets, and
+// a second thread of its closes that ID once more as the movie starts: Windows
+// refuses (a device answers only the thread that opened it), but dd2d9 had forgotten
+// the movie, and the screen's refresh blanked it four times a second.
+MCIERROR CloseDevice(SendCommandFn real, MCIDEVICEID id, DWORD_PTR flags, DWORD_PTR parms) {
+    std::map<MCIDEVICEID, CmdDevice> closed;
+    EnterCriticalSection(&g_videoLock);
+    if (g_cmdDevices) {
+        if (id == MCI_ALL_DEVICE_ID) closed.swap(*g_cmdDevices);
+        else if (auto it = g_cmdDevices->find(id); it != g_cmdDevices->end()) {
+            closed.insert(*it);
+            g_cmdDevices->erase(it);
+        }
+        RecountAll();
+    }
+    LeaveCriticalSection(&g_videoLock);
+    const MCIERROR e = real(id, MCI_CLOSE, flags, parms);
+    if (e != 0 && !closed.empty()) KnowAgain(closed, e);
+    return e;
+}
+
+// MCI_PUT on device d (a copy of what is known of it): `put` the call's rectangle in real
+// coordinates, `window` where to put the child window first. False: not translated.
+bool PutToReal(MCIDEVICEID id, DWORD_PTR flags, DWORD_PTR parms, CmdDevice& d, MCI_DGV_PUT_PARMS& put,
+               long (&window)[4]) {
+    bool translated = false;
+    // (The rectangle is read only when the game says it gave one: MCI_DGV_RECT.)
+    if (flags & MCI_DGV_RECT) put = *reinterpret_cast<const MCI_DGV_PUT_PARMS*>(parms);
+    // (One call may place both the window and the picture, the same rectangle for both.)
+    const RECT given = put.rc;
+    bool setWindow = false, setPlaced = false;  // what this call decided, to write back alone
+    if ((flags & MCI_DGV_PUT_WINDOW) && d.child && (flags & MCI_DGV_RECT)) {
+        // The game placing the player's window inside its own: as an MCIWnd window is.
+        long r[4] = {given.left, given.top, given.right, given.bottom};
+        if (InWindowToReal(d.window, r)) {
+            put.rc = RECT{r[0], r[1], r[2], r[3]};
+            d.gameWindow = translated = setWindow = true;
+        }
+    }
+    if ((flags & MCI_DGV_PUT_DESTINATION) && !((flags & MCI_DGV_PUT_WINDOW) && translated)) {
+        d.placed = (flags & MCI_DGV_RECT) != 0;
+        setPlaced = true;
+        if (d.placed) {
+            const long g[4] = {given.left, given.top, given.right, given.bottom};
+            long r[4] = {g[0], g[1], g[2], g[3]};
+            if (PictureToReal(d, r, window)) {
+                put.rc = RECT{r[0], r[1], r[2], r[3]};
+                translated = true;
+                DD2D9_LOG("video device %u: destination %ld,%ld %ldx%ld in the game's coordinates, %ld,%ld %ldx%ld %s", id,
+                          g[0], g[1], g[2], g[3], r[0], r[1], r[2], r[3],
+                          d.child ? "in its window" : "on the screen");
+            }
+        }
+    }
+    // (Only those: the game may have moved the player's window on another thread meanwhile,
+    // DeviceWindowToReal setting gameWindow.)
+    EnterCriticalSection(&g_videoLock);
+    if (auto it = g_cmdDevices->find(id); it != g_cmdDevices->end()) {
+        if (setWindow) it->second.gameWindow = true;
+        if (setPlaced) it->second.placed = d.placed;
+    }
+    LeaveCriticalSection(&g_videoLock);
+    return translated;
+}
+
 MCIERROR SendCommand(SendCommandFn real, MCIDEVICEID id, UINT msg, DWORD_PTR flags, DWORD_PTR parms) {
     InitOnce();
-    if (msg == MCI_OPEN) {
-        const MCIERROR e = real(id, msg, flags, parms);
-        // (The A and W structures have the same layout: the strings aren't read.)
-        const auto* o = reinterpret_cast<const MCI_DGV_OPEN_PARMSA*>(parms);
-        if (e == 0 && o && (flags & MCI_DGV_OPEN_PARENT) && o->hWndParent && (flags & MCI_DGV_OPEN_WS) &&
-            (o->dwStyle & WS_CHILD)) {
-            const HWND own = DeviceWindow(o->wDeviceID);  // (not under g_videoLock: an MCI call)
-            EnterCriticalSection(&g_videoLock);
-            if (!g_cmdDevices) g_cmdDevices = new std::map<MCIDEVICEID, CmdDevice>;
-            (*g_cmdDevices)[o->wDeviceID] = CmdDevice{o->hWndParent, true, o->hWndParent, false, false, own};
-            RecountAll();
-            LeaveCriticalSection(&g_videoLock);
-            DD2D9_LOG("video device %u: opened in a child window of %p", o->wDeviceID, static_cast<void*>(o->hWndParent));
-        }
-        return e;
-    }
-    if (msg == MCI_CLOSE) {
-        // Forgotten before it closes, and known again if the close fails: the device goes on
-        // playing then. Harukaze closes its CD player, whose ID its intro movie then gets, and
-        // a second thread of its closes that ID once more as the movie starts: Windows
-        // refuses (a device answers only the thread that opened it), but dd2d9 had forgotten
-        // the movie, and the screen's refresh blanked it four times a second.
-        std::map<MCIDEVICEID, CmdDevice> closed;
-        EnterCriticalSection(&g_videoLock);
-        if (g_cmdDevices) {
-            if (id == MCI_ALL_DEVICE_ID) closed.swap(*g_cmdDevices);
-            else if (auto it = g_cmdDevices->find(id); it != g_cmdDevices->end()) {
-                closed.insert(*it);
-                g_cmdDevices->erase(it);
-            }
-            RecountAll();
-        }
-        LeaveCriticalSection(&g_videoLock);
-        const MCIERROR e = real(id, msg, flags, parms);
-        if (e != 0 && !closed.empty()) KnowAgain(closed, e);
-        return e;
-    }
+    if (msg == MCI_OPEN) return OpenDevice(real, id, flags, parms);
+    if (msg == MCI_CLOSE) return CloseDevice(real, id, flags, parms);
     EnterCriticalSection(&g_videoLock);
     if (!g_cmdDevices) g_cmdDevices = new std::map<MCIDEVICEID, CmdDevice>;
     auto& devs = *g_cmdDevices;
@@ -457,45 +506,7 @@ MCIERROR SendCommand(SendCommandFn real, MCIDEVICEID id, UINT msg, DWORD_PTR fla
         natural = !dev.placed;
     }
     LeaveCriticalSection(&g_videoLock);
-    if (isPut) {
-        CmdDevice& d = dev;
-        // (The rectangle is read only when the game says it gave one: MCI_DGV_RECT.)
-        if (flags & MCI_DGV_RECT) put = *reinterpret_cast<const MCI_DGV_PUT_PARMS*>(parms);
-        // (One call may place both the window and the picture, the same rectangle for both.)
-        const RECT given = put.rc;
-        bool setWindow = false, setPlaced = false;  // what this call decided, to write back alone
-        if ((flags & MCI_DGV_PUT_WINDOW) && d.child && (flags & MCI_DGV_RECT)) {
-            // The game placing the player's window inside its own: as an MCIWnd window is.
-            long r[4] = {given.left, given.top, given.right, given.bottom};
-            if (InWindowToReal(d.window, r)) {
-                put.rc = RECT{r[0], r[1], r[2], r[3]};
-                d.gameWindow = translated = setWindow = true;
-            }
-        }
-        if ((flags & MCI_DGV_PUT_DESTINATION) && !((flags & MCI_DGV_PUT_WINDOW) && translated)) {
-            d.placed = (flags & MCI_DGV_RECT) != 0;
-            setPlaced = true;
-            if (d.placed) {
-                const long g[4] = {given.left, given.top, given.right, given.bottom};
-                long r[4] = {g[0], g[1], g[2], g[3]};
-                if (PictureToReal(d, r, window)) {
-                    put.rc = RECT{r[0], r[1], r[2], r[3]};
-                    translated = true;
-                    DD2D9_LOG("video device %u: destination %ld,%ld %ldx%ld in the game's coordinates, %ld,%ld %ldx%ld %s", id,
-                              g[0], g[1], g[2], g[3], r[0], r[1], r[2], r[3],
-                              d.child ? "in its window" : "on the screen");
-                }
-            }
-        }
-        // (Only those: the game may have moved the player's window on another thread meanwhile,
-        // DeviceWindowToReal setting gameWindow.)
-        EnterCriticalSection(&g_videoLock);
-        if (auto it = g_cmdDevices->find(id); it != g_cmdDevices->end()) {
-            if (setWindow) it->second.gameWindow = true;
-            if (setPlaced) it->second.placed = d.placed;
-        }
-        LeaveCriticalSection(&g_videoLock);
-    }
+    if (isPut) translated = PutToReal(id, flags, parms, dev, put, window);
     PutChildWindow(id, window);
     if (natural) PlaceNaturalCmd(id, dev);
     if (translated) return real(id, msg, flags, reinterpret_cast<DWORD_PTR>(&put));
@@ -525,7 +536,7 @@ MCIDEVICEID DeviceId(const std::string& alias) {
 // the window ("status ... window handle") and centres it with MoveWindow in its 640x480:
 // the movie played at its size in the corner of the screen. Played without a destination,
 // it gets its natural size, scaled, as through the command interface; closed, forgotten
-// (before it closes, and known again if the close fails: see MCI_CLOSE in SendCommand).
+// (before it closes, and known again if the close fails: see CloseDevice).
 struct StringClose {
     std::map<std::string, Device> byAlias;
     std::map<MCIDEVICEID, CmdDevice> byId;

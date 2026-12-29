@@ -95,10 +95,9 @@ static const char* TilingWmBySocket() {
 
 // ---------------------------------------------------------------- config parsing
 
-static void Apply(const std::string& key, const std::string& rawVal, const std::wstring& where) {
-    const std::string v = Lower(rawVal);
-    bool ok = true;
-    // On or off.
+// The settings that are on or off. False: not one of them.
+static bool ApplyOnOff(const std::string& key, const std::string& v, const std::string& rawVal,
+                       const std::wstring& where) {
     static const struct { const char* key; bool* field; } kBools[] = {
         {"d3d9ex", &g_config.d3d9Ex},
         {"antialias2d", &g_config.aa2d},
@@ -135,8 +134,110 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         int on;
         if (ParseBool(v, &on)) *b.field = on != 0;
         else SettingIgnored(where, key, rawVal);
-        return;
+        return true;
     }
+    return false;
+}
+
+// aspect=: game (square pixels), or a shape as 4:3 (or 4/3), from 1:4 to 4:1.
+static bool ApplyAspect(const std::string& v) {
+    bool ok = true;
+    if (int off; v == "game" || v == "auto" || (ParseBool(v, &off) && !off)) {
+        g_config.aspectW = g_config.aspectH = 0;
+    } else {
+        char* end = nullptr;
+        const long w = strtol(v.c_str(), &end, 10);
+        long h = 0;
+        if (end != v.c_str() && (*end == ':' || *end == '/')) {
+            const char* const hs = end + 1;
+            h = strtol(hs, &end, 10);
+            if (end == hs || *end) h = 0;
+        }
+        if (w < 1 || h < 1 || w > 10000 || h > 10000 || w > 4 * h || h > 4 * w) ok = false;
+        else g_config.aspectW = int(w), g_config.aspectH = int(h);
+    }
+    return ok;
+}
+
+// resolution=, scale=: game, desktop, a factor (2, 2x) or a size to reach (1920x1080).
+static bool ApplyResolution(const std::string& key, const std::string& v) {
+    bool ok = true;
+    char* end = nullptr;
+    const long n = strtol(v.c_str(), &end, 10);
+    if (int off; v == "game" || (key == "resolution" && ParseBool(v, &off) && !off)) {
+        g_config.scale = 1;
+    } else if (v == "desktop") {
+        g_config.scale = -1, g_config.scaleW = g_config.scaleH = 0;
+    } else if (end == v.c_str()) {
+        ok = false;
+    } else if (!*end || !strcmp(end, "x")) {
+        if (n >= 1 && n <= kMaxScale) g_config.scale = int(n);
+        else ok = false;
+    } else {
+        const char* const hs = end + 1;
+        const long h = *end == 'x' || *end == '*' ? strtol(hs, &end, 10) : 0;
+        if (h < 1 || *end || n < 1 || n > 16384 || h > 16384) ok = false;
+        else g_config.scale = -1, g_config.scaleW = int(n), g_config.scaleH = int(h);
+    }
+    return ok;
+}
+
+// Whole numbers; ram, cpu and cpus take 0 or off for the real values. Capped below
+// 2 GB: values from 2048 MB up overflow the signed arithmetic of games of the era.
+static bool ApplyNumber(const std::string& key, const std::string& v) {
+    bool ok = true;
+    static const struct { const char* key; int* field; int lo, hi; } kNums[] = {
+        {"ram", &g_config.ramMB, 0, 2047},
+        {"vram", &g_config.vramMB, 1, 2047},
+        {"cpu", &g_config.cpuMHz, 0, 100000},
+        {"cpus", &g_config.cpus, 0, 64},
+    };
+    for (const auto& n : kNums) {
+        if (key != n.key) continue;
+        char* end = nullptr;
+        const long x = v == "off" || v == "real" ? 0 : strtol(v.c_str(), &end, 10);
+        if (end && (end == v.c_str() || *end)) ok = false;
+        else if (x < n.lo || x > n.hi) ok = false;
+        else *n.field = int(x);
+    }
+    return ok;
+}
+
+// modes=: all, classic, or sizes as 640x480,800x600 (commas or spaces between; at most 24).
+static bool ApplyModes(const std::string& v) {
+    bool ok = true;
+    if (v == "all" || v == "auto") g_config.modes = 0;
+    else if (v == "classic") g_config.modes = 1;
+    else {
+        int n = 0, sizes[24][2];  // (the list replaced only by a whole good one)
+        const char* c = v.c_str();
+        while (ok) {
+            while (*c == ',' || *c == ' ' || *c == ';') c++;
+            if (!*c) break;
+            char* end = nullptr;
+            const long w = strtol(c, &end, 10);
+            if (end == c || (*end != 'x' && *end != '*')) ok = false;
+            const char* hs = end + 1;
+            const long h = ok ? strtol(hs, &end, 10) : 0;
+            if (ok && (end == hs || w < 1 || h < 1 || w > 16384 || h > 16384 || n == 24)) ok = false;
+            if (!ok) break;
+            sizes[n][0] = int(w), sizes[n][1] = int(h);
+            n++;
+            c = end;
+        }
+        if (ok && !n) ok = false;
+        if (ok) {
+            g_config.modes = 2, g_config.modeCount = n;
+            memcpy(g_config.modeList, sizes, sizeof(sizes[0]) * size_t(n));
+        }
+    }
+    return ok;
+}
+
+static void Apply(const std::string& key, const std::string& rawVal, const std::wstring& where) {
+    const std::string v = Lower(rawVal);
+    bool ok = true;
+    if (ApplyOnOff(key, v, rawVal, where)) return;
     if (key == "display") {
         if (v == "switch") g_config.display = kDisplaySwitch;
         else if (v == "window" || v == "windowed") g_config.display = kDisplayWindow;
@@ -148,40 +249,9 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         else if (v == "integer" || v == "2") g_config.stretch = 2;
         else ok = false;
     } else if (key == "aspect") {
-        // game (square pixels), or a shape as 4:3 (or 4/3), from 1:4 to 4:1.
-        if (int off; v == "game" || v == "auto" || (ParseBool(v, &off) && !off)) {
-            g_config.aspectW = g_config.aspectH = 0;
-        } else {
-            char* end = nullptr;
-            const long w = strtol(v.c_str(), &end, 10);
-            long h = 0;
-            if (end != v.c_str() && (*end == ':' || *end == '/')) {
-                const char* const hs = end + 1;
-                h = strtol(hs, &end, 10);
-                if (end == hs || *end) h = 0;
-            }
-            if (w < 1 || h < 1 || w > 10000 || h > 10000 || w > 4 * h || h > 4 * w) ok = false;
-            else g_config.aspectW = int(w), g_config.aspectH = int(h);
-        }
+        ok = ApplyAspect(v);
     } else if (key == "resolution" || key == "scale") {
-        // game, desktop, a factor (2, 2x) or a size to reach (1920x1080).
-        char* end = nullptr;
-        const long n = strtol(v.c_str(), &end, 10);
-        if (int off; v == "game" || (key == "resolution" && ParseBool(v, &off) && !off)) {
-            g_config.scale = 1;
-        } else if (v == "desktop") {
-            g_config.scale = -1, g_config.scaleW = g_config.scaleH = 0;
-        } else if (end == v.c_str()) {
-            ok = false;
-        } else if (!*end || !strcmp(end, "x")) {
-            if (n >= 1 && n <= kMaxScale) g_config.scale = int(n);
-            else ok = false;
-        } else {
-            const char* const hs = end + 1;
-            const long h = *end == 'x' || *end == '*' ? strtol(hs, &end, 10) : 0;
-            if (h < 1 || *end || n < 1 || n > 16384 || h > 16384) ok = false;
-            else g_config.scale = -1, g_config.scaleW = int(n), g_config.scaleH = int(h);
-        }
+        ok = ApplyResolution(key, v);
     } else if (key == "filter") {
         if (v == "point" || v == "nearest" || v == "0") g_config.filter = 0;
         else if (v == "linear" || v == "bilinear" || v == "1") g_config.filter = 1;
@@ -225,22 +295,7 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         else if (ParseBool(v, &b)) g_config.vsync = b ? kVSyncOn : kVSyncOff;
         else ok = false;
     } else if (key == "ram" || key == "vram" || key == "cpu" || key == "cpus") {
-        // Whole numbers; ram, cpu and cpus take 0 or off for the real values. Capped below
-        // 2 GB: values from 2048 MB up overflow the signed arithmetic of games of the era.
-        static const struct { const char* key; int* field; int lo, hi; } kNums[] = {
-            {"ram", &g_config.ramMB, 0, 2047},
-            {"vram", &g_config.vramMB, 1, 2047},
-            {"cpu", &g_config.cpuMHz, 0, 100000},
-            {"cpus", &g_config.cpus, 0, 64},
-        };
-        for (const auto& n : kNums) {
-            if (key != n.key) continue;
-            char* end = nullptr;
-            const long x = v == "off" || v == "real" ? 0 : strtol(v.c_str(), &end, 10);
-            if (end && (end == v.c_str() || *end)) ok = false;
-            else if (x < n.lo || x > n.hi) ok = false;
-            else *n.field = int(x);
-        }
+        ok = ApplyNumber(key, v);
     } else if (key == "inputdevices") {
         int on;
         if (v == "all") g_config.inputDevices = 0;
@@ -249,32 +304,7 @@ static void Apply(const std::string& key, const std::string& rawVal, const std::
         else if (ParseBool(v, &on) && !on) g_config.inputDevices = -1;
         else ok = false;
     } else if (key == "modes") {
-        // all, classic, or sizes as 640x480,800x600 (commas or spaces between; at most 24).
-        if (v == "all" || v == "auto") g_config.modes = 0;
-        else if (v == "classic") g_config.modes = 1;
-        else {
-            int n = 0, sizes[24][2];  // (the list replaced only by a whole good one)
-            const char* c = v.c_str();
-            while (ok) {
-                while (*c == ',' || *c == ' ' || *c == ';') c++;
-                if (!*c) break;
-                char* end = nullptr;
-                const long w = strtol(c, &end, 10);
-                if (end == c || (*end != 'x' && *end != '*')) ok = false;
-                const char* hs = end + 1;
-                const long h = ok ? strtol(hs, &end, 10) : 0;
-                if (ok && (end == hs || w < 1 || h < 1 || w > 16384 || h > 16384 || n == 24)) ok = false;
-                if (!ok) break;
-                sizes[n][0] = int(w), sizes[n][1] = int(h);
-                n++;
-                c = end;
-            }
-            if (ok && !n) ok = false;
-            if (ok) {
-                g_config.modes = 2, g_config.modeCount = n;
-                memcpy(g_config.modeList, sizes, sizeof(sizes[0]) * size_t(n));
-            }
-        }
+        ok = ApplyModes(v);
     } else if (key == "desktopbpp" || key == "desktopdepth") {
         // Games that check the desktop is 16-bit before switching to their own mode (Moto
         // Racer: GetDisplayMode before SetCooperativeLevel, "16 bit screen mode required"), or

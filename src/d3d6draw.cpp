@@ -342,8 +342,9 @@ void SubmitPVerts(Device* d, D3DPRIMITIVETYPE t, const Emitter& e, const WORD* i
     d->BindTextures9();
     d->ctx.SetFogProjection(&d->proj._11);
     const DWORD fvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | (e.ntex << D3DFVF_TEXCOUNT_SHIFT);
-    d->ctx.Draw(t, fvf, e.buf.data() + size_t(first) * e.stride, e.stride, count ? count : e.count, idx, ni, prims,
-                d->rs[7] != D3DZB_FALSE, segs, nseg);
+    d->ctx.Draw({DWORD(t), fvf, e.buf.data() + size_t(first) * e.stride, e.stride, count ? count : e.count, idx, ni, prims,
+                 d->rs[7] != D3DZB_FALSE},
+                segs, nseg);
 }
 
 }  // namespace
@@ -527,35 +528,38 @@ void CountPrims(Device* d, D3DPRIMITIVETYPE t, UINT prims, DWORD verts) {
 
 // The draws of Device2 and Device3 (B §8). Scratch that can't grow gives E_OUTOFMEMORY, as
 // XP's TL buffer (V §1), not an exception through the game's call.
-HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                           DWORD ni, DWORD flags, const WORD* vbClip, bool deref,
-                           const GpuContext::VbRef* vbRef) try {
-    const uint8_t* const origV = v;
+HRESULT Device::DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbClip, bool deref) try {
+    const auto t = D3DPRIMITIVETYPE(c.primType);
+    UINT& n = c.vertexCount;
+    const WORD*& idx = c.indices;
+    const UINT ni = c.indexCount;
     if (!ValidPrim(t)) return D3D_OK;  // 0 primitives: nothing drawn
-    const UINT prims = PrimCount(t, idx ? ni : n);
-    if (!prims || !n) return D3D_OK;
-    if (!v || (!idx && ni)) return DDERR_INVALIDPARAMS;
+    c.primCount = PrimCount(t, idx ? ni : n);
+    if (!c.primCount || !n) return D3D_OK;
+    if (!c.verts || (!idx && ni)) return DDERR_INVALIDPARAMS;
     if (n > 0x01000000 || ni > 0x01000000) return DDERR_INVALIDPARAMS;  // as Direct3D 7 (no huge allocations)
     // Fewer indices than half the vertices: only the vertices used go through the pipeline,
     // so that the clip status and extents are made of those alone (and the work is theirs).
-    if (deref && idx && ni < n / 2 && (fvf & 0x0E) != D3DFVF_XYZRHW) {
-        if (const DWORD m = Dereference(v, stride, n, idx, ni)) {
-            v = t_derefV.data();
+    if (deref && idx && ni < n / 2 && (c.fvf & 0x0E) != D3DFVF_XYZRHW) {
+        if (const DWORD m = Dereference(c.Vertex(0), c.stride, n, idx, ni)) {
+            c.Replace(t_derefV.data(), c.stride);
             n = m;
             idx = t_derefI.data();
         }
     }
     // Transformed vertices draw without a current viewport too (Wine's test_vb_discard).
-    if (cur || (fvf & 0x0E) != D3DFVF_XYZRHW) {
+    if (cur || (c.fvf & 0x0E) != D3DFVF_XYZRHW) {
         const HRESULT hr = CheckViewport();
         if (FAILED(hr)) return hr;
     }
-    CountPrims(this, t, prims, n);
+    CountPrims(this, t, c.primCount, n);
     if (!rt || rt->CantDraw(false)) {
         if (inScene) lostInScene = true;
         return D3D_OK;
     }
-    fvf &= 0xFFF;  // no texture coordinate sizes in DX6
+    c.fvf &= 0xFFF;  // no texture coordinate sizes in DX6
+    const DWORD fvf = c.fvf;
+    c.zEnabled = rs[7] != D3DZB_FALSE;
     if (!(fvf & 0x0E)) return D3D_OK;  // no position: XP draws what it reads past the vertices; nothing here
     if ((fvf & 0x0E) == D3DFVF_XYZRHW && vbClip) {
         // A processed vertex buffer drawn with clipping (B §8.4): outside vertices hold clip
@@ -568,7 +572,7 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
             const Layout in(fvf);
             if (t_pverts.size() < n) t_pverts.resize(n);
             for (DWORD i = lo; i <= hi && i < n; i++) {  // (those drawn)
-                const uint8_t* s = v + size_t(i) * stride;
+                const uint8_t* s = c.Vertex(i);
                 const float* f = reinterpret_cast<const float*>(s);
                 PVert& p = t_pverts[i];
                 p.code = vbClip[i];
@@ -606,8 +610,8 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
                 break;
             }
         ctx.SetFogProjection(&proj._11);
-        ctx.Draw(t, fvf & ~DWORD(0x001), v, stride, n, idx, ni, prims, rs[7] != D3DZB_FALSE, nullptr, 0,
-                 (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr);
+        c.fvf &= ~DWORD(0x001);
+        ctx.Draw(c);
         return D3D_OK;
     }
     const bool light = (fvf & D3DFVF_NORMAL) && !(flags & D3DDP_DONOTLIGHT) && FindMatHandle(ls.material);
@@ -616,14 +620,13 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
         Use u(this);
         if (!u.ok) return D3D_OK;
         BindTextures9();
-        if (GpuMeshDraw(this, t, fvf, v, stride, n, idx, ni, prims, light,
-                        (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr)) {
+        if (GpuMeshDraw(this, c, light)) {
             // The clip status and extents, once the game has asked for them: the positions
             // alone (every vertex, as below; colours and the rest are the shader's).
             const bool extents = !(flags & D3DDP_DONOTUPDATEEXTENTS);
             if (clipAsked && (clip || extents)) {
                 if (t_pverts.size() < n) t_pverts.resize(n);
-                TransformVerts(this, v, stride, fvf, n, clip, false, extents, t_pverts.data(), 1, 0);
+                TransformVerts(this, c.Vertex(0), c.stride, fvf, n, clip, false, extents, t_pverts.data(), 1, 0);
             }
             return D3D_OK;
         }
@@ -635,7 +638,8 @@ HRESULT Device::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT
     }
     if (t_pverts.size() < n) t_pverts.resize(n);
     const DWORD codes =
-        TransformVerts(this, v, stride, fvf, n, clip, light, !(flags & D3DDP_DONOTUPDATEEXTENTS), t_pverts.data(), lo, hi);
+        TransformVerts(this, c.Vertex(0), c.stride, fvf, n, clip, light, !(flags & D3DDP_DONOTUPDATEEXTENTS),
+                       t_pverts.data(), lo, hi);
     DrawPVerts(this, t, t_pverts.data(), n, idx, ni, clip, std::min<DWORD>((fvf >> 8) & 0xF, 8), clip && !codes);
     return D3D_OK;
 } catch (const std::bad_alloc&) {

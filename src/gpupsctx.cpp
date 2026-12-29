@@ -42,6 +42,93 @@ void GpuContext::Impl::ReleasePs() {
     psLast = nullptr;
 }
 
+// The key's stages from the texture stage states, and the coordinates' registers they read;
+// false where a stage needs the fixed pipeline.
+bool GpuContext::Impl::PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, PsKey* key,
+                                bool (&coordUsed)[8]) const {
+    DWORD s = 0;
+    for (; s < 8 && tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
+        PsKey::Stage& st = key->st[s];
+        const DWORD* t = tss[s];
+        const bool hasTex = kinds[s] != 0;
+        DWORD cop = t[D3DTSS_COLOROP], ca1 = t[D3DTSS_COLORARG1], ca2 = t[D3DTSS_COLORARG2];
+        DWORD aop = t[D3DTSS_ALPHAOP], aa1 = t[D3DTSS_ALPHAARG1], aa2 = t[D3DTSS_ALPHAARG2];
+        // An op that reads a texture the stage hasn't: SELECTARG1 CURRENT (Wine and
+        // Windows' drivers, Wine's tests).
+        if (!hasTex && ReadsTexture(cop, ca1, ca2)) cop = D3DTOP_SELECTARG1, ca1 = D3DTA_CURRENT;
+        if (!hasTex && ReadsTexture(aop, aa1, aa2)) aop = D3DTOP_SELECTARG1, aa1 = D3DTA_CURRENT;
+        if (cop > D3DTOP_DOTPRODUCT3 || aop > D3DTOP_DOTPRODUCT3) break;  // (Direct3D 8's own: the fixed pipeline)
+        st.colorOp = uint8_t(cop), st.colorArg1 = uint8_t(ca1), st.colorArg2 = uint8_t(ca2);
+        st.alphaOp = uint8_t(aop), st.alphaArg1 = uint8_t(aa1), st.alphaArg2 = uint8_t(aa2);
+        if (hasTex && st.UsesTexture()) {
+            st.texType = kinds[s];  // (Direct3D 7 has no volume textures)
+            // The coordinates: dd2d9's vertex shaders as TEXCOORDINDEX names them (a
+            // variant of lit.vsa: each stage its own); the fixed pipeline's into the stage's own t#.
+            st.coord = uint8_t(ourVs && !ownCoords ? (t[D3DTSS_TEXCOORDINDEX] & 7) : s);
+            if (palStage[s]) {  // the game's filtering (texfilter=linear's too, as BindTextures would)
+                const auto smooth = [](DWORD f) { return f == D3DTEXF_LINEAR || f == D3DTEXF_ANISOTROPIC; };
+                const bool linear = smooth(minFilter[s]) || smooth(magFilter[s]) || (g_config.texLinear && !cutoutStage[s]);
+                st.pal = linear ? 2 : 1;
+            }
+            const DWORD tt = t[D3DTSS_TEXTURETRANSFORMFLAGS];
+            const DWORD count = tt & 0xFF;
+            if ((tt & D3DTTFF_PROJECTED) && count >= 2 && count <= 4) st.projected = uint8_t(count - 1);
+            coordUsed[st.coord] = true;
+        }
+    }
+    key->stages = uint8_t(s);
+    // (Ops past Direct3D 7's: the fixed pipeline, s short of the first DISABLE.)
+    return s == 8 || tss[s][D3DTSS_COLOROP] == D3DTOP_DISABLE;
+}
+
+// The shader of a key: the one made before, or made now (null: it can't be, kept so).
+IDirect3DPixelShader9* GpuContext::Impl::PsFor(const PsKey& key) {
+    if (IDirect3DPixelShader9* const* const known = psCache.Find(key)) return *known;
+    std::vector<DWORD> code;
+    IDirect3DPixelShader9* made = nullptr;
+    if (!BuildPs(key, &code) || FAILED(dev->CreatePixelShader(code.data(), &made))) made = nullptr;
+    if (!made && !psFailedLogged) {
+        psFailedLogged = true;
+        DD2D9_LOG("Direct3D: a pixel shader for %u stages (gpups) %s: those draws by the fixed pipeline",
+                  unsigned(key.stages), code.empty() ? "is past ps_2_0's limits" : "was refused");
+    }
+    if (psCache.Empty()) DD2D9_LOG("Direct3D: the texture stages drawn by pixel shaders dd2d9 makes (gpups)");
+    return psCache.Add(key, made);
+}
+
+// The shaders' constants from the state now, sent where they differ from what D3D9 has.
+void GpuContext::Impl::SendPsConsts() {
+    // c0 TFACTOR, c1 fog colour, c2 fog, c6 + s and c14 + s the bump matrices, c22 + s
+    // and c27 + s an 8-bit texture's size
+    float c[32][4] = {};
+    Rgba(rsMirror[D3DRS_TEXTUREFACTOR], c[0]);
+    Rgba(rsMirror[D3DRS_FOGCOLOR], c[1]);
+    const float start = F(rsMirror[D3DRS_FOGSTART]), end = F(rsMirror[D3DRS_FOGEND]);
+    c[2][0] = start;
+    c[2][1] = end;
+    // (start = end: a step at it, no fog before, all fog past)
+    c[2][2] = end != start ? 1.0f / (end - start) : 1e30f;
+    c[2][3] = F(rsMirror[D3DRS_FOGDENSITY]);
+    for (DWORD b = 0; b < 8; b++) {
+        c[6 + b][0] = F(tss[b][D3DTSS_BUMPENVMAT00]);
+        c[6 + b][1] = F(tss[b][D3DTSS_BUMPENVMAT01]);
+        c[14 + b][0] = F(tss[b][D3DTSS_BUMPENVMAT10]);
+        c[14 + b][1] = F(tss[b][D3DTSS_BUMPENVMAT11]);
+        c[14 + b][2] = F(tss[b][D3DTSS_BUMPENVLSCALE]);
+        c[14 + b][3] = F(tss[b][D3DTSS_BUMPENVLOFFSET]);
+    }
+    for (DWORD i = 0; i < kMaxTexStages; i++)
+        if (palStage[i] && palW[i] && palH[i]) {
+            c[22 + i][0] = float(palW[i]), c[22 + i][1] = float(palH[i]);
+            c[27 + i][0] = 1.0f / float(palW[i]), c[27 + i][1] = 1.0f / float(palH[i]);
+        }
+    if (!psConstKnown || memcmp(c, psConst, sizeof c)) {
+        dev->SetPixelShaderConstantF(0, &c[0][0], 32);
+        memcpy(psConst, c, sizeof c);
+        psConstKnown = true;
+    }
+}
+
 bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
     if (psEpoch != g_deviceStateEpoch) {
         psEpoch = g_deviceStateEpoch;
@@ -78,39 +165,7 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
         PsKey key;
         memset(&key, 0, sizeof key);
         bool coordUsed[8] = {};
-        DWORD s = 0;
-        for (; s < 8 && tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
-            PsKey::Stage& st = key.st[s];
-            const DWORD* t = tss[s];
-            const bool hasTex = kinds[s] != 0;
-            DWORD cop = t[D3DTSS_COLOROP], ca1 = t[D3DTSS_COLORARG1], ca2 = t[D3DTSS_COLORARG2];
-            DWORD aop = t[D3DTSS_ALPHAOP], aa1 = t[D3DTSS_ALPHAARG1], aa2 = t[D3DTSS_ALPHAARG2];
-            // An op that reads a texture the stage hasn't: SELECTARG1 CURRENT (Wine and
-            // Windows' drivers, Wine's tests).
-            if (!hasTex && ReadsTexture(cop, ca1, ca2)) cop = D3DTOP_SELECTARG1, ca1 = D3DTA_CURRENT;
-            if (!hasTex && ReadsTexture(aop, aa1, aa2)) aop = D3DTOP_SELECTARG1, aa1 = D3DTA_CURRENT;
-            if (cop > D3DTOP_DOTPRODUCT3 || aop > D3DTOP_DOTPRODUCT3) break;  // (Direct3D 8's own: the fixed pipeline)
-            st.colorOp = uint8_t(cop), st.colorArg1 = uint8_t(ca1), st.colorArg2 = uint8_t(ca2);
-            st.alphaOp = uint8_t(aop), st.alphaArg1 = uint8_t(aa1), st.alphaArg2 = uint8_t(aa2);
-            if (hasTex && st.UsesTexture()) {
-                st.texType = kinds[s];  // (Direct3D 7 has no volume textures)
-                // The coordinates: dd2d9's vertex shaders as TEXCOORDINDEX names them (a
-                // variant of lit.vsa: each stage its own); the fixed pipeline's into the stage's own t#.
-                st.coord = uint8_t(ourVs && !ownCoords ? (t[D3DTSS_TEXCOORDINDEX] & 7) : s);
-                if (palStage[s]) {  // the game's filtering (texfilter=linear's too, as BindTextures would)
-                    const auto smooth = [](DWORD f) { return f == D3DTEXF_LINEAR || f == D3DTEXF_ANISOTROPIC; };
-                    const bool linear = smooth(minFilter[s]) || smooth(magFilter[s]) || (g_config.texLinear && !cutoutStage[s]);
-                    st.pal = linear ? 2 : 1;
-                }
-                const DWORD tt = t[D3DTSS_TEXTURETRANSFORMFLAGS];
-                const DWORD count = tt & 0xFF;
-                if ((tt & D3DTTFF_PROJECTED) && count >= 2 && count <= 4) st.projected = uint8_t(count - 1);
-                coordUsed[st.coord] = true;
-            }
-        }
-        // (Ops past Direct3D 7's: the fixed pipeline, s short of the first DISABLE.)
-        if (s == 8 || tss[s][D3DTSS_COLOROP] == D3DTOP_DISABLE) {
-            key.stages = uint8_t(s);
+        if (PsStages(kinds, ourVs, ownCoords, &key, coordUsed)) {
             key.specular = rsMirror[D3DRS_SPECULARENABLE] == TRUE;
             const int depth = TableFogDepth();
             if (depth == 1 && fogWSet < 0 && !ProjSaysW(&proj._11)) NoteFogPastZ();  // (Direct3D 7's own projection)
@@ -120,52 +175,9 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
                 key.fogW = uint8_t(depth == 1);
             }
             // (Another texture of the same kind: the same shader, the last looked up.)
-            if (IDirect3DPixelShader9* const* const known = psCache.Find(key)) {
-                ps = *known;
-            } else {
-                std::vector<DWORD> code;
-                IDirect3DPixelShader9* made = nullptr;
-                if (!BuildPs(key, &code) || FAILED(dev->CreatePixelShader(code.data(), &made))) made = nullptr;
-                if (!made && !psFailedLogged) {
-                    psFailedLogged = true;
-                    DD2D9_LOG("Direct3D: a pixel shader for %u stages (gpups) %s: those draws by the fixed pipeline",
-                              unsigned(key.stages), code.empty() ? "is past ps_2_0's limits" : "was refused");
-                }
-                if (psCache.Empty()) DD2D9_LOG("Direct3D: the texture stages drawn by pixel shaders dd2d9 makes (gpups)");
-                ps = psCache.Add(key, made);
-            }
+            ps = PsFor(key);
             fogHere = ps && key.fogTable;
-            if (ps && (constsStale || !psConstKnown)) {
-                // c0 TFACTOR, c1 fog colour, c2 fog, c6 + s and c14 + s the bump matrices, c22 + s
-                // and c27 + s an 8-bit texture's size
-                float c[32][4] = {};
-                Rgba(rsMirror[D3DRS_TEXTUREFACTOR], c[0]);
-                Rgba(rsMirror[D3DRS_FOGCOLOR], c[1]);
-                const float start = F(rsMirror[D3DRS_FOGSTART]), end = F(rsMirror[D3DRS_FOGEND]);
-                c[2][0] = start;
-                c[2][1] = end;
-                // (start = end: a step at it, no fog before, all fog past)
-                c[2][2] = end != start ? 1.0f / (end - start) : 1e30f;
-                c[2][3] = F(rsMirror[D3DRS_FOGDENSITY]);
-                for (DWORD b = 0; b < 8; b++) {
-                    c[6 + b][0] = F(tss[b][D3DTSS_BUMPENVMAT00]);
-                    c[6 + b][1] = F(tss[b][D3DTSS_BUMPENVMAT01]);
-                    c[14 + b][0] = F(tss[b][D3DTSS_BUMPENVMAT10]);
-                    c[14 + b][1] = F(tss[b][D3DTSS_BUMPENVMAT11]);
-                    c[14 + b][2] = F(tss[b][D3DTSS_BUMPENVLSCALE]);
-                    c[14 + b][3] = F(tss[b][D3DTSS_BUMPENVLOFFSET]);
-                }
-                for (DWORD i = 0; i < kMaxTexStages; i++)
-                    if (palStage[i] && palW[i] && palH[i]) {
-                        c[22 + i][0] = float(palW[i]), c[22 + i][1] = float(palH[i]);
-                        c[27 + i][0] = 1.0f / float(palW[i]), c[27 + i][1] = 1.0f / float(palH[i]);
-                    }
-                if (!psConstKnown || memcmp(c, psConst, sizeof c)) {
-                    dev->SetPixelShaderConstantF(0, &c[0][0], 32);
-                    memcpy(psConst, c, sizeof c);
-                    psConstKnown = true;
-                }
-            }
+            if (ps && (constsStale || !psConstKnown)) SendPsConsts();
         }
     }
     // No shader for a draw with an 8-bit texture as indices: its converted copy instead.

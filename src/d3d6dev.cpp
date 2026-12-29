@@ -899,25 +899,25 @@ static const DWORD kVertexTypeFvf[4] = {0, D3DFVF_VERTEX, D3DFVF_LVERTEX, D3DFVF
 HRESULT Device::F2::DrawPrimitive(D3DPRIMITIVETYPE t, D3DVERTEXTYPE vt, void* v, DWORD n, DWORD flags) {
     if (DWORD(vt) < 1 || DWORD(vt) > 3) return DDERR_INVALIDPARAMS;  // XP reads past its table
     Guard l;
-    return o->DrawCommon(t, kVertexTypeFvf[vt], static_cast<const uint8_t*>(v), 32, n, nullptr, 0, flags, nullptr);
+    return o->DrawCommon({DWORD(t), kVertexTypeFvf[vt], v, 32, n}, flags);
 }
 
 HRESULT Device::F2::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, D3DVERTEXTYPE vt, void* v, DWORD n, WORD* idx, DWORD ni,
                                          DWORD flags) {
     if (DWORD(vt) < 1 || DWORD(vt) > 3) return DDERR_INVALIDPARAMS;
     Guard l;
-    return o->DrawCommon(t, kVertexTypeFvf[vt], static_cast<const uint8_t*>(v), 32, n, idx, ni, flags, nullptr, true);
+    return o->DrawCommon({DWORD(t), kVertexTypeFvf[vt], v, 32, n, idx, ni}, flags, nullptr, true);
 }
 
 HRESULT Device::F3::DrawPrimitive(D3DPRIMITIVETYPE t, DWORD fvf, void* v, DWORD n, DWORD flags) {
     Guard l;
-    return o->DrawCommon(t, fvf, static_cast<const uint8_t*>(v), FvfSize6(fvf), n, nullptr, 0, flags, nullptr);
+    return o->DrawCommon({DWORD(t), fvf, v, FvfSize6(fvf), n}, flags);
 }
 
 HRESULT Device::F3::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, DWORD fvf, void* v, DWORD n, WORD* idx, DWORD ni,
                                          DWORD flags) {
     Guard l;
-    return o->DrawCommon(t, fvf, static_cast<const uint8_t*>(v), FvfSize6(fvf), n, idx, ni, flags, nullptr);
+    return o->DrawCommon({DWORD(t), fvf, v, FvfSize6(fvf), n, idx, ni}, flags);
 }
 
 static std::vector<uint8_t> g_gathered;  // strided data, interleaved (kept from draw to draw, g_lock)
@@ -933,7 +933,7 @@ HRESULT Device::F3::DrawPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWP
     if (n > 0x01000000) return DDERR_INVALIDPARAMS;  // as Direct3D 7's cap (n * stride stays far from 4 GB)
     Guard l;
     if (!Gather6(fvf, *d, n)) return DDERR_OUTOFMEMORY;
-    return o->DrawCommon(t, fvf, g_gathered.data(), FvfSize6(fvf), n, nullptr, 0, flags, nullptr);
+    return o->DrawCommon({DWORD(t), fvf, g_gathered.data(), FvfSize6(fvf), n}, flags);
 }
 
 HRESULT Device::F3::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIMITIVESTRIDEDDATA* d, DWORD n,
@@ -943,7 +943,7 @@ HRESULT Device::F3::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D
     if (n > 0x01000000) return DDERR_INVALIDPARAMS;  // as Direct3D 7's cap (n * stride stays far from 4 GB)
     Guard l;
     if (!Gather6(fvf, *d, n)) return DDERR_OUTOFMEMORY;
-    return o->DrawCommon(t, fvf, g_gathered.data(), FvfSize6(fvf), n, idx, ni, flags, nullptr);
+    return o->DrawCommon({DWORD(t), fvf, g_gathered.data(), FvfSize6(fvf), n, idx, ni}, flags);
 }
 
 HRESULT Device::DrawPrimitiveVBI(D3DPRIMITIVETYPE t, VBuf* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni,
@@ -958,11 +958,10 @@ HRESULT Device::DrawPrimitiveVBI(D3DPRIMITIVETYPE t, VBuf* vb, DWORD start, DWOR
     if (start > vb->count) return DDERR_INVALIDPARAMS;
     n = std::min(n, vb->count - start);
     const WORD* clipCodes = vb->clip.empty() || (flags & D3DDP_DONOTCLIP) ? nullptr : vb->clip.data() + start;
-    const GpuContext::VbRef vbr = vb->gpuVb
-                                      ? GpuContext::VbRef{vb->gpuVb, vb->mem.data(), vb->stride, vb->count, start}
-                                      : GpuContext::VbRef{};
-    return DrawCommon(t, vb->fvf, vb->mem.data() + size_t(start) * vb->stride, vb->stride, n, idx, ni, flags, clipCodes,
-                      false, vb->gpuVb ? &vbr : nullptr);
+    GpuContext::DrawCall c = {DWORD(t), vb->fvf, vb->mem.data() + size_t(start) * vb->stride, vb->stride, n, idx, ni};
+    const GpuContext::VbRef ref = {vb->gpuVb, vb->mem.data(), vb->stride, vb->count, start};
+    if (vb->gpuVb) c.vb = &ref;
+    return DrawCommon(c, flags, clipCodes);
 }
 
 HRESULT Device::F3::DrawPrimitiveVB(D3DPRIMITIVETYPE t, IDirect3DVertexBuffer* vb, DWORD start, DWORD n, DWORD flags) {
@@ -1031,12 +1030,12 @@ HRESULT Device::EndI(DWORD) {
     const UINT stride = FvfSize6(beginFvf);
     if (beginIndexed) {
         if (!PrimCount(beginType, DWORD(batchI.size()))) return DDERR_INVALIDPARAMS;
-        return DrawCommon(beginType, beginFvf, beginVerts, stride, beginCount, batchI.data(), DWORD(batchI.size()),
-                          beginFlags, nullptr);
+        return DrawCommon({DWORD(beginType), beginFvf, beginVerts, stride, beginCount, batchI.data(), UINT(batchI.size())},
+                          beginFlags);
     }
     const DWORD n = stride ? DWORD(batchV.size() / stride) : 0;
     if (!PrimCount(beginType, n)) return DDERR_INVALIDPARAMS;
-    return DrawCommon(beginType, beginFvf, batchV.data(), stride, n, nullptr, 0, beginFlags, nullptr);
+    return DrawCommon({DWORD(beginType), beginFvf, batchV.data(), stride, n}, beginFlags);
 }
 
 HRESULT Device::F2::Begin(D3DPRIMITIVETYPE t, D3DVERTEXTYPE vt, DWORD flags) {

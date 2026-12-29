@@ -399,25 +399,25 @@ struct Lighter {
 // (or added to) their own, the rest as it is. D3D9 then draws them with its lighting off: it
 // takes the colours from the vertices, transforms, fogs and textures as before. Only the
 // vertices the indices reach are lit (a vertex buffer's draw often names the whole buffer for
-// a few triangles): *n becomes the highest one's index + 1, the ones below the lowest stay
-// zero, never read. *fvf, *v and *stride become the lit vertices'. False without the memory
-// for them.
-bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, const WORD* idx, DWORD ni) {
-    const DWORD inFvf = *fvf, outFvf = inFvf | D3DFVF_DIFFUSE | D3DFVF_SPECULAR;
+// a few triangles): the count becomes the highest one's index + 1, the ones below the lowest
+// stay zero, never read. The call's vertices, their format and stride become the lit ones'.
+// False without the memory for them.
+bool Device7::LightOnCpu(GpuContext::DrawCall* c) {
+    const DWORD inFvf = c->fvf, outFvf = inFvf | D3DFVF_DIFFUSE | D3DFVF_SPECULAR;
     const Layout in(inFvf);
     // Where the colours go: after the position, the normal and the reserved DWORD.
     UINT colours = FvfSize(inFvf & 0x0E);
     if (inFvf & D3DFVF_NORMAL) colours += 12;
     if (inFvf & D3DFVF_RESERVED1) colours += 4;
     const UINT inRest = colours + (in.diffuse >= 0 ? 4 : 0) + (in.specular >= 0 ? 4 : 0);  // the texture coordinates
-    const UINT inStride = *stride, outStride = inStride - inRest + colours + 8;
+    const UINT inStride = c->stride, outStride = inStride - inRest + colours + 8;
     DWORD lo = 0;
-    if (idx) {
+    if (c->indices) {
         WORD l, h;
-        IndexRangeOf(idx, ni, &l, &h);
-        if (l <= h) lo = l, *n = DWORD(h) + 1;  // (all below n: SafeIndices)
+        IndexRangeOf(c->indices, c->indexCount, &l, &h);
+        if (l <= h) lo = l, c->vertexCount = DWORD(h) + 1;  // (all below the count: SafeIndices)
     }
-    const DWORD count = *n;
+    const DWORD count = c->vertexCount;
     static Lighter lighter;  // (its list of lights kept from draw to draw: g_lock held)
     try {
         lighter.Setup(this, true);
@@ -439,7 +439,7 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
         else m = wv;
         nms[k] = NormalMatrix(m);
     }
-    const uint8_t* src = static_cast<const uint8_t*>(*v);
+    const uint8_t* src = c->Vertex(0);
     for (DWORD i = lo; i < count; i++) {
         const uint8_t* s = src + size_t(i) * inStride;
         uint8_t* o = lit_.data() + size_t(i) * outStride;
@@ -465,9 +465,8 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
         memcpy(o + colours + 4, &specular, 4);
         memcpy(o + colours + 8, s + inRest, inStride - inRest);
     }
-    *fvf = outFvf;
-    *v = lit_.data();
-    *stride = outStride;
+    c->fvf = outFvf;
+    c->Replace(lit_.data(), outStride);
     return true;
 }
 
@@ -477,8 +476,8 @@ bool Device7::LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, con
 // texture coordinates generated or transformed, by a variant of the shader (gpulitx.cpp).
 // False: more lights or instructions than the shader takes, or stages the fixed pixel
 // pipeline can't be given coordinates for; drawn the usual way.
-bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
-                       UINT prims, const GpuContext::VbRef* vbRef) {
+bool Device7::LitOnGpu(const GpuContext::DrawCall& c) {
+    const DWORD fvf = c.fvf;
     // (The stages up to the first disabled one: those D3D9 draws with. Direct3D 7's default
     // index is 0 at every stage; with gpups the shader routes each stage to its set.)
     LitKey key;
@@ -602,7 +601,7 @@ bool Device7::LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride
     }
     lp.lights = L;
     lp.nLights = nl;
-    return ctx_.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE, vbRef);
+    return ctx_.DrawLit(lp, c);
 }
 
 // Does the processing of V §8.5 on the CPU: transform (always), clip codes (D3DVOP_CLIP),

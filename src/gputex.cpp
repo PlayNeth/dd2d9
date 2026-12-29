@@ -359,22 +359,154 @@ IDirect3DSurface9* PaletteFrameGpu(Gpu& gpu, PaletteFrame* f, IDirect3DSurface9*
     return out;
 }
 
+// Whether Direct3D drew into a level since its CPU copy was last read back or written.
+static bool NewestOnGpu(const Buffer* b) { return b->gpu && b->gpu->surf && b->cpuStale && !b->gpuStale; }
+
+// RtTexture's work on a texture's levels. Its steps return false where it can't be done here.
+struct RtLevels {
+    Gpu& gpu;
+    IDirect3DDevice9* const d;
+    GpuTex* const t;
+    const Format& fmt;
+    const TexLook& look;
+    const PALETTEENTRY* const entries;
+    const bool cpuConvert;  // the CPU's levels go up as 32-bit colour, not as they are
+
+    bool Texture(const Buffer* top, UINT levels, D3DFORMAT format);
+    bool Looks(size_t levels);
+    bool FromGpu(size_t i, const Buffer* b);
+    bool ThroughPass(const Buffer* b, IDirect3DSurface9* level);
+    bool FromCpu(size_t i, Buffer* b);
+};
+
+// The texture itself.
+bool RtLevels::Texture(const Buffer* top, UINT levels, D3DFORMAT format) {
+    if (t->rtTex && t->rtW == UINT(top->w) && t->rtH == UINT(top->h) && t->rtFmt == format && t->rtLevels == levels) return true;
+    t->DropRt();
+    if (FAILED(d->CreateTexture(top->w, top->h, levels, D3DUSAGE_RENDERTARGET, format, D3DPOOL_DEFAULT, &t->rtTex, nullptr))) {
+        t->rtTex = nullptr;
+        return false;
+    }
+    t->rtW = top->w;
+    t->rtH = top->h;
+    t->rtFmt = format;
+    t->rtLevels = levels;
+    return true;
+}
+
+// Another look since: every level made again. Palettized, its texels first.
+bool RtLevels::Looks(size_t levels) {
+    if (t->rtLevelSrc.size() == levels && look.keyed == t->rtKeyed && look.key == t->rtKey && look.pal == t->rtPal &&
+        (!look.pal || look.pal->version == t->rtPalVersion))
+        return true;
+    t->rtLevelSrc.assign(levels, nullptr);
+    t->rtLevelSerial.assign(levels, 0);
+    t->rtLevelMap.assign(levels, 0);
+    t->rtKeyed = look.keyed;
+    t->rtKey = look.key;
+    t->rtPal = look.pal;
+    t->rtPalVersion = look.pal ? look.pal->version : 0;
+    if (fmt.pal8 && !t->palPass.Texels(gpu, d, fmt, entries, look.keyed, look.key, PaletteHasAlpha(look.pal))) {
+        t->rtLevelSrc.clear();  // (tried again next time)
+        return false;
+    }
+    return true;
+}
+
+// A level Direct3D drew into last: from its render target.
+bool RtLevels::FromGpu(size_t i, const Buffer* b) {
+    GpuSurf* g = b->gpu;
+    // (A palettized one maps back through the palette it has: its copy goes with it.)
+    PaletteMap* m = fmt.pal8 ? g->pal : nullptr;
+    if (fmt.pal8 && !m) return false;
+    if (t->rtLevelSrc[i] == g && t->rtLevelSerial[i] == g->serial && (!m || t->rtLevelMap[i] == m->version)) return true;
+    if (m && !t->palPass.Tables(gpu, d, *m)) return false;
+    Resolve(gpu, d, g);
+    IDirect3DSurface9* level = nullptr;
+    if (FAILED(t->rtTex->GetSurfaceLevel(UINT(i), &level))) return false;
+    gpu.CloseScene();  // StretchRect: outside a scene
+    const bool ok = look.keyed || fmt.pal8 ? ThroughPass(b, level)
+                                           : SUCCEEDED(d->StretchRect(g->surf, nullptr, level, nullptr, D3DTEXF_NONE));
+    level->Release();
+    if (!ok) return false;
+    t->rtLevelSrc[i] = g;
+    t->rtLevelSerial[i] = g->serial;
+    t->rtLevelMap[i] = m ? m->version : 0;
+    return true;
+}
+
+// The render target copied into a texture, drawn through the key or palette shader.
+bool RtLevels::ThroughPass(const Buffer* b, IDirect3DSurface9* level) {
+    const GpuSurf* g = b->gpu;
+    if (!t->rtTmp || t->tmpW != UINT(b->w) || t->tmpH != UINT(b->h) || t->tmpFmt != g->fmt) {
+        if (t->rtTmp) t->rtTmp->Release();
+        if (FAILED(d->CreateTexture(b->w, b->h, 1, D3DUSAGE_RENDERTARGET, g->fmt, D3DPOOL_DEFAULT, &t->rtTmp, nullptr)))
+            t->rtTmp = nullptr;
+        t->tmpW = b->w;
+        t->tmpH = b->h;
+        t->tmpFmt = g->fmt;
+    }
+    IDirect3DSurface9* tmp = nullptr;
+    const bool copied = t->rtTmp && SUCCEEDED(t->rtTmp->GetSurfaceLevel(0, &tmp)) &&
+                        SUCCEEDED(d->StretchRect(g->surf, nullptr, tmp, nullptr, D3DTEXF_NONE));
+    if (tmp) tmp->Release();
+    if (!copied) return false;
+    if (fmt.pal8) return t->palPass.Draw(gpu, d, t->rtTmp, level, b->w, b->h);
+    QuadPass pass(gpu, d, t->keyPs);
+    pass.Target(level);
+    pass.Texture(0, t->rtTmp);
+    auto bits = [](DWORD mask) { return mask ? float(mask >> __builtin_ctz(mask)) : 0.0f; };
+    auto chan = [](DWORD v, DWORD mask) { return mask ? -float((v & mask) >> __builtin_ctz(mask)) : 0.0f; };
+    const float maxes[4] = {bits(fmt.r), bits(fmt.g), bits(fmt.b), 0};
+    const float minusKey[4] = {chan(look.key, fmt.r), chan(look.key, fmt.g), chan(look.key, fmt.b), 0};
+    d->SetPixelShaderConstantF(0, maxes, 1);
+    d->SetPixelShaderConstantF(3, minusKey, 1);
+    const RECT all = {0, 0, b->w, b->h};
+    const bool drawn = pass.Draw(all, all, b->w, b->h);
+    gpu.CloseScene();
+    return drawn;
+}
+
+// A level the CPU has newer (or that nothing drew into): its CPU copy, through a
+// system-memory texture (what Direct3D drew there merged in first, if both changed).
+bool RtLevels::FromCpu(size_t i, Buffer* b) {
+    if (b->gpu && b->cpuStale && b->gpu->surf) ReadBack(gpu, d, b->gpu);
+    if (t->rtLevelSrc[i] == b && t->rtLevelSerial[i] == b->cpuSerial) return true;
+    if (!t->rtSys &&
+        FAILED(d->CreateTexture(t->rtW, t->rtH, t->rtLevels, 0, t->rtFmt, D3DPOOL_SYSTEMMEM, &t->rtSys, nullptr))) {
+        t->rtSys = nullptr;
+        return false;
+    }
+    D3DLOCKED_RECT lr;
+    if (FAILED(t->rtSys->LockRect(UINT(i), &lr, nullptr, 0))) return false;
+    WriteLevel(b, lr, entries, cpuConvert, look.keyed, look.key, PaletteHasAlpha(look.pal));
+    t->rtSys->UnlockRect(UINT(i));
+    IDirect3DSurface9 *sys = nullptr, *level = nullptr;
+    bool ok = SUCCEEDED(t->rtSys->GetSurfaceLevel(UINT(i), &sys)) && SUCCEEDED(t->rtTex->GetSurfaceLevel(UINT(i), &level));
+    gpu.CloseScene();
+    ok = ok && SUCCEEDED(d->UpdateSurface(sys, nullptr, level, nullptr));
+    if (sys) sys->Release();
+    if (level) level->Release();
+    if (!ok) return false;
+    t->rtLevelSrc[i] = b;
+    t->rtLevelSerial[i] = b->cpuSerial;
+    return true;
+}
+
 // A texture with levels Direct3D drew into, made on the GPU (see GpuTex::rtTex); null when
 // none of its levels is newer on the GPU, or this can't be done here (the CPU copy is used:
 // read back, then uploaded). Gpu lock held.
 static IDirect3DTexture9* RtTexture(Gpu& gpu, IDirect3DDevice9* d, GpuTex* t, Surface* const* chain, size_t n,
                                     const Format& fmt, const TexLook& look) {
-    auto newest = [](const Buffer* b) { return b->gpu && b->gpu->surf && b->cpuStale && !b->gpuStale; };
     D3DFORMAT gfmt = D3DFMT_UNKNOWN;
     for (size_t i = 0; i < n; i++) {
         const Buffer* b = chain[i]->buf;
-        if (!newest(b)) continue;
+        if (!NewestOnGpu(b)) continue;
         if (gfmt == D3DFMT_UNKNOWN) gfmt = b->gpu->fmt;
         else if (b->gpu->fmt != gfmt) return nullptr;  // (levels drawn in different formats)
     }
     if (gfmt == D3DFMT_UNKNOWN || (fmt.Palettized() && !fmt.pal8) || fmt.fourcc || fmt.CopyOnly()) return nullptr;
     const bool keyed = look.keyed, pal8 = fmt.pal8;
-    const DWORD key = look.key;
     // The texture's format: the render targets', or keyed or palettized A8R8G8B8 (alpha for
     // the key, the palette's colours). The levels the CPU has newer go up as they are (the
     // render targets' layout is the texture's) or converted to 32-bit colour.
@@ -386,114 +518,15 @@ static IDirect3DTexture9* RtTexture(Gpu& gpu, IDirect3DDevice9* d, GpuTex* t, Su
         t->keyPs = nullptr;
         return nullptr;
     }
-    const PALETTEENTRY* entries = look.pal ? look.pal->entries : chain[0]->dd->defaultPalette;
-    const Buffer* top = chain[0]->buf;
-    if (!t->rtTex || t->rtW != UINT(top->w) || t->rtH != UINT(top->h) || t->rtFmt != T || t->rtLevels != n) {
-        t->DropRt();
-        if (FAILED(d->CreateTexture(top->w, top->h, UINT(n), D3DUSAGE_RENDERTARGET, T, D3DPOOL_DEFAULT, &t->rtTex, nullptr))) {
-            t->rtTex = nullptr;
-            return nullptr;
-        }
-        t->rtW = top->w;
-        t->rtH = top->h;
-        t->rtFmt = T;
-        t->rtLevels = UINT(n);
-    }
-    // (Another look since: every level made again. Palettized, its texels first.)
-    if (t->rtLevelSrc.size() != n || keyed != t->rtKeyed || key != t->rtKey || look.pal != t->rtPal ||
-        (look.pal && look.pal->version != t->rtPalVersion)) {
-        t->rtLevelSrc.assign(n, nullptr);
-        t->rtLevelSerial.assign(n, 0);
-        t->rtLevelMap.assign(n, 0);
-        t->rtKeyed = keyed;
-        t->rtKey = key;
-        t->rtPal = look.pal;
-        t->rtPalVersion = look.pal ? look.pal->version : 0;
-        if (pal8 && !t->palPass.Texels(gpu, d, fmt, entries, keyed, key, PaletteHasAlpha(look.pal))) {
-            t->rtLevelSrc.clear();  // (tried again next time)
-            return nullptr;
-        }
-    }
+    RtLevels levels = {gpu, d, t, fmt, look, look.pal ? look.pal->entries : chain[0]->dd->defaultPalette, cpuConvert};
+    if (!levels.Texture(chain[0]->buf, UINT(n), T) || !levels.Looks(n)) return nullptr;
     for (size_t i = 0; i < n; i++) {
         Buffer* b = chain[i]->buf;
-        IDirect3DSurface9* level = nullptr;
         D3DSURFACE_DESC ld;
         if (FAILED(t->rtTex->GetLevelDesc(UINT(i), &ld)) || UINT(b->w) != ld.Width || UINT(b->h) != ld.Height ||
             !(b->fmt == fmt))
             return nullptr;  // (a level given another size or format since: the CPU path copes)
-        if (newest(b)) {
-            GpuSurf* g = b->gpu;
-            // (A palettized one maps back through the palette it has: its copy goes with it.)
-            PaletteMap* m = pal8 ? g->pal : nullptr;
-            if (pal8 && !m) return nullptr;
-            if (t->rtLevelSrc[i] == g && t->rtLevelSerial[i] == g->serial && (!m || t->rtLevelMap[i] == m->version)) continue;
-            if (m && !t->palPass.Tables(gpu, d, *m)) return nullptr;
-            Resolve(gpu, d, g);
-            if (FAILED(t->rtTex->GetSurfaceLevel(UINT(i), &level))) return nullptr;
-            gpu.CloseScene();  // StretchRect: outside a scene
-            bool ok;
-            if (!keyed && !pal8) {
-                ok = SUCCEEDED(d->StretchRect(g->surf, nullptr, level, nullptr, D3DTEXF_NONE));
-            } else {
-                // The render target copied into a texture, drawn through the key or palette shader.
-                if (!t->rtTmp || t->tmpW != UINT(b->w) || t->tmpH != UINT(b->h) || t->tmpFmt != g->fmt) {
-                    if (t->rtTmp) t->rtTmp->Release();
-                    if (FAILED(d->CreateTexture(b->w, b->h, 1, D3DUSAGE_RENDERTARGET, g->fmt, D3DPOOL_DEFAULT, &t->rtTmp,
-                                                nullptr)))
-                        t->rtTmp = nullptr;
-                    t->tmpW = b->w;
-                    t->tmpH = b->h;
-                    t->tmpFmt = g->fmt;
-                }
-                IDirect3DSurface9* tmp = nullptr;
-                ok = t->rtTmp && SUCCEEDED(t->rtTmp->GetSurfaceLevel(0, &tmp)) &&
-                     SUCCEEDED(d->StretchRect(g->surf, nullptr, tmp, nullptr, D3DTEXF_NONE));
-                if (tmp) tmp->Release();
-                if (ok && pal8) {
-                    ok = t->palPass.Draw(gpu, d, t->rtTmp, level, b->w, b->h);
-                } else if (ok) {
-                    QuadPass pass(gpu, d, t->keyPs);
-                    pass.Target(level);
-                    pass.Texture(0, t->rtTmp);
-                    auto bits = [](DWORD mask) { return mask ? float(mask >> __builtin_ctz(mask)) : 0.0f; };
-                    auto chan = [](DWORD v, DWORD mask) { return mask ? -float((v & mask) >> __builtin_ctz(mask)) : 0.0f; };
-                    const float maxes[4] = {bits(fmt.r), bits(fmt.g), bits(fmt.b), 0};
-                    const float minusKey[4] = {chan(key, fmt.r), chan(key, fmt.g), chan(key, fmt.b), 0};
-                    d->SetPixelShaderConstantF(0, maxes, 1);
-                    d->SetPixelShaderConstantF(3, minusKey, 1);
-                    const RECT all = {0, 0, b->w, b->h};
-                    ok = pass.Draw(all, all, b->w, b->h);
-                    gpu.CloseScene();
-                }
-            }
-            level->Release();
-            if (!ok) return nullptr;
-            t->rtLevelSrc[i] = g;
-            t->rtLevelSerial[i] = g->serial;
-            t->rtLevelMap[i] = m ? m->version : 0;
-        } else {
-            // A level the CPU has newer (or that nothing drew into): its CPU copy, through a
-            // system-memory texture (what Direct3D drew there merged in first, if both changed).
-            if (b->gpu && b->cpuStale && b->gpu->surf) ReadBack(gpu, d, b->gpu);
-            if (t->rtLevelSrc[i] == b && t->rtLevelSerial[i] == b->cpuSerial) continue;
-            if (!t->rtSys && FAILED(d->CreateTexture(top->w, top->h, UINT(n), 0, T, D3DPOOL_SYSTEMMEM, &t->rtSys, nullptr))) {
-                t->rtSys = nullptr;
-                return nullptr;
-            }
-            D3DLOCKED_RECT lr;
-            if (FAILED(t->rtSys->LockRect(UINT(i), &lr, nullptr, 0))) return nullptr;
-            WriteLevel(b, lr, entries, cpuConvert, keyed, key, PaletteHasAlpha(look.pal));
-            t->rtSys->UnlockRect(UINT(i));
-            IDirect3DSurface9* sys = nullptr;
-            bool ok = SUCCEEDED(t->rtSys->GetSurfaceLevel(UINT(i), &sys)) && SUCCEEDED(t->rtTex->GetSurfaceLevel(UINT(i), &level));
-            gpu.CloseScene();
-            ok = ok && SUCCEEDED(d->UpdateSurface(sys, nullptr, level, nullptr));
-            if (sys) sys->Release();
-            if (level) level->Release();
-            if (!ok) return nullptr;
-            t->rtLevelSrc[i] = b;
-            t->rtLevelSerial[i] = b->cpuSerial;
-        }
+        if (!(NewestOnGpu(b) ? levels.FromGpu(i, b) : levels.FromCpu(i, b))) return nullptr;
     }
     static bool loggedKeyed, loggedPal, loggedMip;  // Gpu lock
     if (keyed && !loggedKeyed) {

@@ -200,9 +200,355 @@ inline void ToArgb4(__m128 r, __m128 g, __m128 b, __m128 a, DWORD out[4]) {
             if (m & (1 << k)) out[k] = ColorToArgb(rr[k], gg[k], bb[k], aa[k]);
     }
 }
+
 // FromArgb's channel (c >> shift) & 0xFF, / 255.
 inline __m128 Channel(__m128i c, int shift) {
     return _mm_div_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(c, shift), _mm_set1_epi32(0xFF))), Splat(255.0f));
+}
+
+// What the steps work with: the call's vertices, and what the device says of them.
+struct Work {
+    const uint8_t* const src;
+    const UINT stride;
+    PVert* const out;
+    const Layout in;
+    const VpMap map;
+    const bool clip, extents;
+    const D3DMATRIX wv, M;  // to camera space, and to the viewport's clip volume
+    const Vec3 origin;      // the model's, in camera space
+
+    const D3DMATERIAL& mat;
+    const std::vector<LightC>& lights;
+    Color amb;
+    bool spec;
+    bool colorDiffuse, colorSpecular;  // the material's by the vertex's (COLORVERTEX)
+    bool rangeFog;
+    DWORD fogMode;
+    float fogStart, fogEnd, fogDensity;
+
+    const uint8_t* Src(DWORD i) const { return src + size_t(i) * stride; }
+    DWORD Diffuse(const uint8_t* v) const { return in.diffuse >= 0 ? *reinterpret_cast<const DWORD*>(v + in.diffuse) : 0xFFFFFFFF; }
+    DWORD Specular(const uint8_t* v) const { return in.specular >= 0 ? *reinterpret_cast<const DWORD*>(v + in.specular) : 0; }
+};
+
+// What the positions leave behind: the clip codes together, and the extents.
+struct Kept {
+    DWORD orCodes = 0, andCodes = 0xFFFF;
+    float ext[4];
+
+    void Extend(const PVert& o) {
+        ext[0] = std::min(ext[0], o.sx);
+        ext[1] = std::min(ext[1], o.sy);
+        ext[2] = std::max(ext[2], o.sx);
+        ext[3] = std::max(ext[3], o.sy);
+    }
+};
+
+struct Vec3x4 {
+    __m128 x, y, z;
+};
+
+// ---- positions: clip and screen coordinates, clip codes and extents
+
+inline void PositionOne(const Work& x, DWORD i, Kept* kept) {
+    const D3DMATRIX& M = x.M;
+    const float* p = reinterpret_cast<const float*>(x.Src(i));
+    PVert& o = x.out[i];
+    const float px = p[0], py = p[1], pz = p[2];
+    o.cx = px * M._11 + py * M._21 + pz * M._31 + M._41;
+    o.cy = px * M._12 + py * M._22 + pz * M._32 + M._42;
+    o.cz = px * M._13 + py * M._23 + pz * M._33 + M._43;
+    o.cw = px * M._14 + py * M._24 + pz * M._34 + M._44;
+    WORD code = 0;
+    if (x.clip) {
+        code = WORD(ClipCode01(o.cx, o.cy, o.cz, o.cw));
+        kept->orCodes |= code;
+        kept->andCodes &= code;
+    }
+    o.code = code;
+    if (!code) {
+        Project(x.map, &o);
+        if (x.extents) kept->Extend(o);
+    } else {  // XP's TL buffer: an outside vertex keeps its clip coordinates there
+        o.sx = o.cx;
+        o.sy = o.cy;
+        o.sz = o.cz;
+        o.rhw = o.cw;
+    }
+}
+
+inline void PositionFour(const Work& x, DWORD i, Kept* kept) {
+    const D3DMATRIX& M = x.M;
+    const __m128 zero = _mm_setzero_ps();
+    const uint8_t* v[4] = {x.Src(i), x.Src(i + 1), x.Src(i + 2), x.Src(i + 3)};
+    __m128 px, py, pz;
+    Load3(v, 0, &px, &py, &pz);
+    auto row = [&](float a, float b, float c, float e) {
+        return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(px, Splat(a)), _mm_mul_ps(py, Splat(b))), _mm_mul_ps(pz, Splat(c))),
+                          Splat(e));
+    };
+    __m128 cx = row(M._11, M._21, M._31, M._41), cy = row(M._12, M._22, M._32, M._42),
+           cz = row(M._13, M._23, M._33, M._43), cw = row(M._14, M._24, M._34, M._44);
+    alignas(16) int codes[4] = {0, 0, 0, 0};
+    __m128i code4 = _mm_setzero_si128();
+    if (x.clip) {
+        auto bit = [](__m128 m, int b) { return _mm_and_si128(_mm_castps_si128(m), _mm_set1_epi32(b)); };
+        code4 = _mm_or_si128(_mm_or_si128(_mm_or_si128(bit(_mm_cmplt_ps(cx, zero), D3DCLIP_LEFT),
+                                                       bit(_mm_cmpgt_ps(cx, cw), D3DCLIP_RIGHT)),
+                                          _mm_or_si128(bit(_mm_cmpgt_ps(cy, cw), D3DCLIP_TOP),
+                                                       bit(_mm_cmplt_ps(cy, zero), D3DCLIP_BOTTOM))),
+                             _mm_or_si128(bit(_mm_cmplt_ps(cz, zero), D3DCLIP_FRONT), bit(_mm_cmpgt_ps(cz, cw), D3DCLIP_BACK)));
+        _mm_store_si128(reinterpret_cast<__m128i*>(codes), code4);
+        kept->orCodes |= DWORD(codes[0] | codes[1] | codes[2] | codes[3]);
+        kept->andCodes &= DWORD(codes[0] & codes[1] & codes[2] & codes[3]);
+    }
+    // Project: rhw 1 / w (w 0: 2097152), then the viewport mapping.
+    const __m128 rhw = Sel(_mm_cmpneq_ps(cw, zero), _mm_div_ps(Splat(1.0f), cw), Splat(2097152.0f));
+    __m128 sx = _mm_add_ps(Splat(x.map.X), _mm_mul_ps(_mm_mul_ps(Splat(x.map.W), cx), rhw));
+    __m128 sy = _mm_sub_ps(Splat(x.map.Y + x.map.H), _mm_mul_ps(_mm_mul_ps(Splat(x.map.H), cy), rhw));
+    __m128 sz = _mm_mul_ps(cz, rhw), sw = rhw;
+    const __m128 outside = _mm_castsi128_ps(_mm_cmpgt_epi32(code4, _mm_setzero_si128()));
+    sx = Sel(outside, cx, sx);
+    sy = Sel(outside, cy, sy);
+    sz = Sel(outside, cz, sz);
+    sw = Sel(outside, cw, sw);
+    _MM_TRANSPOSE4_PS(cx, cy, cz, cw);
+    _MM_TRANSPOSE4_PS(sx, sy, sz, sw);
+    const __m128 c4[4] = {cx, cy, cz, cw}, s4[4] = {sx, sy, sz, sw};
+    for (int k = 0; k < 4; k++) {
+        PVert& o = x.out[i + k];
+        _mm_storeu_ps(&o.cx, c4[k]);
+        _mm_storeu_ps(&o.sx, s4[k]);
+        o.code = WORD(codes[k]);
+        if (x.extents && !codes[k]) kept->Extend(o);  // in vertex order, as the scalar code
+    }
+}
+
+// ---- a light: the way to it from P (*L), and what is left of it there (*f, 1 to begin with)
+
+// false: it doesn't reach P.
+inline bool TowardOne(const Work& x, const LightC& l, const Vec3& P, Vec3* L, float* f) {
+    if (l.type == D3DLIGHT_DIRECTIONAL) {
+        *L = {-l.dir.x, -l.dir.y, -l.dir.z};
+    } else if (l.type == D3DLIGHT_PARALLELPOINT) {
+        *L = Norm(Sub(l.pos, x.origin));  // from the position toward the model's origin
+    } else if (l.type == D3DLIGHT_POINT || l.type == D3DLIGHT_SPOT) {
+        const Vec3 toL = Sub(l.pos, P);
+        const float d2 = Dot(toL, toL), dist = sqrtf(d2);
+        if (l.v2) {
+            if (d2 >= l.range2) return false;
+            const float t = l.range > 0 ? (l.range - dist) / l.range : 0.0f;
+            *f = (l.a0 != 0 ? l.a0 : 0.0f) + (l.a1 != 0 ? l.a1 * t : 0.0f) + (l.a2 != 0 ? l.a2 * t * t : 0.0f);
+        } else {
+            float att = l.a0 + l.a1 * dist + l.a2 * d2;
+            if (att > 1000.0f) return false;
+            if (att <= 1.0f) att = 1.0f;
+            *f = 1.0f / att;
+        }
+        *L = dist > 0 ? Vec3{toL.x / dist, toL.y / dist, toL.z / dist} : Vec3{0, 0, 1};
+        if (l.type == D3DLIGHT_SPOT) {
+            const float ca = -Dot(*L, l.dir);
+            if (ca <= l.cosPhi) return false;
+            if (ca < l.cosTheta) {
+                if (l.v2) {
+                    const float s = (ca - l.cosPhi) * l.k;
+                    *f *= l.falloff == 1.0f ? s : Pow1(s, l.falloff);
+                } else {
+                    *f *= 1.0f - (l.cosTheta - ca) * l.k;
+                }
+            }
+        }
+    } else {
+        return false;  // no lighting function (XP likely faults)
+    }
+    return true;
+}
+
+// *inc: the lanes it reaches (all to begin with). false: a light with no lighting function.
+inline bool TowardFour(const Work& x, const LightC& l, const Vec3x4& P, Vec3x4* L, __m128* f, __m128* inc) {
+    const __m128 zero = _mm_setzero_ps(), one = Splat(1.0f);
+    if (l.type == D3DLIGHT_DIRECTIONAL) {
+        L->x = Splat(-l.dir.x), L->y = Splat(-l.dir.y), L->z = Splat(-l.dir.z);
+    } else if (l.type == D3DLIGHT_PARALLELPOINT) {
+        const Vec3 to = Norm(Sub(l.pos, x.origin));
+        L->x = Splat(to.x), L->y = Splat(to.y), L->z = Splat(to.z);
+    } else if (l.type == D3DLIGHT_POINT || l.type == D3DLIGHT_SPOT) {
+        const __m128 tLx = _mm_sub_ps(Splat(l.pos.x), P.x), tLy = _mm_sub_ps(Splat(l.pos.y), P.y),
+                     tLz = _mm_sub_ps(Splat(l.pos.z), P.z);
+        const __m128 d2 = Dot3(tLx, tLy, tLz, tLx, tLy, tLz), dist = _mm_sqrt_ps(d2);
+        if (l.v2) {
+            *inc = _mm_cmpnge_ps(d2, Splat(l.range2));
+            const __m128 t = l.range > 0 ? _mm_div_ps(_mm_sub_ps(Splat(l.range), dist), Splat(l.range)) : zero;
+            const __m128 f1 = l.a1 != 0 ? _mm_mul_ps(Splat(l.a1), t) : zero;
+            const __m128 f2 = l.a2 != 0 ? _mm_mul_ps(_mm_mul_ps(Splat(l.a2), t), t) : zero;
+            *f = _mm_add_ps(_mm_add_ps(Splat(l.a0 != 0 ? l.a0 : 0.0f), f1), f2);
+        } else {
+            __m128 att = _mm_add_ps(_mm_add_ps(Splat(l.a0), _mm_mul_ps(Splat(l.a1), dist)), _mm_mul_ps(Splat(l.a2), d2));
+            *inc = _mm_cmpngt_ps(att, Splat(1000.0f));
+            att = Sel(_mm_cmple_ps(att, one), one, att);
+            *f = _mm_div_ps(one, att);
+        }
+        const __m128 pos = _mm_cmpgt_ps(dist, zero);
+        L->x = Sel(pos, _mm_div_ps(tLx, dist), zero);
+        L->y = Sel(pos, _mm_div_ps(tLy, dist), zero);
+        L->z = Sel(pos, _mm_div_ps(tLz, dist), one);
+        if (l.type == D3DLIGHT_SPOT) {
+            const __m128 ca = Neg(Dot3(L->x, L->y, L->z, Splat(l.dir.x), Splat(l.dir.y), Splat(l.dir.z)));
+            *inc = _mm_and_ps(*inc, _mm_cmpnle_ps(ca, Splat(l.cosPhi)));
+            const __m128 edge = _mm_and_ps(*inc, _mm_cmplt_ps(ca, Splat(l.cosTheta)));
+            if (_mm_movemask_ps(edge)) {
+                __m128 g;
+                if (l.v2) {
+                    g = _mm_mul_ps(_mm_sub_ps(ca, Splat(l.cosPhi)), Splat(l.k));
+                    if (l.falloff != 1.0f) g = Pow4(g, l.falloff, edge);
+                } else {
+                    g = _mm_sub_ps(one, _mm_mul_ps(_mm_sub_ps(Splat(l.cosTheta), ca), Splat(l.k)));
+                }
+                *f = Sel(edge, _mm_mul_ps(*f, g), *f);
+            }
+        }
+    } else {
+        return false;  // no lighting function
+    }
+    return true;
+}
+
+// ---- lighting: the vertex's own colours in, the lit ones out (P: its place in camera space)
+
+inline void LightOne(const Work& x, const uint8_t* v, const Vec3& P, DWORD* diffuse, DWORD* specular) {
+    // C §2.2: the D3DLIGHT (DX3/5) and D3DLIGHT2 (DX6) models; COLORVERTEX takes the
+    // vertex colours for the material's diffuse and specular (B §2.3).
+    Color md = FromCv(x.mat.diffuse), ms = FromCv(x.mat.specular);
+    if (x.colorDiffuse) md = FromArgb(*diffuse);
+    if (x.colorSpecular) ms = FromArgb(*specular);
+    const float* nn = reinterpret_cast<const float*>(v + x.in.normal);
+    const Vec3 n0 = {nn[0], nn[1], nn[2]};
+    // Lit in model space on XP: the normal keeps its length through world and view.
+    const Vec3 N = [&] {
+        const Vec3 t = XformDir(n0, x.wv);
+        const float tt = Dot(t, t);
+        if (!(tt > 0)) return t;
+        const float k = sqrtf(Dot(n0, n0) / tt);  // |n0| / |t|: one root
+        return Vec3{t.x * k, t.y * k, t.z * k};
+    }();
+    float dr = x.mat.emissive.r + x.amb.r * x.mat.ambient.r, dg = x.mat.emissive.g + x.amb.g * x.mat.ambient.g,
+          db = x.mat.emissive.b + x.amb.b * x.mat.ambient.b;
+    float sr = 0, sg = 0, sb = 0;
+    Vec3 V = {0, 0, 0};  // toward the eye: for specular only
+    if (x.spec) V = Norm({-P.x, -P.y, -P.z});
+    for (const LightC& l : x.lights) {
+        Vec3 L;
+        float f = 1.0f;
+        if (!TowardOne(x, l, P, &L, &f)) continue;
+        const float nl = Dot(N, L);
+        if (nl <= 0) continue;
+        dr += l.color.r * md.r * nl * f;
+        dg += l.color.g * md.g * nl * f;
+        db += l.color.b * md.b * nl * f;
+        if (x.spec && !l.noSpec) {
+            const Vec3 H = Norm({L.x + V.x, L.y + V.y, L.z + V.z});
+            const float nh = Dot(N, H);
+            if (nh > 0) {
+                const float k = Pow1(nh, x.mat.dvPower) * f;
+                sr += l.color.r * ms.r * k;
+                sg += l.color.g * ms.g * k;
+                sb += l.color.b * ms.b * k;
+            }
+        }
+    }
+    *diffuse = ColorToArgb(dr, dg, db, md.a);
+    *specular = ColorToArgb(sr, sg, sb, 0.0f);  // alpha 0 (Wine's test_lighting on Windows)
+}
+
+inline void LightFour(const Work& x, const uint8_t* const v[4], const Vec3x4& P, DWORD diffuse[4], DWORD specular[4]) {
+    const __m128 zero = _mm_setzero_ps();
+    __m128 mdr = Splat(x.mat.diffuse.r), mdg = Splat(x.mat.diffuse.g), mdb = Splat(x.mat.diffuse.b), mda = Splat(x.mat.diffuse.a);
+    __m128 msr = Splat(x.mat.specular.r), msg = Splat(x.mat.specular.g), msb = Splat(x.mat.specular.b);
+    if (x.colorDiffuse) {
+        const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(diffuse));
+        mdr = Channel(c, 16), mdg = Channel(c, 8), mdb = Channel(c, 0), mda = Channel(c, 24);
+    }
+    if (x.colorSpecular) {
+        const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(specular));
+        msr = Channel(c, 16), msg = Channel(c, 8), msb = Channel(c, 0);
+    }
+    __m128 nx, ny, nz, tx, ty, tz;
+    Load3(v, x.in.normal, &nx, &ny, &nz);
+    Xform3(nx, ny, nz, x.wv, false, &tx, &ty, &tz);
+    const __m128 tt = Dot3(tx, ty, tz, tx, ty, tz);
+    const __m128 kN = _mm_sqrt_ps(_mm_div_ps(Dot3(nx, ny, nz, nx, ny, nz), tt));
+    const __m128 okN = _mm_cmpgt_ps(tt, zero);
+    const __m128 Nx = Sel(okN, _mm_mul_ps(tx, kN), tx), Ny = Sel(okN, _mm_mul_ps(ty, kN), ty),
+                 Nz = Sel(okN, _mm_mul_ps(tz, kN), tz);
+    __m128 dr = Splat(x.mat.emissive.r + x.amb.r * x.mat.ambient.r), dg = Splat(x.mat.emissive.g + x.amb.g * x.mat.ambient.g),
+           db = Splat(x.mat.emissive.b + x.amb.b * x.mat.ambient.b);
+    __m128 sr = zero, sg = zero, sb = zero;
+    Vec3x4 V = {zero, zero, zero};
+    if (x.spec) {
+        V = {Neg(P.x), Neg(P.y), Neg(P.z)};
+        Norm3(&V.x, &V.y, &V.z);
+    }
+    for (const LightC& l : x.lights) {
+        Vec3x4 L;
+        __m128 f = Splat(1.0f), inc = _mm_cmpeq_ps(zero, zero);
+        if (!TowardFour(x, l, P, &L, &f, &inc)) continue;
+        const __m128 nl = Dot3(Nx, Ny, Nz, L.x, L.y, L.z);
+        inc = _mm_and_ps(inc, _mm_cmpnle_ps(nl, zero));
+        if (!_mm_movemask_ps(inc)) continue;
+        dr = Sel(inc, _mm_add_ps(dr, _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(Splat(l.color.r), mdr), nl), f)), dr);
+        dg = Sel(inc, _mm_add_ps(dg, _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(Splat(l.color.g), mdg), nl), f)), dg);
+        db = Sel(inc, _mm_add_ps(db, _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(Splat(l.color.b), mdb), nl), f)), db);
+        if (x.spec && !l.noSpec) {
+            __m128 Hx = _mm_add_ps(L.x, V.x), Hy = _mm_add_ps(L.y, V.y), Hz = _mm_add_ps(L.z, V.z);
+            Norm3(&Hx, &Hy, &Hz);
+            const __m128 nh = Dot3(Nx, Ny, Nz, Hx, Hy, Hz);
+            const __m128 lit = _mm_and_ps(inc, _mm_cmpgt_ps(nh, zero));
+            if (_mm_movemask_ps(lit)) {
+                const __m128 k = _mm_mul_ps(Pow4(nh, x.mat.dvPower, lit), f);
+                sr = Sel(lit, _mm_add_ps(sr, _mm_mul_ps(_mm_mul_ps(Splat(l.color.r), msr), k)), sr);
+                sg = Sel(lit, _mm_add_ps(sg, _mm_mul_ps(_mm_mul_ps(Splat(l.color.g), msg), k)), sg);
+                sb = Sel(lit, _mm_add_ps(sb, _mm_mul_ps(_mm_mul_ps(Splat(l.color.b), msb), k)), sb);
+            }
+        }
+    }
+    ToArgb4(dr, dg, db, mda, diffuse);
+    ToArgb4(sr, sg, sb, zero, specular);
+}
+
+// ---- vertex fog from the light states, into the specular alpha
+
+inline DWORD FogOne(const Work& x, const Vec3& P, DWORD specular) {
+    const float dist = x.rangeFog ? sqrtf(Dot(P, P)) : P.z;
+    const float fs = x.fogStart, fe = x.fogEnd, fd = x.fogDensity;
+    float f = 1.0f;
+    if (x.fogMode == D3DFOG_LINEAR) f = fe != fs ? (fe - dist) / (fe - fs) : (dist < fs ? 1.0f : 0.0f);
+    else if (x.fogMode == D3DFOG_EXP) f = expf(-dist * fd);
+    else if (x.fogMode == D3DFOG_EXP2) f = expf(-(dist * fd) * (dist * fd));
+    f = std::clamp(f, 0.0f, 1.0f);
+    return (specular & 0x00FFFFFF) | (TruncToDword(f * 255.0f + 0.5f) << 24);
+}
+
+inline void FogFour(const Work& x, const Vec3x4& P, DWORD specular[4]) {
+    const __m128 dist = x.rangeFog ? _mm_sqrt_ps(Dot3(P.x, P.y, P.z, P.x, P.y, P.z)) : P.z;
+    const __m128 zero = _mm_setzero_ps(), one = Splat(1.0f);
+    __m128 f = one;
+    const DWORD mode = x.fogMode;
+    const float fs = x.fogStart, fe = x.fogEnd, fd = x.fogDensity;
+    if (mode == D3DFOG_LINEAR) {
+        f = fe != fs ? _mm_div_ps(_mm_sub_ps(Splat(fe), dist), Splat(fe - fs))
+                     : Sel(_mm_cmplt_ps(dist, Splat(fs)), one, zero);
+    } else if (mode == D3DFOG_EXP || mode == D3DFOG_EXP2) {
+        f = PerLane(dist, _mm_cmpeq_ps(zero, zero), [&](float dd, int) {
+            return mode == D3DFOG_EXP ? expf(-dd * fd) : expf(-(dd * fd) * (dd * fd));
+        });
+    }
+    // std::clamp(f, 0, 1) * 255 + 0.5, truncated, into the alpha (a NaN stays NaN
+    // through the clamp and truncates to 0x80000000, as TruncToDword: alpha 0).
+    const __m128 c = Sel(_mm_cmplt_ps(f, zero), zero, Sel(_mm_cmplt_ps(one, f), one, f));
+    const __m128i fa = _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, Splat(255.0f)), Splat(0.5f))), 24);
+    __m128i sp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(specular));
+    sp = _mm_or_si128(_mm_and_si128(sp, _mm_set1_epi32(0x00FFFFFF)), fa);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(specular), sp);
 }
 
 }  // namespace
@@ -220,345 +566,45 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
     } csr;
     const Layout in(fvf & 0xFFFF);
     const D3DMATRIX wv = Mul(d->world, d->view);
-    const D3DMATRIX M = Mul(Mul(wv, d->proj), d->map.mclip);
     static const std::vector<LightC> kNone;
-    const std::vector<LightC>& lights = light ? CachedLights(d) : kNone;
-    const LightC* const lightsEnd = lights.data() + lights.size();
     const D3DMATERIAL& mat = d->curMat;
     // Ramp devices light in the mono model: the lights' and the ambient light's brightness
     // shade the material's colours, uncoloured (XP's Ramp rasterizer drew through a ramp of
     // each material's shades).
     Color amb = FromArgb(d->ls.ambient);
     if (d->kind == kRamp) amb.r = amb.g = amb.b = 0.3f * amb.r + 0.59f * amb.g + 0.11f * amb.b;
-    const bool spec = d->rs[29] == TRUE && mat.dvPower > 0.001f;
     const bool fog = d->rs[28] == TRUE && d->ls.fogMode != D3DFOG_NONE;
-    const bool rangeFog = d->rs[48] == TRUE;
-    const float fs = F(d->ls.fogStart), fe = F(d->ls.fogEnd), fd = F(d->ls.fogDensity);
-    const Vec3 origin = {wv._41, wv._42, wv._43};
-    const VpMap map = d->map;
-    float ext[4] = {d->ext[0], d->ext[1], d->ext[2], d->ext[3]};
-    DWORD orCodes = 0, andCodes = 0xFFFF;
+    const Work x = {src, stride, out, in, d->map, clip, extents, wv, Mul(Mul(wv, d->proj), d->map.mclip),
+                    {wv._41, wv._42, wv._43}, mat, light ? CachedLights(d) : kNone, amb,
+                    d->rs[29] == TRUE && mat.dvPower > 0.001f, d->ls.colorVertex && in.diffuse >= 0,
+                    d->ls.colorVertex && in.specular >= 0, d->rs[48] == TRUE, d->ls.fogMode, F(d->ls.fogStart),
+                    F(d->ls.fogEnd), F(d->ls.fogDensity)};
+    Kept kept;
+    memcpy(kept.ext, d->ext, sizeof(kept.ext));
 
     // Positions, clip codes, screen coordinates and extents: every vertex where the clip
     // status or the extents keep something of it, else only those drawn (lo..hi).
     const DWORD aFrom = lo, aTo = hi >= n ? n : hi + 1;  // the vertices drawn
     const bool all = clip || extents;
     const DWORD pFrom = all ? 0 : aFrom, pTo = all ? n : aTo;
-    auto extend = [&](const PVert& o) {
-        ext[0] = std::min(ext[0], o.sx);
-        ext[1] = std::min(ext[1], o.sy);
-        ext[2] = std::max(ext[2], o.sx);
-        ext[3] = std::max(ext[3], o.sy);
-    };
-    auto position = [&](DWORD i) {  // (the reference)
-        const float* p = reinterpret_cast<const float*>(src + size_t(i) * stride);
-        PVert& o = out[i];
-        const float x = p[0], y = p[1], zz = p[2];
-        o.cx = x * M._11 + y * M._21 + zz * M._31 + M._41;
-        o.cy = x * M._12 + y * M._22 + zz * M._32 + M._42;
-        o.cz = x * M._13 + y * M._23 + zz * M._33 + M._43;
-        o.cw = x * M._14 + y * M._24 + zz * M._34 + M._44;
-        WORD code = 0;
-        if (clip) {
-            code = WORD(ClipCode01(o.cx, o.cy, o.cz, o.cw));
-            orCodes |= code;
-            andCodes &= code;
-        }
-        o.code = code;
-        if (!code) {
-            Project(map, &o);
-            if (extents) extend(o);
-        } else {  // XP's TL buffer: an outside vertex keeps its clip coordinates there
-            o.sx = o.cx;
-            o.sy = o.cy;
-            o.sz = o.cz;
-            o.rhw = o.cw;
-        }
-    };
     DWORD i = pFrom;
-    if (pTo - std::min(pFrom, pTo) >= 4) {
-        const __m128 zero = _mm_setzero_ps();
-        const __m128 mX = Splat(map.X), mW = Splat(map.W), mYH = Splat(map.Y + map.H), mH = Splat(map.H);
-        for (; i + 4 <= pTo; i += 4) {
-            const uint8_t* v[4] = {src + size_t(i) * stride, src + size_t(i + 1) * stride, src + size_t(i + 2) * stride,
-                                   src + size_t(i + 3) * stride};
-            __m128 x, y, z;
-            Load3(v, 0, &x, &y, &z);
-            auto row = [&](float a, float b, float c, float e) {
-                return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(x, Splat(a)), _mm_mul_ps(y, Splat(b))), _mm_mul_ps(z, Splat(c))),
-                                  Splat(e));
-            };
-            __m128 cx = row(M._11, M._21, M._31, M._41), cy = row(M._12, M._22, M._32, M._42),
-                   cz = row(M._13, M._23, M._33, M._43), cw = row(M._14, M._24, M._34, M._44);
-            alignas(16) int codes[4] = {0, 0, 0, 0};
-            __m128i code4 = _mm_setzero_si128();
-            if (clip) {
-                auto bit = [](__m128 m, int b) { return _mm_and_si128(_mm_castps_si128(m), _mm_set1_epi32(b)); };
-                code4 = _mm_or_si128(_mm_or_si128(_mm_or_si128(bit(_mm_cmplt_ps(cx, zero), D3DCLIP_LEFT),
-                                                               bit(_mm_cmpgt_ps(cx, cw), D3DCLIP_RIGHT)),
-                                                  _mm_or_si128(bit(_mm_cmpgt_ps(cy, cw), D3DCLIP_TOP),
-                                                               bit(_mm_cmplt_ps(cy, zero), D3DCLIP_BOTTOM))),
-                                     _mm_or_si128(bit(_mm_cmplt_ps(cz, zero), D3DCLIP_FRONT), bit(_mm_cmpgt_ps(cz, cw), D3DCLIP_BACK)));
-                _mm_store_si128(reinterpret_cast<__m128i*>(codes), code4);
-                orCodes |= DWORD(codes[0] | codes[1] | codes[2] | codes[3]);
-                andCodes &= DWORD(codes[0] & codes[1] & codes[2] & codes[3]);
-            }
-            // Project: rhw 1 / w (w 0: 2097152), then the viewport mapping.
-            const __m128 rhw = Sel(_mm_cmpneq_ps(cw, zero), _mm_div_ps(Splat(1.0f), cw), Splat(2097152.0f));
-            __m128 sx = _mm_add_ps(mX, _mm_mul_ps(_mm_mul_ps(mW, cx), rhw));
-            __m128 sy = _mm_sub_ps(mYH, _mm_mul_ps(_mm_mul_ps(mH, cy), rhw));
-            __m128 sz = _mm_mul_ps(cz, rhw), sw = rhw;
-            const __m128 outside = _mm_castsi128_ps(_mm_cmpgt_epi32(code4, _mm_setzero_si128()));
-            sx = Sel(outside, cx, sx);
-            sy = Sel(outside, cy, sy);
-            sz = Sel(outside, cz, sz);
-            sw = Sel(outside, cw, sw);
-            _MM_TRANSPOSE4_PS(cx, cy, cz, cw);
-            _MM_TRANSPOSE4_PS(sx, sy, sz, sw);
-            const __m128 c4[4] = {cx, cy, cz, cw}, s4[4] = {sx, sy, sz, sw};
-            for (int k = 0; k < 4; k++) {
-                PVert& o = out[i + k];
-                _mm_storeu_ps(&o.cx, c4[k]);
-                _mm_storeu_ps(&o.sx, s4[k]);
-                o.code = WORD(codes[k]);
-                if (extents && !codes[k]) extend(o);  // in vertex order, as the scalar code
-            }
-        }
-    }
-    for (; i < pTo; i++) position(i);
+    if (pTo - std::min(pFrom, pTo) >= 4)
+        for (; i + 4 <= pTo; i += 4) PositionFour(x, i, &kept);
+    for (; i < pTo; i++) PositionOne(x, i, &kept);
 
     // Colours (lit, fogged) and texture coordinates of the vertices drawn.
-    auto attributes = [&](DWORD i) {  // (the reference)
-        const uint8_t* v = src + size_t(i) * stride;
-        PVert& o = out[i];
-        const float* p = reinterpret_cast<const float*>(v);
-        const float x = p[0], y = p[1], zz = p[2];
-        const DWORD vd = in.diffuse >= 0 ? *reinterpret_cast<const DWORD*>(v + in.diffuse) : 0xFFFFFFFF;
-        const DWORD vs = in.specular >= 0 ? *reinterpret_cast<const DWORD*>(v + in.specular) : 0;
-        DWORD diffuse = vd, specular = vs;
-        Vec3 P = {0, 0, 0};
-        if (light || fog) P = XformPoint({x, y, zz}, wv);
-        if (light) {
-            // C §2.2: the D3DLIGHT (DX3/5) and D3DLIGHT2 (DX6) models; COLORVERTEX takes the
-            // vertex colours for the material's diffuse and specular (B §2.3).
-            Color md = FromCv(mat.diffuse), ms = FromCv(mat.specular);
-            if (d->ls.colorVertex && in.diffuse >= 0) md = FromArgb(vd);
-            if (d->ls.colorVertex && in.specular >= 0) ms = FromArgb(vs);
-            const float* nn = reinterpret_cast<const float*>(v + in.normal);
-            const Vec3 n0 = {nn[0], nn[1], nn[2]};
-            // Lit in model space on XP: the normal keeps its length through world and view.
-            const Vec3 N = [&] {
-                const Vec3 t = XformDir(n0, wv);
-                const float tt = Dot(t, t);
-                if (!(tt > 0)) return t;
-                const float k = sqrtf(Dot(n0, n0) / tt);  // |n0| / |t|: one root
-                return Vec3{t.x * k, t.y * k, t.z * k};
-            }();
-            float dr = mat.emissive.r + amb.r * mat.ambient.r, dg = mat.emissive.g + amb.g * mat.ambient.g,
-                  db = mat.emissive.b + amb.b * mat.ambient.b;
-            float sr = 0, sg = 0, sb = 0;
-            Vec3 V = {0, 0, 0};  // toward the eye: for specular only
-            if (spec) V = Norm({-P.x, -P.y, -P.z});
-            for (const LightC* lp = lights.data(); lp != lightsEnd; lp++) {
-                const LightC& l = *lp;
-                Vec3 L;
-                float f = 1.0f;
-                if (l.type == D3DLIGHT_DIRECTIONAL) {
-                    L = {-l.dir.x, -l.dir.y, -l.dir.z};
-                } else if (l.type == D3DLIGHT_PARALLELPOINT) {
-                    L = Norm(Sub(l.pos, origin));  // from the position toward the model's origin
-                } else if (l.type == D3DLIGHT_POINT || l.type == D3DLIGHT_SPOT) {
-                    const Vec3 toL = Sub(l.pos, P);
-                    const float d2 = Dot(toL, toL), dist = sqrtf(d2);
-                    if (l.v2) {
-                        if (d2 >= l.range2) continue;
-                        const float t = l.range > 0 ? (l.range - dist) / l.range : 0.0f;
-                        f = (l.a0 != 0 ? l.a0 : 0.0f) + (l.a1 != 0 ? l.a1 * t : 0.0f) + (l.a2 != 0 ? l.a2 * t * t : 0.0f);
-                    } else {
-                        float att = l.a0 + l.a1 * dist + l.a2 * d2;
-                        if (att > 1000.0f) continue;
-                        if (att <= 1.0f) att = 1.0f;
-                        f = 1.0f / att;
-                    }
-                    L = dist > 0 ? Vec3{toL.x / dist, toL.y / dist, toL.z / dist} : Vec3{0, 0, 1};
-                    if (l.type == D3DLIGHT_SPOT) {
-                        const float ca = -Dot(L, l.dir);
-                        if (ca <= l.cosPhi) continue;
-                        if (ca < l.cosTheta) {
-                            if (l.v2) {
-                                const float s = (ca - l.cosPhi) * l.k;
-                                f *= l.falloff == 1.0f ? s : Pow1(s, l.falloff);
-                            } else {
-                                f *= 1.0f - (l.cosTheta - ca) * l.k;
-                            }
-                        }
-                    }
-                } else {
-                    continue;  // no lighting function (XP likely faults)
-                }
-                const float nl = Dot(N, L);
-                if (nl <= 0) continue;
-                dr += l.color.r * md.r * nl * f;
-                dg += l.color.g * md.g * nl * f;
-                db += l.color.b * md.b * nl * f;
-                if (spec && !l.noSpec) {
-                    const Vec3 H = Norm({L.x + V.x, L.y + V.y, L.z + V.z});
-                    const float nh = Dot(N, H);
-                    if (nh > 0) {
-                        const float k = Pow1(nh, mat.dvPower) * f;
-                        sr += l.color.r * ms.r * k;
-                        sg += l.color.g * ms.g * k;
-                        sb += l.color.b * ms.b * k;
-                    }
-                }
-            }
-            diffuse = ColorToArgb(dr, dg, db, md.a);
-            specular = ColorToArgb(sr, sg, sb, 0.0f);  // alpha 0 (Wine's test_lighting on Windows)
-        }
-        if (fog) {  // vertex fog from the light states, into specular alpha
-            const float dist = rangeFog ? sqrtf(Dot(P, P)) : P.z;
-            float f = 1.0f;
-            if (d->ls.fogMode == D3DFOG_LINEAR) f = fe != fs ? (fe - dist) / (fe - fs) : (dist < fs ? 1.0f : 0.0f);
-            else if (d->ls.fogMode == D3DFOG_EXP) f = expf(-dist * fd);
-            else if (d->ls.fogMode == D3DFOG_EXP2) f = expf(-(dist * fd) * (dist * fd));
-            f = std::clamp(f, 0.0f, 1.0f);
-            specular = (specular & 0x00FFFFFF) | (TruncToDword(f * 255.0f + 0.5f) << 24);
-        }
-        o.diffuse = diffuse;
-        o.specular = specular;
-        for (DWORD t = 0; t < in.texCount; t++) memcpy(o.tex[t], v + in.tex[t], 8);
-    };
     i = aFrom;
     if ((light || fog) && aTo > aFrom && aTo - aFrom >= 4) {
-        const __m128 zero = _mm_setzero_ps(), one = Splat(1.0f);
-        const bool cvD = light && d->ls.colorVertex && in.diffuse >= 0, cvS = light && d->ls.colorVertex && in.specular >= 0;
-        const __m128 dr0 = Splat(mat.emissive.r + amb.r * mat.ambient.r), dg0 = Splat(mat.emissive.g + amb.g * mat.ambient.g),
-                     db0 = Splat(mat.emissive.b + amb.b * mat.ambient.b);
         for (; i + 4 <= aTo; i += 4) {
-            const uint8_t* v[4] = {src + size_t(i) * stride, src + size_t(i + 1) * stride, src + size_t(i + 2) * stride,
-                                   src + size_t(i + 3) * stride};
-            DWORD vd[4], vs[4];
-            for (int k = 0; k < 4; k++) {
-                vd[k] = in.diffuse >= 0 ? *reinterpret_cast<const DWORD*>(v[k] + in.diffuse) : 0xFFFFFFFF;
-                vs[k] = in.specular >= 0 ? *reinterpret_cast<const DWORD*>(v[k] + in.specular) : 0;
-            }
-            DWORD diffuse[4] = {vd[0], vd[1], vd[2], vd[3]}, specular[4] = {vs[0], vs[1], vs[2], vs[3]};
-            __m128 x, y, z, Px, Py, Pz;
-            Load3(v, 0, &x, &y, &z);
-            Xform3(x, y, z, wv, true, &Px, &Py, &Pz);
-            if (light) {
-                __m128 mdr = Splat(mat.diffuse.r), mdg = Splat(mat.diffuse.g), mdb = Splat(mat.diffuse.b), mda = Splat(mat.diffuse.a);
-                __m128 msr = Splat(mat.specular.r), msg = Splat(mat.specular.g), msb = Splat(mat.specular.b);
-                if (cvD) {
-                    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vd));
-                    mdr = Channel(c, 16), mdg = Channel(c, 8), mdb = Channel(c, 0), mda = Channel(c, 24);
-                }
-                if (cvS) {
-                    const __m128i c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(vs));
-                    msr = Channel(c, 16), msg = Channel(c, 8), msb = Channel(c, 0);
-                }
-                __m128 nx, ny, nz, tx, ty, tz;
-                Load3(v, in.normal, &nx, &ny, &nz);
-                Xform3(nx, ny, nz, wv, false, &tx, &ty, &tz);
-                const __m128 tt = Dot3(tx, ty, tz, tx, ty, tz);
-                const __m128 kN = _mm_sqrt_ps(_mm_div_ps(Dot3(nx, ny, nz, nx, ny, nz), tt));
-                const __m128 okN = _mm_cmpgt_ps(tt, zero);
-                const __m128 Nx = Sel(okN, _mm_mul_ps(tx, kN), tx), Ny = Sel(okN, _mm_mul_ps(ty, kN), ty),
-                             Nz = Sel(okN, _mm_mul_ps(tz, kN), tz);
-                __m128 dr = dr0, dg = dg0, db = db0, sr = zero, sg = zero, sb = zero;
-                __m128 Vx = zero, Vy = zero, Vz = zero;
-                if (spec) {
-                    Vx = Neg(Px), Vy = Neg(Py), Vz = Neg(Pz);
-                    Norm3(&Vx, &Vy, &Vz);
-                }
-                for (const LightC* lp = lights.data(); lp != lightsEnd; lp++) {
-                    const LightC& l = *lp;
-                    __m128 Lx, Ly, Lz, f = one, inc = _mm_cmpeq_ps(zero, zero);
-                    if (l.type == D3DLIGHT_DIRECTIONAL) {
-                        Lx = Splat(-l.dir.x), Ly = Splat(-l.dir.y), Lz = Splat(-l.dir.z);
-                    } else if (l.type == D3DLIGHT_PARALLELPOINT) {
-                        const Vec3 L = Norm(Sub(l.pos, origin));
-                        Lx = Splat(L.x), Ly = Splat(L.y), Lz = Splat(L.z);
-                    } else if (l.type == D3DLIGHT_POINT || l.type == D3DLIGHT_SPOT) {
-                        const __m128 tLx = _mm_sub_ps(Splat(l.pos.x), Px), tLy = _mm_sub_ps(Splat(l.pos.y), Py),
-                                     tLz = _mm_sub_ps(Splat(l.pos.z), Pz);
-                        const __m128 d2 = Dot3(tLx, tLy, tLz, tLx, tLy, tLz), dist = _mm_sqrt_ps(d2);
-                        if (l.v2) {
-                            inc = _mm_cmpnge_ps(d2, Splat(l.range2));
-                            const __m128 t = l.range > 0 ? _mm_div_ps(_mm_sub_ps(Splat(l.range), dist), Splat(l.range)) : zero;
-                            const __m128 f1 = l.a1 != 0 ? _mm_mul_ps(Splat(l.a1), t) : zero;
-                            const __m128 f2 = l.a2 != 0 ? _mm_mul_ps(_mm_mul_ps(Splat(l.a2), t), t) : zero;
-                            f = _mm_add_ps(_mm_add_ps(Splat(l.a0 != 0 ? l.a0 : 0.0f), f1), f2);
-                        } else {
-                            __m128 att = _mm_add_ps(_mm_add_ps(Splat(l.a0), _mm_mul_ps(Splat(l.a1), dist)), _mm_mul_ps(Splat(l.a2), d2));
-                            inc = _mm_cmpngt_ps(att, Splat(1000.0f));
-                            att = Sel(_mm_cmple_ps(att, one), one, att);
-                            f = _mm_div_ps(one, att);
-                        }
-                        const __m128 pos = _mm_cmpgt_ps(dist, zero);
-                        Lx = Sel(pos, _mm_div_ps(tLx, dist), zero);
-                        Ly = Sel(pos, _mm_div_ps(tLy, dist), zero);
-                        Lz = Sel(pos, _mm_div_ps(tLz, dist), one);
-                        if (l.type == D3DLIGHT_SPOT) {
-                            const __m128 ca = Neg(Dot3(Lx, Ly, Lz, Splat(l.dir.x), Splat(l.dir.y), Splat(l.dir.z)));
-                            inc = _mm_and_ps(inc, _mm_cmpnle_ps(ca, Splat(l.cosPhi)));
-                            const __m128 edge = _mm_and_ps(inc, _mm_cmplt_ps(ca, Splat(l.cosTheta)));
-                            if (_mm_movemask_ps(edge)) {
-                                __m128 g;
-                                if (l.v2) {
-                                    g = _mm_mul_ps(_mm_sub_ps(ca, Splat(l.cosPhi)), Splat(l.k));
-                                    if (l.falloff != 1.0f) g = Pow4(g, l.falloff, edge);
-                                } else {
-                                    g = _mm_sub_ps(one, _mm_mul_ps(_mm_sub_ps(Splat(l.cosTheta), ca), Splat(l.k)));
-                                }
-                                f = Sel(edge, _mm_mul_ps(f, g), f);
-                            }
-                        }
-                    } else {
-                        continue;  // no lighting function
-                    }
-                    const __m128 nl = Dot3(Nx, Ny, Nz, Lx, Ly, Lz);
-                    inc = _mm_and_ps(inc, _mm_cmpnle_ps(nl, zero));
-                    if (!_mm_movemask_ps(inc)) continue;
-                    dr = Sel(inc, _mm_add_ps(dr, _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(Splat(l.color.r), mdr), nl), f)), dr);
-                    dg = Sel(inc, _mm_add_ps(dg, _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(Splat(l.color.g), mdg), nl), f)), dg);
-                    db = Sel(inc, _mm_add_ps(db, _mm_mul_ps(_mm_mul_ps(_mm_mul_ps(Splat(l.color.b), mdb), nl), f)), db);
-                    if (spec && !l.noSpec) {
-                        __m128 Hx = _mm_add_ps(Lx, Vx), Hy = _mm_add_ps(Ly, Vy), Hz = _mm_add_ps(Lz, Vz);
-                        Norm3(&Hx, &Hy, &Hz);
-                        const __m128 nh = Dot3(Nx, Ny, Nz, Hx, Hy, Hz);
-                        const __m128 lit = _mm_and_ps(inc, _mm_cmpgt_ps(nh, zero));
-                        if (_mm_movemask_ps(lit)) {
-                            const __m128 k = _mm_mul_ps(Pow4(nh, mat.dvPower, lit), f);
-                            sr = Sel(lit, _mm_add_ps(sr, _mm_mul_ps(_mm_mul_ps(Splat(l.color.r), msr), k)), sr);
-                            sg = Sel(lit, _mm_add_ps(sg, _mm_mul_ps(_mm_mul_ps(Splat(l.color.g), msg), k)), sg);
-                            sb = Sel(lit, _mm_add_ps(sb, _mm_mul_ps(_mm_mul_ps(Splat(l.color.b), msb), k)), sb);
-                        }
-                    }
-                }
-                ToArgb4(dr, dg, db, mda, diffuse);
-                ToArgb4(sr, sg, sb, zero, specular);
-            }
-            if (fog) {
-                const __m128 dist = rangeFog ? _mm_sqrt_ps(Dot3(Px, Py, Pz, Px, Py, Pz)) : Pz;
-                __m128 f = one;
-                const DWORD mode = d->ls.fogMode;
-                if (mode == D3DFOG_LINEAR) {
-                    f = fe != fs ? _mm_div_ps(_mm_sub_ps(Splat(fe), dist), Splat(fe - fs))
-                                 : Sel(_mm_cmplt_ps(dist, Splat(fs)), one, zero);
-                } else if (mode == D3DFOG_EXP || mode == D3DFOG_EXP2) {
-                    f = PerLane(dist, _mm_cmpeq_ps(zero, zero), [&](float dd, int) {
-                        return mode == D3DFOG_EXP ? expf(-dd * fd) : expf(-(dd * fd) * (dd * fd));
-                    });
-                }
-                // std::clamp(f, 0, 1) * 255 + 0.5, truncated, into the alpha (a NaN stays NaN
-                // through the clamp and truncates to 0x80000000, as TruncToDword: alpha 0).
-                const __m128 c = Sel(_mm_cmplt_ps(f, zero), zero, Sel(_mm_cmplt_ps(one, f), one, f));
-                const __m128i fa = _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, Splat(255.0f)), Splat(0.5f))), 24);
-                __m128i sp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(specular));
-                sp = _mm_or_si128(_mm_and_si128(sp, _mm_set1_epi32(0x00FFFFFF)), fa);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(specular), sp);
-            }
+            const uint8_t* v[4] = {x.Src(i), x.Src(i + 1), x.Src(i + 2), x.Src(i + 3)};
+            DWORD diffuse[4], specular[4];
+            for (int k = 0; k < 4; k++) diffuse[k] = x.Diffuse(v[k]), specular[k] = x.Specular(v[k]);
+            __m128 px, py, pz;
+            Vec3x4 P;
+            Load3(v, 0, &px, &py, &pz);
+            Xform3(px, py, pz, x.wv, true, &P.x, &P.y, &P.z);
+            if (light) LightFour(x, v, P, diffuse, specular);
+            if (fog) FogFour(x, P, specular);
             for (int k = 0; k < 4; k++) {
                 PVert& o = out[i + k];
                 o.diffuse = diffuse[k];
@@ -567,12 +613,23 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
             }
         }
     }
-    for (; i < aTo; i++) attributes(i);
-    if (extents) memcpy(d->ext, ext, sizeof(ext));
-    if (clip && n) d->status = MergeClipStatus(d->status, orCodes, andCodes);
-    return orCodes;
+    for (; i < aTo; i++) {
+        const uint8_t* v = x.Src(i);
+        const float* p = reinterpret_cast<const float*>(v);
+        DWORD diffuse = x.Diffuse(v), specular = x.Specular(v);
+        Vec3 P = {0, 0, 0};
+        if (light || fog) P = XformPoint({p[0], p[1], p[2]}, x.wv);
+        if (light) LightOne(x, v, P, &diffuse, &specular);
+        if (fog) specular = FogOne(x, P, specular);
+        PVert& o = out[i];
+        o.diffuse = diffuse;
+        o.specular = specular;
+        for (DWORD t = 0; t < in.texCount; t++) memcpy(o.tex[t], v + in.tex[t], 8);
+    }
+    if (extents) memcpy(d->ext, kept.ext, sizeof(kept.ext));
+    if (clip && n) d->status = MergeClipStatus(d->status, kept.orCodes, kept.andCodes);
+    return kept.orCodes;
 }
-
 
 // ---------------------------------------------------------------- on the GPU (gpumesh)
 // The draw of untransformed vertices by the lighting vertex shader (gpulit.cpp), with the
@@ -666,15 +723,14 @@ bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, 
     return true;
 }
 
-bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                 DWORD ni, UINT prims, bool light, const GpuContext::VbRef* vbRef) {
+bool GpuMeshDraw(Device* d, const GpuContext::DrawCall& c, bool light) {
     static float L[kLitMaxLights * 8][4];  // (g_lock held)
     GpuContext::LitParams lp;
-    if (!GpuLitParams(d, fvf, light, &lp, L)) return false;
+    if (!GpuLitParams(d, c.fvf, light, &lp, L)) return false;
     d->ctx.SetFogProjection(&d->proj._11);
     const D3DMATRIX pm = Mul(d->proj, d->map.mclip);
     d->ctx.SetWProj(&pm._11);
-    return d->ctx.DrawLit(lp, t, fvf, v, stride, n, idx, ni, prims, d->rs[7] != D3DZB_FALSE, vbRef);
+    return d->ctx.DrawLit(lp, c);
 }
 
 }  // namespace d6

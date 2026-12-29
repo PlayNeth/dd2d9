@@ -76,6 +76,10 @@ struct GpuContext::Impl final : Gpu::Owner {
     // t7 free for the depth where `depthT7`). Returns whether the shader does table fog (the
     // vertex shader is then to write t7).
     bool UsePs(bool ourVs, bool depthT7, bool ownCoords = false);  // ownCoords: stage s's in t#s
+    // UsePs's steps, in its order.
+    bool PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, PsKey* key, bool (&coordUsed)[8]) const;
+    IDirect3DPixelShader9* PsFor(const PsKey& key);
+    void SendPsConsts();
     void ReleasePs();
     // gpups' 8-bit textures (BindTextures): the stages drawn from indices and a palette,
     // their sizes; the palettes D3D9 has at samplers 8 + stage while palEpoch holds.
@@ -190,6 +194,11 @@ struct GpuContext::Impl final : Gpu::Owner {
     void SendViewport();  // vp as D3D9 takes it, for the bound target
     void SendFills(GpuSurf* zs);
     void BindTextures();
+    // Its samplers' filters, for each stage.
+    void PointFilters(DWORD i);
+    void AskAnisoLimit();
+    void SmoothFilters(DWORD i, bool hasTex);
+    void StageFilters(DWORD i, const IDirect3DBaseTexture9* t);
     // The address modes ClampCutouts sets for these vertices (each stage's U and V).
     void CutoutAddr(DWORD fvf, const void* verts, UINT stride, UINT count, DWORD (&want)[8][2]) const;
     void ClampCutouts(DWORD fvf, const void* verts, UINT stride, UINT count);
@@ -214,10 +223,8 @@ struct GpuContext::Impl final : Gpu::Owner {
     void TraceDraw(const DrawFacts& f) const;
     bool BindTlVs(const DrawFacts& f);
     void Drawn(bool zEnabled, bool flat, const RECT& flatRect);
-    void ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const uint8_t* verts, UINT stride, UINT vertexCount,
-                    const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled);
-    void IssueDraw(DWORD primType, const void* verts, UINT stride, UINT vertexCount, const WORD* indices,
-                   UINT indexCount, UINT primCount, const VbRef* vb);
+    void ThickLines(GpuContext& ctx, const DrawCall& c);
+    void IssueDraw(const DrawCall& c);
     // dd2d9's vertex shaders (gpulit.cpp), released with the device.
     IDirect3DVertexShader9* litVs = nullptr;
     IDirect3DVertexShader9* tlVs = nullptr;

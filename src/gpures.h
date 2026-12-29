@@ -168,23 +168,37 @@ public:
     // flags: D3DCLEAR_TARGET 1, ZBUFFER 2, STENCIL 4. rects as RECT (= D3DRECT), clipped
     // to the viewport already; n = 0: the whole viewport.
     void Clear(DWORD n, const RECT* rects, DWORD flags, DWORD color, float z, DWORD stencil);
-    // A Direct3D 7 FVF (D3DFVF_RESERVED1 is skipped, not D3D9's PSIZE). indices: 16-bit.
+    // Vertices from a buffer the GPU may have a copy of (GpuVb): the whole buffer's memory, and
+    // where the draw's begin.
+    struct VbRef {
+        GpuVb* vb = nullptr;
+        const void* mem = nullptr;
+        UINT stride = 0, totalVerts = 0, start = 0;
+    };
+    // What a draw is called with. fvf: Direct3D 7's (D3DFVF_RESERVED1 is skipped, not D3D9's
+    // PSIZE).
+    struct DrawCall {
+        DWORD primType, fvf;
+        const void* verts;
+        UINT stride, vertexCount;
+        const WORD* indices = nullptr;  // (null: the vertices in order)
+        UINT indexCount = 0, primCount = 0;
+        bool zEnabled = false;
+        const VbRef* vb = nullptr;  // where `verts` are a buffer's
+
+        const uint8_t* Vertex(UINT i) const { return static_cast<const uint8_t*>(verts) + size_t(i) * stride; }
+        // Other vertices in place of those (a copy of them changed): no buffer's.
+        void Replace(const void* v, UINT newStride) { verts = v, stride = newStride, vb = nullptr; }
+    };
     // segs (more than one): the draws of several, their vertices one after the other and
-    // `indices` counting from the first of all; drawn as one draw where that decides nothing
+    // the indices counting from the first of all; drawn as one draw where that decides nothing
     // otherwise than drawn one by one (a 2D draw, rhw, the W scale, cut-outs' clamping), else
     // one by one. indexed: drawn alone, with its indices (else its vertices in order).
     struct DrawSeg {
         UINT firstVertex, vertexCount, firstIndex, indexCount, primCount;
         bool indexed;
     };
-    struct VbRef {
-        GpuVb* vb = nullptr;
-        const void* mem = nullptr;
-        UINT stride = 0, totalVerts = 0, start = 0;
-    };
-    void Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount, const WORD* indices,
-              UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs = nullptr, UINT segCount = 0,
-              const VbRef* vb = nullptr);
+    void Draw(const DrawCall& c, const DrawSeg* segs = nullptr, UINT segCount = 0);
     // gpulit.cpp: untransformed vertices through the lighting vertex shader.
     // toClip: the model to the game's clip space (x and y -w to w, z 0 to w) of the viewport
     // rectangle `rect` (screen x, y, width, height), or of the one SetViewport gave
@@ -209,8 +223,7 @@ public:
         DWORD planes = 0;
         float plane[6][4];
     };
-    bool DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
-                 const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const VbRef* vb = nullptr);
+    bool DrawLit(const LitParams& lp, const DrawCall& c);
     void EndScene();  // the game's EndScene: D3D9's scene closes (presentation may follow)
 
 private:

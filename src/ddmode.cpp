@@ -115,29 +115,8 @@ void DDraw::RestoreDisplay() {
     GameImageChanged();
 }
 
-HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
-    DD2D9_LOG("SetCooperativeLevel(%p, 0x%lx)%s", static_cast<void*>(hwnd), flags, version == 1 ? " (DirectDraw 1)" : "");
-    // (gdifullscreen=: a mode of dd2d9's own for a game that drew with GDI gives way to the
-    // game's own exclusive mode. Before the display lock: see gdiscreen.cpp.)
-    if (flags & DDSCL_EXCLUSIVE) GdiFullscreenYield(this);
-    DisplayGuard dg;
-    {
-        Guard l;
-        DropGdiStandIn();  // (ddgdi.cpp: made again by the next blit if it still applies)
-    }
-    // Called again from the window procedure while this runs (WM_ACTIVATEAPP from the
-    // activation below): dd2d9 ignores the inner call (ddraw.dll would run it).
-    if (inCoop_) {
-        DD2D9_LOG("  called from inside SetCooperativeLevel: ignored");
-        return DD_OK;
-    }
-    struct Busy {
-        bool& b;
-        volatile bool& taking;
-        Busy(bool& f, volatile bool& t) : b(f), taking(t) { b = true; }
-        ~Busy() { b = taking = false; }
-    } busy(inCoop_, taking_);
-    // Validation as in ddraw.dll.
+// SetCooperativeLevel's validation, as in ddraw.dll.
+HRESULT DDraw::CheckCoopLevel(HWND hwnd, DWORD flags) const {
     if (flags & ~0x3FFFu) return DDERR_INVALIDPARAMS;
     if ((flags & DDSCL_FPUSETUP) && (flags & DDSCL_FPUPRESERVE)) return DDERR_INVALIDPARAMS;
     // In ddraw.dll's order (re/spec/ddraw-object.md, SetCooperativeLevel 3-7).
@@ -171,36 +150,18 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
     }
     if ((flags & DDSCL_EXCLUSIVE) && !create && (!hwnd || (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)))
         return DDERR_INVALIDPARAMS;
-    if ((flags & DDSCL_SETFOCUSWINDOW) && !create) {
-        if (version == 1) ddraw1Coop_ = true;
-        Guard l;
-        focusWnd_ = hwnd;  // (NULL too)
-        if (hwnd) TakeWindow(hwnd);
-        GameImageChanged();
-        return DD_OK;
-    }
-    // A call through IDirectDraw (version 1) that gets past the checks gives the object
-    // the DirectDraw 1 behavior below for good, whatever interface is used afterwards;
-    // as in ddraw.dll, even if the window then can't be taken (HWNDALREADYSET).
-    if (version == 1) ddraw1Coop_ = true;
-    // A window with a dialog frame but no border is left alone, as ddraw.dll leaves it.
-    if (hwnd && !(flags & (DDSCL_SETDEVICEWINDOW | DDSCL_CREATEDEVICEWINDOW))) {
-        const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
-        if ((style & WS_DLGFRAME) && !(style & WS_BORDER)) flags |= DDSCL_NOWINDOWCHANGES;
-    }
-    // One DirectDraw object at a time has exclusive mode, and ddraw.dll refuses it to a
-    // second while the holder is in front (re/spec/ddraw-object.md, SetCooperativeLevel 10).
-    // A holder that lost activation no longer owns it there; here the new object takes over
-    // its mode and window state then (and when its window is gone or hidden).
-    DDraw* const prev = (flags & DDSCL_EXCLUSIVE) && g_exclusiveDD && g_exclusiveDD != this ? g_exclusiveDD : nullptr;
-    if (prev && !prev->suspended_ && prev->hwnd_ && IsWindow(prev->hwnd_) && IsWindowVisible(prev->hwnd_))
-        return DDERR_EXCLUSIVEMODEALREADYSET;
-    // DDSCL_CREATEDEVICEWINDOW: ddraw.dll's "DirectDrawDeviceWnd", a popup over the monitor
-    // owned by the focus window, handing it the keyboard focus. The picture goes there while it
-    // is shown (UpdateDeviceWindow); the focus window gets the rest of dd2d9's window handling.
-    // The next call with another window (NORMAL with none too) or the object's release
-    // destroys it.
-    if (create) {
+    return DD_OK;
+}
+
+// SetCooperativeLevel: the window given, or made, becomes the object's. `hwnd` is the one dd2d9
+// drives afterwards.
+// DDSCL_CREATEDEVICEWINDOW: ddraw.dll's "DirectDrawDeviceWnd", a popup over the monitor
+// owned by the focus window, handing it the keyboard focus. The picture goes there while it
+// is shown (UpdateDeviceWindow); the focus window gets the rest of dd2d9's window handling.
+// The next call with another window (NORMAL with none too) or the object's release
+// destroys it.
+HRESULT DDraw::SetGameWindows(HWND& hwnd, DWORD flags) {
+    if (flags & DDSCL_CREATEDEVICEWINDOW) {
         if (flags & DDSCL_SETFOCUSWINDOW) {
             focusWnd_ = hwnd;
             if (deviceWnd_ && IsWindow(deviceWnd_)) SetWindowLongPtrA(deviceWnd_, 0, LONG_PTR(hwnd));
@@ -225,6 +186,117 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
         lclWnd_ = hwnd;
         if (!(flags & DDSCL_SETDEVICEWINDOW)) focusWnd_ = hwnd;
     }
+    return DD_OK;
+}
+
+// SetCooperativeLevel, exclusive mode given up. restore, modeBack, restack: see there.
+void DDraw::LeaveExclusive(bool restore, bool modeBack, bool restack) {
+    FlipToGDISurface(true);  // as ddraw.dll: the screen GDI draws on is in front again
+    ExclusiveSettings(false);
+    if (restore) {
+        // Still hooked: the window covers the screen in the desktop mode before the game
+        // hears of the change (see OnDisplayChange).
+        RestoreDisplay();
+        RestoreSavedWindow(restack);
+    } else {
+        if (suspended_ && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);  // (see HookProc's WM_PAINT)
+        suspended_ = false;
+        GameImageChanged();
+        // The cursor is let go and the foreground unlocked as in ddraw.dll's leaving (even
+        // with DirectDraw 1): nothing else would (Uncover isn't run, and the window is
+        // unhooked below, so no focus change reaches OnActivate).
+        ConfineCursor(false);
+        // The window stays as it is but for being topmost, as with ddraw.dll.
+        if (restack && hwnd_ && IsWindow(hwnd_))
+            SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        DD2D9_LOG("leaving exclusive mode: the display mode stays (DirectDraw 1)");
+    }
+    UnhookWindow();
+    // Once the game has been in the background in exclusive mode, or when the desktop's
+    // display mode comes back, ddraw.dll's leaving it loses the surfaces (not with
+    // DirectDraw 1, which leaves the display alone). A lost primary isn't presented: the
+    // window, still covering the screen until the game sizes it, doesn't show the
+    // fullscreen image placed on the desktop (a black flash on Alt+Enter, JJ2+).
+    // Otherwise there is no background to be in out of exclusive mode, so they are
+    // restorable again.
+    if (restore && (backgrounded_ || modeBack)) InterlockedExchange(&deviceState_, kDevNotRestored);
+    else InterlockedCompareExchange(&deviceState_, kDevNotRestored, kDevLost);
+    focusLossOnly_ = false;  // the display mode goes back: everything
+    backgrounded_ = false;
+}
+
+// After the window is set up, as ddraw.dll: the activation (WM_ACTIVATEAPP, see
+// OnActivate) then makes it topmost.
+// From another thread than the window's, without waiting for it: its WM_ACTIVATEAPP
+// handler may call back into DirectDraw, which this thread holds.
+static void ActivateExclusiveWindow(HWND hwnd) {
+    const bool foreign = GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId();
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | (foreign ? SWP_ASYNCWINDOWPOS : 0));
+    // As ddraw.dll (FUN_7375d557): into the foreground past Windows' foreground lock, its
+    // timeout zeroed and a do-nothing mouse event making this process the last to get
+    // input. Without it a game started from Explorer can stay behind it, the keyboard
+    // going there (Nerf ArenaBlast ignored all input until Alt+Tab).
+    if (GetForegroundWindow() != hwnd) {
+        PVOID timeout = nullptr;
+        SystemParametersInfoA(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &timeout, 0);
+        SystemParametersInfoA(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, nullptr, 0);
+        mouse_event(MOUSEEVENTF_WHEEL, 0, 0, 0, 0);
+        SetForegroundWindow(hwnd);
+        SystemParametersInfoA(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, timeout, 0);
+        DD2D9_LOG("exclusive mode: window %p brought to the foreground (%s)", static_cast<void*>(hwnd),
+                  GetForegroundWindow() == hwnd ? "done" : "refused");
+    }
+}
+
+HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
+    DD2D9_LOG("SetCooperativeLevel(%p, 0x%lx)%s", static_cast<void*>(hwnd), flags, version == 1 ? " (DirectDraw 1)" : "");
+    // (gdifullscreen=: a mode of dd2d9's own for a game that drew with GDI gives way to the
+    // game's own exclusive mode. Before the display lock: see gdiscreen.cpp.)
+    if (flags & DDSCL_EXCLUSIVE) GdiFullscreenYield(this);
+    DisplayGuard dg;
+    {
+        Guard l;
+        DropGdiStandIn();  // (ddgdi.cpp: made again by the next blit if it still applies)
+    }
+    // Called again from the window procedure while this runs (WM_ACTIVATEAPP from the
+    // activation below): dd2d9 ignores the inner call (ddraw.dll would run it).
+    if (inCoop_) {
+        DD2D9_LOG("  called from inside SetCooperativeLevel: ignored");
+        return DD_OK;
+    }
+    struct Busy {
+        bool& b;
+        volatile bool& taking;
+        Busy(bool& f, volatile bool& t) : b(f), taking(t) { b = true; }
+        ~Busy() { b = taking = false; }
+    } busy(inCoop_, taking_);
+    if (HRESULT hr = CheckCoopLevel(hwnd, flags); FAILED(hr)) return hr;
+    const bool create = (flags & DDSCL_CREATEDEVICEWINDOW) != 0;
+    if ((flags & DDSCL_SETFOCUSWINDOW) && !create) {
+        if (version == 1) ddraw1Coop_ = true;
+        Guard l;
+        focusWnd_ = hwnd;  // (NULL too)
+        if (hwnd) TakeWindow(hwnd);
+        GameImageChanged();
+        return DD_OK;
+    }
+    // A call through IDirectDraw (version 1) that gets past the checks gives the object
+    // the DirectDraw 1 behavior below for good, whatever interface is used afterwards;
+    // as in ddraw.dll, even if the window then can't be taken (HWNDALREADYSET).
+    if (version == 1) ddraw1Coop_ = true;
+    // A window with a dialog frame but no border is left alone, as ddraw.dll leaves it.
+    if (hwnd && !(flags & (DDSCL_SETDEVICEWINDOW | DDSCL_CREATEDEVICEWINDOW))) {
+        const LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+        if ((style & WS_DLGFRAME) && !(style & WS_BORDER)) flags |= DDSCL_NOWINDOWCHANGES;
+    }
+    // One DirectDraw object at a time has exclusive mode, and ddraw.dll refuses it to a
+    // second while the holder is in front (re/spec/ddraw-object.md, SetCooperativeLevel 10).
+    // A holder that lost activation no longer owns it there; here the new object takes over
+    // its mode and window state then (and when its window is gone or hidden).
+    DDraw* const prev = (flags & DDSCL_EXCLUSIVE) && g_exclusiveDD && g_exclusiveDD != this ? g_exclusiveDD : nullptr;
+    if (prev && !prev->suspended_ && prev->hwnd_ && IsWindow(prev->hwnd_) && IsWindowVisible(prev->hwnd_))
+        return DDERR_EXCLUSIVEMODEALREADYSET;
+    if (HRESULT hr = SetGameWindows(hwnd, flags); FAILED(hr)) return hr;
     // As ddraw.dll: exclusive mode stays on its window until the game goes back to normal.
     if ((flags & DDSCL_EXCLUSIVE) && Exclusive() && hwnd != hwnd_) return DDERR_HWNDALREADYSET;
 
@@ -242,40 +314,7 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
     // left alone, and borderless didn't cover it regardless (WindowChanges; coop_ is still
     // the exclusive mode's here).
     const bool restack = !(flags & DDSCL_NOWINDOWCHANGES) || ((coop_ & DDSCL_NOWINDOWCHANGES) && WindowChanges());
-    if (leaving) {
-        FlipToGDISurface(true);  // as ddraw.dll: the screen GDI draws on is in front again
-        ExclusiveSettings(false);
-        if (restore) {
-            // Still hooked: the window covers the screen in the desktop mode before the game
-            // hears of the change (see OnDisplayChange).
-            RestoreDisplay();
-            RestoreSavedWindow(restack);
-        } else {
-            if (suspended_ && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);  // (see HookProc's WM_PAINT)
-            suspended_ = false;
-            GameImageChanged();
-            // The cursor is let go and the foreground unlocked as in ddraw.dll's leaving (even
-            // with DirectDraw 1): nothing else would (Uncover isn't run, and the window is
-            // unhooked below, so no focus change reaches OnActivate).
-            ConfineCursor(false);
-            // The window stays as it is but for being topmost, as with ddraw.dll.
-            if (restack && hwnd_ && IsWindow(hwnd_))
-                SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            DD2D9_LOG("leaving exclusive mode: the display mode stays (DirectDraw 1)");
-        }
-        UnhookWindow();
-        // Once the game has been in the background in exclusive mode, or when the desktop's
-        // display mode comes back, ddraw.dll's leaving it loses the surfaces (not with
-        // DirectDraw 1, which leaves the display alone). A lost primary isn't presented: the
-        // window, still covering the screen until the game sizes it, doesn't show the
-        // fullscreen image placed on the desktop (a black flash on Alt+Enter, JJ2+).
-        // Otherwise there is no background to be in out of exclusive mode, so they are
-        // restorable again.
-        if (restore && (backgrounded_ || modeBack)) InterlockedExchange(&deviceState_, kDevNotRestored);
-        else InterlockedCompareExchange(&deviceState_, kDevNotRestored, kDevLost);
-        focusLossOnly_ = false;  // the display mode goes back: everything
-        backgrounded_ = false;
-    }
+    if (leaving) LeaveExclusive(restore, modeBack, restack);
     if (prev) TakeOverExclusive(prev, hwnd);
     // Entering exclusive mode loses the surfaces, every DirectDraw object's (those in system
     // memory aside), as in ddraw.dll.
@@ -307,28 +346,7 @@ HRESULT DDraw::SetCooperativeLevel(HWND hwnd, DWORD flags, int version) {
     }
     ApplyWindow();
     UpdateDeviceWindow();
-    // After the window is set up, as ddraw.dll: the activation (WM_ACTIVATEAPP, see
-    // OnActivate) then makes it topmost.
-    // From another thread than the window's, without waiting for it: its WM_ACTIVATEAPP
-    // handler may call back into DirectDraw, which this thread holds.
-    if (acquire) {
-        const bool foreign = GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId();
-        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | (foreign ? SWP_ASYNCWINDOWPOS : 0));
-        // As ddraw.dll (FUN_7375d557): into the foreground past Windows' foreground lock, its
-        // timeout zeroed and a do-nothing mouse event making this process the last to get
-        // input. Without it a game started from Explorer can stay behind it, the keyboard
-        // going there (Nerf ArenaBlast ignored all input until Alt+Tab).
-        if (GetForegroundWindow() != hwnd) {
-            PVOID timeout = nullptr;
-            SystemParametersInfoA(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &timeout, 0);
-            SystemParametersInfoA(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, nullptr, 0);
-            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, 0, 0);
-            SetForegroundWindow(hwnd);
-            SystemParametersInfoA(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, timeout, 0);
-            DD2D9_LOG("exclusive mode: window %p brought to the foreground (%s)", static_cast<void*>(hwnd),
-                      GetForegroundWindow() == hwnd ? "done" : "refused");
-        }
-    }
+    if (acquire) ActivateExclusiveWindow(hwnd);
     MarkDirty();
     return DD_OK;
 }

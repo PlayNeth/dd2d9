@@ -592,10 +592,33 @@ public:
     bool TargetsBusy() const;
     // deref: Device2's DrawIndexedPrimitive, which transforms only the vertices its indices
     // use when they are fewer than half (B §8.1).
-    HRESULT DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                       DWORD ni, DWORD flags, const WORD* vbClip, bool deref = false,
-                       const GpuContext::VbRef* vbRef = nullptr);
+    // (c's primitive count and zEnabled: DrawCommon's to fill in.)
+    HRESULT DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbClip = nullptr, bool deref = false);
     HRESULT ExecuteI(ExecBuf* eb, DWORD flags);
+    // ExecuteI's steps (d3d6exec.cpp): its walk, what draws the primitives waiting, and the
+    // instructions, each given its records (inside the buffer, checked).
+    struct ExecWalk;
+    HRESULT ExecInstructions(ExecWalk& w);
+    int ExecOneTransform(const WORD* ix, size_t count) const;
+    bool ExecDrawGpu(const ExecWalk& w);
+    void ExecFlush(const ExecWalk& w);
+    void ExecDraw(ExecWalk& w, D3DPRIMITIVETYPE type, const WORD* idx, DWORD ni);
+    void ExecPoints(ExecWalk& w, const uint8_t* rec, DWORD count);
+    void ExecLines(ExecWalk& w, const uint8_t* rec, DWORD count);
+    void ExecPickTriangles(const ExecWalk& w, const uint8_t* rec, DWORD count);
+    void ExecTriangles(ExecWalk& w, const uint8_t* rec, DWORD count);
+    void ExecGrowExtents(const WORD* idx, DWORD count);
+    HRESULT ExecMatrixLoad(const uint8_t* rec, DWORD count);
+    HRESULT ExecMatrixMultiply(const uint8_t* rec, DWORD count);
+    HRESULT ExecStateTransform(const uint8_t* rec, DWORD count);
+    HRESULT ExecStateLight(const uint8_t* rec, DWORD count);
+    void ExecStateRender(const uint8_t* rec, DWORD count);
+    void ExecProcessVertices(ExecWalk& w, const uint8_t* rec, DWORD count);
+    void ExecCopyVertices(ExecWalk& w, const D3DPROCESSVERTICES& p, const uint8_t* src, DWORD n);
+    void ExecTransformVertices(ExecWalk& w, const D3DPROCESSVERTICES& p, DWORD op, const uint8_t* src, DWORD n);
+    HRESULT ExecTextureLoad(const uint8_t* rec, DWORD count);
+    void ExecSpans(ExecWalk& w, const uint8_t* rec, DWORD count, size_t recSize);
+    void ExecSetStatus(const uint8_t* rec);
     void ForgetSurface(Surface* s);     // a surface it refers to is being destroyed
     void InvalidateTexHandles();        // SetRenderTarget (B §3.5)
     HRESULT SetRenderTargetI(Surface* s);
@@ -768,8 +791,7 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
 // gpumesh=on: the draw by the lighting vertex shader (false: not drawn, do it on the CPU),
 // and its constants alone.
 bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, float (*L)[4]);
-bool GpuMeshDraw(Device* d, D3DPRIMITIVETYPE t, DWORD fvf, const uint8_t* v, UINT stride, DWORD n, const WORD* idx,
-                 DWORD ni, UINT prims, bool light, const GpuContext::VbRef* vbRef = nullptr);
+bool GpuMeshDraw(Device* d, const GpuContext::DrawCall& c, bool light);
 // Draws PVerts (indexed or not): screen coordinates as they are where clip is false or every
 // vertex is inside, else clipped against XP's volume first. inside: the caller knows that
 // every vertex has clip code 0 (from TransformVerts).

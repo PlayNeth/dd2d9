@@ -62,9 +62,16 @@ private:
     bool LookAtWindow(Frame& f);
     bool DeviceReady(Frame& f);
     bool TakeFrame(Frame& f);
+    void TakeColors(Frame& f);  // TakeFrame's parts, g_lock held
+    void TakeFromGpu(Surface* p, Frame& f);
+    void TakePixels(Surface* p, Frame& f);
     void ConvertFrame(Frame& f);
     void ShowFrame(Frame& f, int64_t pacedPeriod);
     void ChooseSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f);
+    bool DrawnSource(Gpu& gpu, IDirect3DDevice9* d, Frame& f);  // ChooseSource's kinds of source
+    bool GpuConvertedSource(IDirect3DDevice9* d, Frame& f);
+    void StagingSource(IDirect3DDevice9* d, Frame& f);
+    void ShownSource(IDirect3DDevice9* d, Frame& f);
     void DrawIntoWindow(Gpu& gpu, IDirect3DDevice9* d, Frame& f);
     void PublishPresented(uint64_t seq);
     bool EnsureStaging(IDirect3DDevice9* d, UINT w, UINT h);

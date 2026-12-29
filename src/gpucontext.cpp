@@ -375,6 +375,89 @@ void GpuContext::Impl::SendFills(GpuSurf* zs) {
     SetViewport9();
 }
 
+// The indices read one by one (the shader filters what they look up).
+void GpuContext::Impl::PointFilters(DWORD i) {
+    const DWORD fs[][2] = {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
+                           {D3DSAMP_MIPFILTER, D3DTEXF_NONE}};
+    DWORD* set[] = {&minFilterSet[i], &magFilterSet[i], &mipFilterSet[i]};
+    for (int j = 0; j < 3; j++)
+        if (*set[j] != fs[j][1]) {
+            dev->SetSamplerState(i, D3DSAMPLERSTATETYPE(fs[j][0]), fs[j][1]);
+            *set[j] = fs[j][1];
+        }
+}
+
+// anisoLimit asked of the GPU.
+void GpuContext::Impl::AskAnisoLimit() {
+    D3DCAPS9 caps = {};
+    anisoLimit = 1;
+    if (SUCCEEDED(dev->GetDeviceCaps(&caps)) && (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC))
+        anisoLimit = std::max<DWORD>(1, std::min<DWORD>(DWORD(g_config.anisotropy), caps.MaxAnisotropy));
+    DD2D9_LOG("anisotropy: %lu (the GPU: up to %lu, %s)", static_cast<unsigned long>(anisoLimit),
+              static_cast<unsigned long>(caps.MaxAnisotropy),
+              (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) ? "anisotropic minification" : "none");
+}
+
+// anisotropy= and texfilter=linear: a stage's filtering, made smoother than the game's.
+void GpuContext::Impl::SmoothFilters(DWORD i, bool hasTex) {
+    if (g_config.anisotropy > 1 && !anisoLimit) AskAnisoLimit();
+    // Cut-outs (colour-keyed or with alpha: trees, fences, sprites) keep the game's
+    // filtering: made linear, their transparent texels blend into the edges (dark
+    // fringes); made anisotropic, the longer footprint reaches past their edges, wraps
+    // to the other side of the texture and draws a line of it into the transparent part
+    // (NFS III's trees), and they are mostly seen face-on, where it changes nothing.
+    const bool cutout = cutoutStage[i];
+    DWORD wantMin = minFilter[i], wantMag = magFilter[i];
+    // texfilter=linear: point-filtered textures drawn linear.
+    if (g_config.texLinear && hasTex && !cutout) {
+        if (wantMin == D3DTEXF_POINT) wantMin = D3DTEXF_LINEAR;
+        if (wantMag == D3DTEXF_POINT) wantMag = D3DTEXF_LINEAR;
+    }
+    // anisotropy=N: only where the filtering is smooth: point (pixel art, sharp on
+    // purpose) stays.
+    const bool smooth = hasTex && anisoLimit > 1 && !cutout &&
+                        (wantMin == D3DTEXF_LINEAR || wantMin == D3DTEXF_ANISOTROPIC);
+    if (smooth) wantMin = D3DTEXF_ANISOTROPIC;
+    const DWORD wantAniso = smooth ? std::max(anisoLimit, maxAniso[i]) : maxAniso[i];
+    if (wantMin != minFilterSet[i]) {
+        dev->SetSamplerState(i, D3DSAMP_MINFILTER, wantMin);
+        minFilterSet[i] = wantMin;
+    }
+    if (wantMag != magFilterSet[i]) {
+        dev->SetSamplerState(i, D3DSAMP_MAGFILTER, wantMag);
+        magFilterSet[i] = wantMag;
+    }
+    if (wantAniso != maxAnisoSet[i]) {
+        dev->SetSamplerState(i, D3DSAMP_MAXANISOTROPY, wantAniso);
+        maxAnisoSet[i] = wantAniso;
+    }
+}
+
+// A stage's filters for its texture (null: none).
+void GpuContext::Impl::StageFilters(DWORD i, const IDirect3DBaseTexture9* t) {
+    // (The game's filtering back where an 8-bit texture had it made point.)
+    if (minFilterSet[i] != minFilter[i] && !(g_config.anisotropy > 1 || g_config.texLinear)) {
+        dev->SetSamplerState(i, D3DSAMP_MINFILTER, minFilter[i]);
+        minFilterSet[i] = minFilter[i];
+    }
+    if (magFilterSet[i] != magFilter[i] && !(g_config.anisotropy > 1 || g_config.texLinear)) {
+        dev->SetSamplerState(i, D3DSAMP_MAGFILTER, magFilter[i]);
+        magFilterSet[i] = magFilter[i];
+    }
+    if (mipFilterSet[i] != mipFilter[i] && !g_config.mipmaps) {
+        dev->SetSamplerState(i, D3DSAMP_MIPFILTER, mipFilter[i]);
+        mipFilterSet[i] = mipFilter[i];
+    }
+    if (g_config.anisotropy > 1 || g_config.texLinear) SmoothFilters(i, t != nullptr);
+    if (!g_config.mipmaps) return;
+    const bool autogen = t && tex[i]->gpuTex && tex[i]->gpuTex->autogen && t == tex[i]->gpuTex->tex.tex;
+    const DWORD want = autogen && mipFilter[i] == D3DTEXF_NONE ? DWORD(D3DTEXF_LINEAR) : mipFilter[i];
+    if (want != mipFilterSet[i]) {
+        dev->SetSamplerState(i, D3DSAMP_MIPFILTER, want);
+        mipFilterSet[i] = want;
+    }
+}
+
 void GpuContext::Impl::BindTextures() {
     // Each stage's texture as this function set it last (Gpu::lastTex): set again only when
     // it changes (all 8 every draw before, most of them null).
@@ -412,78 +495,10 @@ void GpuContext::Impl::BindTextures() {
         if (pal) {
             palW[i] = UINT(tex[i]->buf->w), palH[i] = UINT(tex[i]->buf->h);
             BindPalette(i, palette);
-            // The indices read one by one (the shader filters what they look up).
-            const DWORD fs[][2] = {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
-                                   {D3DSAMP_MIPFILTER, D3DTEXF_NONE}};
-            DWORD* set[] = {&minFilterSet[i], &magFilterSet[i], &mipFilterSet[i]};
-            for (int j = 0; j < 3; j++)
-                if (*set[j] != fs[j][1]) {
-                    dev->SetSamplerState(i, D3DSAMPLERSTATETYPE(fs[j][0]), fs[j][1]);
-                    *set[j] = fs[j][1];
-                }
+            PointFilters(i);
             continue;
         }
-        // (The game's filtering back where an 8-bit texture had it made point.)
-        if (minFilterSet[i] != minFilter[i] && !(g_config.anisotropy > 1 || g_config.texLinear)) {
-            dev->SetSamplerState(i, D3DSAMP_MINFILTER, minFilter[i]);
-            minFilterSet[i] = minFilter[i];
-        }
-        if (magFilterSet[i] != magFilter[i] && !(g_config.anisotropy > 1 || g_config.texLinear)) {
-            dev->SetSamplerState(i, D3DSAMP_MAGFILTER, magFilter[i]);
-            magFilterSet[i] = magFilter[i];
-        }
-        if (mipFilterSet[i] != mipFilter[i] && !g_config.mipmaps) {
-            dev->SetSamplerState(i, D3DSAMP_MIPFILTER, mipFilter[i]);
-            mipFilterSet[i] = mipFilter[i];
-        }
-        if (g_config.anisotropy > 1 || g_config.texLinear) {
-            if (g_config.anisotropy > 1 && !anisoLimit) {
-                D3DCAPS9 caps = {};
-                anisoLimit = 1;
-                if (SUCCEEDED(dev->GetDeviceCaps(&caps)) && (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC))
-                    anisoLimit = std::max<DWORD>(1, std::min<DWORD>(DWORD(g_config.anisotropy), caps.MaxAnisotropy));
-                DD2D9_LOG("anisotropy: %lu (the GPU: up to %lu, %s)", static_cast<unsigned long>(anisoLimit),
-                          static_cast<unsigned long>(caps.MaxAnisotropy),
-                          (caps.TextureFilterCaps & D3DPTFILTERCAPS_MINFANISOTROPIC) ? "anisotropic minification" : "none");
-            }
-            // Cut-outs (colour-keyed or with alpha: trees, fences, sprites) keep the game's
-            // filtering: made linear, their transparent texels blend into the edges (dark
-            // fringes); made anisotropic, the longer footprint reaches past their edges, wraps
-            // to the other side of the texture and draws a line of it into the transparent part
-            // (NFS III's trees), and they are mostly seen face-on, where it changes nothing.
-            const bool cutout = cutoutStage[i];
-            DWORD wantMin = minFilter[i], wantMag = magFilter[i];
-            // texfilter=linear: point-filtered textures drawn linear.
-            if (g_config.texLinear && t && !cutout) {
-                if (wantMin == D3DTEXF_POINT) wantMin = D3DTEXF_LINEAR;
-                if (wantMag == D3DTEXF_POINT) wantMag = D3DTEXF_LINEAR;
-            }
-            // anisotropy=N: only where the filtering is smooth: point (pixel art, sharp on
-            // purpose) stays.
-            const bool smooth = t && anisoLimit > 1 && !cutout &&
-                                (wantMin == D3DTEXF_LINEAR || wantMin == D3DTEXF_ANISOTROPIC);
-            if (smooth) wantMin = D3DTEXF_ANISOTROPIC;
-            const DWORD wantAniso = smooth ? std::max(anisoLimit, maxAniso[i]) : maxAniso[i];
-            if (wantMin != minFilterSet[i]) {
-                dev->SetSamplerState(i, D3DSAMP_MINFILTER, wantMin);
-                minFilterSet[i] = wantMin;
-            }
-            if (wantMag != magFilterSet[i]) {
-                dev->SetSamplerState(i, D3DSAMP_MAGFILTER, wantMag);
-                magFilterSet[i] = wantMag;
-            }
-            if (wantAniso != maxAnisoSet[i]) {
-                dev->SetSamplerState(i, D3DSAMP_MAXANISOTROPY, wantAniso);
-                maxAnisoSet[i] = wantAniso;
-            }
-        }
-        if (!g_config.mipmaps) continue;
-        const bool autogen = t && tex[i]->gpuTex && tex[i]->gpuTex->autogen && t == tex[i]->gpuTex->tex.tex;
-        const DWORD want = autogen && mipFilter[i] == D3DTEXF_NONE ? DWORD(D3DTEXF_LINEAR) : mipFilter[i];
-        if (want != mipFilterSet[i]) {
-            dev->SetSamplerState(i, D3DSAMP_MIPFILTER, want);
-            mipFilterSet[i] = want;
-        }
+        StageFilters(i, t);
     }
 }
 

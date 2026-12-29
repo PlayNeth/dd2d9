@@ -150,11 +150,9 @@ void GpuContext::Impl::GamePlanes() {
     planesSent = 0;
 }
 
-bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const void* verts, UINT stride,
-                         UINT vertexCount, const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled,
-                         const VbRef* vb) {
+bool GpuContext::DrawLit(const LitParams& lp, const DrawCall& call) {
     Impl& p = *p_;
-    if (!p.dev || !primCount || !verts || !vertexCount) return true;
+    if (!p.dev || !call.primCount || !call.verts || !call.vertexCount) return true;
     LitKey* const variant = lp.variant;
     if (lp.nLights > (variant ? kLitVariantLights : kLitMaxLights)) return false;
     if (p.wEmulate && !p.wProj) return false;
@@ -189,11 +187,11 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
                 return false;
     }
     if (p.wEmulate) p.wMixed = true;
-    if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) p.ClampCutouts(fvf, verts, stride, vertexCount);
-    IDirect3DVertexDeclaration9* decl = p.Decl(fvf);
+    if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) p.ClampCutouts(call.fvf, call.verts, call.stride, call.vertexCount);
+    IDirect3DVertexDeclaration9* decl = p.Decl(call.fvf);
     if (!decl) return true;
     p.UseDecl(decl);
-    p.DepthStates(zEnabled);
+    p.DepthStates(call.zEnabled);
     p.SetClipping(p.gameClipping);
     float c[23][4];
     const float vpRect[4] = {float(p.vp.X), float(p.vp.Y), float(p.vp.Width), float(p.vp.Height)};
@@ -216,8 +214,8 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
     p.VsConstI0(count);
     p.VsConstB(b);
     if (TracingFrame())
-        DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx LIT (vertex shader) lights %u lit %d spec %d fog %d%s", primType,
-                  primCount, vertexCount, fvf, lp.nLights, lp.b[0], lp.b[1], lp.b[5], p.FogTrace().s);
+        DD2D9_LOG("drawtrace: prim %lu x%u v%u fvf 0x%lx LIT (vertex shader) lights %u lit %d spec %d fog %d%s", call.primType,
+                  call.primCount, call.vertexCount, call.fvf, lp.nLights, lp.b[0], lp.b[1], lp.b[5], p.FogTrace().s);
     // With a vertex shader D3D9 takes the user clip planes in clip space: the sent one's.
     for (DWORD i = 0; i < 6; i++) {
         if (!(lp.planes & (1u << i))) continue;
@@ -234,8 +232,8 @@ bool GpuContext::DrawLit(const LitParams& lp, DWORD primType, DWORD fvf, const v
                                  : "Direct3D 3-6 untransformed vertices");
     }
     p.gpu.OpenScene();
-    p.IssueDraw(primType, verts, stride, vertexCount, indices, indexCount, primCount, vb);
-    p.Drawn(zEnabled, false, RECT{});  // (the shader stays bound: Draw takes it off, UseVs)
+    p.IssueDraw(call);
+    p.Drawn(call.zEnabled, false, RECT{});  // (the shader stays bound: Draw takes it off, UseVs)
     return true;
 }
 

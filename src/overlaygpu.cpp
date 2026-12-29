@@ -209,6 +209,12 @@ static void WeighTexels(const OverlayLayer* l, uint32_t* argb, int first, int st
     }
 }
 
+// Of an interleaving surface's pixels `w` wide, the lines of the field `rows` (`h` of them) alone.
+static void KeepField(std::vector<uint32_t>* px, int w, int h, int rows) {
+    for (int y = 0; y < h; y++) memmove(px->data() + size_t(y) * w, px->data() + size_t(2 * y + rows) * w, size_t(w) * 4);
+    px->resize(size_t(w) * h);
+}
+
 void PrepareOverlays(OverlayGpu* g, const std::vector<OverlayLayer*>& layers, const Buffer* keyPrimary, const RECT& area,
                      const OverlayGdi* gdi) {
     if (g->layers.size() < layers.size()) g->layers.resize(layers.size());
@@ -265,14 +271,153 @@ void PrepareOverlays(OverlayGpu* g, const std::vector<OverlayLayer*>& layers, co
             }
             // The weights in the texels' alpha (the shader takes them as they are), the field's lines alone.
             if (l->TexelWeights()) WeighTexels(l, c.argb.data(), std::max(rows, 0), rows >= 0 ? 2 : 1);
-            if (rows >= 0) {
-                for (int y = 0; y < h; y++)
-                    memmove(c.argb.data() + size_t(y) * b->w, c.argb.data() + size_t(2 * y + rows) * b->w, size_t(b->w) * 4);
-                c.argb.resize(size_t(b->w) * h);
-            }
+            if (rows >= 0) KeepField(&c.argb, b->w, h, rows);
         }
         c.decoded = g->NextDecoding();
     }
+}
+
+// The overlays' pixels that changed, and their destination alpha surfaces', into their textures.
+static void UploadLayers(OverlayGpu* g, IDirect3DDevice9* d, const std::vector<OverlayLayer*>& layers) {
+    for (size_t i = 0; i < layers.size(); i++) {
+        OverlayGpu::Layer& c = g->layers[i];
+        if (c.decoded) {
+            if (c.yuv) {
+                if (!g->yuvFailed && !g->texs[i].HoldYuv(d, c.plane, c.w, c.h, c.cw, c.ch, c.decoded)) g->yuvFailed = true;
+                if (g->yuvFailed) {
+                    // No L8 textures, or no shader for them (this layer's or one before it): decoded
+                    // here for this frame, by PrepareOverlays from the next on.
+                    c.yuv = false;
+                    c.argb.resize(size_t(c.buf->w) * c.buf->h);
+                    DecodeFourCC(c.buf, reinterpret_cast<uint8_t*>(c.argb.data()), LONG(c.buf->w) * 4);
+                    if (c.rows >= 0) KeepField(&c.argb, c.w, c.h, c.rows);
+                    c.decoded = g->NextDecoding();
+                    g->texs[i].HoldArgb(d, c.argb, c.w, c.h, c.decoded);
+                }
+            } else {
+                g->texs[i].HoldArgb(d, c.argb, c.w, c.h, c.decoded);
+            }
+        }
+        if (layers[i]->alphaDestBuf && c.destDecoded) g->destTexs[i].HoldArgb(d, c.destArgb, c.destW, c.destH, c.destDecoded);
+    }
+}
+
+// The frame as converted, for the destination key (point sampled, its own pixels).
+static void HoldFrame(OverlayGpu* g, IDirect3DDevice9* d, IDirect3DSurface9* keySrc, const RECT& keyRect) {
+    const UINT fw = UINT(keyRect.right - keyRect.left), fh = UINT(keyRect.bottom - keyRect.top);
+    if (!g->frameTex || g->frameW != fw || g->frameH != fh) {
+        if (g->frameTex) g->frameTex->Release();
+        g->frameTex = nullptr;
+        if (FAILED(d->CreateTexture(fw, fh, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &g->frameTex, nullptr)))
+            g->frameTex = nullptr;
+        g->frameW = fw;
+        g->frameH = fh;
+    }
+    IDirect3DSurface9* level = nullptr;
+    if (g->frameTex && SUCCEEDED(g->frameTex->GetSurfaceLevel(0, &level))) {
+        d->StretchRect(keySrc, &keyRect, level, nullptr, D3DTEXF_POINT);
+        level->Release();
+    }
+}
+
+// What GDI drew over the frame, for the destination key.
+static void HoldGdi(OverlayGpu* g, IDirect3DDevice9* d, const OverlayGdi* gdi, unsigned gdiSeq) {
+    if (g->gdiTex && g->gdiW == gdi->w && g->gdiH == gdi->h && g->gdiSeq == gdiSeq) return;
+    if (!g->gdiTex || g->gdiW != gdi->w || g->gdiH != gdi->h) {
+        if (g->gdiTex) g->gdiTex->Release();
+        g->gdiTex = nullptr;
+        if (FAILED(d->CreateTexture(gdi->w, gdi->h, 1, D3DUSAGE_DYNAMIC, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &g->gdiTex, nullptr)))
+            g->gdiTex = nullptr;
+        g->gdiW = gdi->w;
+        g->gdiH = gdi->h;
+    }
+    D3DLOCKED_RECT lr;
+    if (g->gdiTex && SUCCEEDED(g->gdiTex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
+        for (LONG y = 0; y < gdi->h; y++)
+            memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, gdi->px + size_t(y) * gdi->w, size_t(gdi->w) * 4);
+        g->gdiTex->UnlockRect(0);
+        g->gdiSeq = gdiSeq;
+    }
+}
+
+// How a layer is drawn this frame.
+struct LayerLook {
+    bool srcKeyed, destKeyed;
+    bool byGdi;      // (destKeyed: by what GDI drew too)
+    bool destAlpha;  // weighted by its destination alpha surface's texture
+};
+
+// The shader's constants for a layer: its keys, colours and weight.
+static void SendLayer(IDirect3DDevice9* d, const OverlayLayer* l, const LayerLook& look, const uint8_t (*keyGamma)[256]) {
+    const auto [srcKeyed, destKeyed, byGdi, destAlpha] = look;
+    // A key from lo to hi, as its middle (negated) and half its width (negated); a channel's
+    // high end below its low one taken as the low one, as on the CPU (Masked).
+    auto key = [](uint32_t lo, uint32_t hi, float* mid, float* half) {
+        for (int ch = 0; ch < 3; ch++) {
+            const float a = float((lo >> (16 - 8 * ch)) & 255) / 255.0f, b = float((hi >> (16 - 8 * ch)) & 255) / 255.0f;
+            const float h = b > a ? (b - a) / 2 : 0.0f;
+            mid[ch] = -(a + h);
+            half[ch] = -h;
+        }
+        mid[3] = half[3] = 0;
+    };
+    auto gamma = [&](uint32_t v) {
+        return keyGamma ? (uint32_t(keyGamma[0][(v >> 16) & 255]) << 16) | (uint32_t(keyGamma[1][(v >> 8) & 255]) << 8) |
+                              keyGamma[2][v & 255]
+                        : v;
+    };
+    float k[9][4] = {};  // (c4: the shader's own)
+    key(l->srcKeyArgb, l->srcKeyHiArgb, k[0], k[6]);
+    key(gamma(l->destKeyArgb), gamma(l->destKeyHiArgb), k[1], k[7]);
+    key(l->destKeyArgb, l->destKeyHiArgb, k[5], k[8]);
+    k[2][0] = byGdi ? 0.0f : 10.0f;
+    k[2][1] = destKeyed ? 1.0f : 0.0f;
+    k[2][2] = -l->destEps;
+    k[3][1] = -0.5f / 255.0f;
+    k[3][2] = srcKeyed ? 1.0f : 0.0f;
+    d->SetPixelShaderConstantF(0, &k[0][0], 4);
+    d->SetPixelShaderConstantF(5, k[5], 4);
+    d->SetPixelShaderConstantF(9, &l->color.m[0][0], 3);
+    // The weight: the texel's alpha by the layer's scale and bias (as it is where the decoding
+    // put the weights there), times the destination's factor: 1 - s3's alpha (with NEG, s3's
+    // alpha), or without a destination alpha surface the constant's.
+    const bool texelWeights = l->TexelWeights();
+    const float alpha[2][4] = {{texelWeights ? 1.0f : l->alphaScale, texelWeights ? 0.0f : l->alphaBias, 0, 0},
+                               {destAlpha ? (l->alphaDestNeg ? 1.0f : -1.0f) : 0.0f,
+                                destAlpha ? (l->alphaDestNeg ? 0.0f : 1.0f) : l->alphaDest, 0, 0}};
+    d->SetPixelShaderConstantF(12, alpha[0], 2);
+}
+
+// The visible part of a layer (`vis`, of the frame's part `src`) where `dst` of the back buffer
+// shows it. c: its texture.
+static void DrawLayer(QuadPass& pass, const OverlayLayer* l, const OverlayGpu::Tex& c, const RECT& vis, const RECT& src,
+                      const RECT& dst) {
+    const LONG sw = src.right - src.left, sh = src.bottom - src.top;
+    const float kx = float(dst.right - dst.left) / float(sw), ky = float(dst.bottom - dst.top) / float(sh);
+    // Where the visible part goes in the back buffer, and the coordinates at its corners.
+    const float x0 = float(dst.left) + float(vis.left - src.left) * kx - 0.5f;
+    const float y0 = float(dst.top) + float(vis.top - src.top) * ky - 0.5f;
+    const float x1 = float(dst.left) + float(vis.right - src.left) * kx - 0.5f;
+    const float y1 = float(dst.top) + float(vis.bottom - src.top) * ky - 0.5f;
+    const float osw = float(l->src.right - l->src.left), osh = float(l->src.bottom - l->src.top);
+    const float odw = float(l->dst.right - l->dst.left), odh = float(l->dst.bottom - l->dst.top);
+    auto ou = [&](LONG x) {
+        const float t = float(x - l->dst.left) * osw / odw;
+        return ((l->ddfx & DDOVERFX_MIRRORLEFTRIGHT) ? float(l->src.right) - t : float(l->src.left) + t) / float(c.w);
+    };
+    auto ov = [&](LONG y) {
+        const float t = float(y - l->dst.top) * osh / odh - l->BobShift();
+        return ((l->ddfx & DDOVERFX_MIRRORUPDOWN) ? float(l->src.bottom) - t : float(l->src.top) + t) / float(c.h);
+    };
+    const float u0 = ou(vis.left), u1 = ou(vis.right), v0 = ov(vis.top), v1 = ov(vis.bottom);
+    const float f0 = float(vis.left - src.left) / float(sw), f1 = float(vis.right - src.left) / float(sw);
+    const float g0 = float(vis.top - src.top) / float(sh), g1 = float(vis.bottom - src.top) / float(sh);
+    // (The destination alpha surface: over the whole primary.)
+    const float a0 = float(vis.left) / float(l->destW), a1 = float(vis.right) / float(l->destW);
+    const float b0 = float(vis.top) / float(l->destH), b1 = float(vis.bottom) / float(l->destH);
+    const float q[4][10] = {{x0, y0, 0, 1, u0, v0, f0, g0, a0, b0}, {x1, y0, 0, 1, u1, v0, f1, g0, a1, b0},
+                            {x0, y1, 0, 1, u0, v1, f0, g1, a0, b1}, {x1, y1, 0, 1, u1, v1, f1, g1, a1, b1}};
+    pass.DrawUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0]));
 }
 
 bool DrawOverlaysGpu(OverlayGpu* g, Gpu& gpu, IDirect3DDevice9* d, const std::vector<OverlayLayer*>& layers,
@@ -302,74 +447,14 @@ bool DrawOverlaysGpu(OverlayGpu* g, Gpu& gpu, IDirect3DDevice9* d, const std::ve
         if (FAILED(d->CreatePixelShader(code.data(), &g->psYuv))) g->psYuv = nullptr;
         g->yuvFailed = !g->psYuv;
     }
-    // The overlays' pixels that changed, and their destination alpha surfaces'.
-    for (size_t i = 0; i < layers.size(); i++) {
-        OverlayGpu::Layer& c = g->layers[i];
-        if (c.decoded) {
-            if (c.yuv) {
-                if (!g->yuvFailed && !g->texs[i].HoldYuv(d, c.plane, c.w, c.h, c.cw, c.ch, c.decoded)) g->yuvFailed = true;
-                if (g->yuvFailed) {
-                    // No L8 textures, or no shader for them (this layer's or one before it): decoded
-                    // here for this frame, by PrepareOverlays from the next on.
-                    c.yuv = false;
-                    c.argb.resize(size_t(c.buf->w) * c.buf->h);
-                    DecodeFourCC(c.buf, reinterpret_cast<uint8_t*>(c.argb.data()), LONG(c.buf->w) * 4);
-                    if (c.rows >= 0) {
-                        for (int y = 0; y < c.h; y++)
-                            memmove(c.argb.data() + size_t(y) * c.w, c.argb.data() + size_t(2 * y + c.rows) * c.w,
-                                    size_t(c.w) * 4);
-                        c.argb.resize(size_t(c.w) * c.h);
-                    }
-                    c.decoded = g->NextDecoding();
-                    g->texs[i].HoldArgb(d, c.argb, c.w, c.h, c.decoded);
-                }
-            } else {
-                g->texs[i].HoldArgb(d, c.argb, c.w, c.h, c.decoded);
-            }
-        }
-        if (layers[i]->alphaDestBuf && c.destDecoded) g->destTexs[i].HoldArgb(d, c.destArgb, c.destW, c.destH, c.destDecoded);
-    }
+    UploadLayers(g, d, layers);
     bool anyDest = false;
     for (const OverlayLayer* l : layers) anyDest |= (l->flags & DDOVER_KEYDESTOVERRIDE) && !l->unkeyed;
-    // The frame as converted, for the destination key (point sampled, its own pixels).
-    if (anyDest && keySrc) {
-        const UINT fw = UINT(keyRect.right - keyRect.left), fh = UINT(keyRect.bottom - keyRect.top);
-        if (!g->frameTex || g->frameW != fw || g->frameH != fh) {
-            if (g->frameTex) g->frameTex->Release();
-            g->frameTex = nullptr;
-            if (FAILED(d->CreateTexture(fw, fh, 1, D3DUSAGE_RENDERTARGET, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &g->frameTex, nullptr)))
-                g->frameTex = nullptr;
-            g->frameW = fw;
-            g->frameH = fh;
-        }
-        IDirect3DSurface9* level = nullptr;
-        if (g->frameTex && SUCCEEDED(g->frameTex->GetSurfaceLevel(0, &level))) {
-            d->StretchRect(keySrc, &keyRect, level, nullptr, D3DTEXF_POINT);
-            level->Release();
-        }
-    }
+    if (anyDest && keySrc) HoldFrame(g, d, keySrc, keyRect);
     const bool useGdi = anyDest && gdi && gdi->px && gdi->w == sw && gdi->h == sh;
-    if (useGdi && (!g->gdiTex || g->gdiW != gdi->w || g->gdiH != gdi->h || g->gdiSeq != gdiSeq)) {
-        if (!g->gdiTex || g->gdiW != gdi->w || g->gdiH != gdi->h) {
-            if (g->gdiTex) g->gdiTex->Release();
-            g->gdiTex = nullptr;
-            if (FAILED(d->CreateTexture(gdi->w, gdi->h, 1, D3DUSAGE_DYNAMIC, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &g->gdiTex, nullptr)))
-                g->gdiTex = nullptr;
-            g->gdiW = gdi->w;
-            g->gdiH = gdi->h;
-        }
-        D3DLOCKED_RECT lr;
-        if (g->gdiTex && SUCCEEDED(g->gdiTex->LockRect(0, &lr, nullptr, D3DLOCK_DISCARD))) {
-            for (LONG y = 0; y < gdi->h; y++)
-                memcpy(static_cast<uint8_t*>(lr.pBits) + size_t(y) * lr.Pitch, gdi->px + size_t(y) * gdi->w, size_t(gdi->w) * 4);
-            g->gdiTex->UnlockRect(0);
-            g->gdiSeq = gdiSeq;
-        }
-    }
+    if (useGdi) HoldGdi(g, d, gdi, gdiSeq);
     QuadPass pass(gpu, d, g->ps, D3DFVF_XYZRHW | D3DFVF_TEX3);  // (t0, t1, t2: two coordinates each)
     pass.Target(bb);
-    const float dw = float(dst.right - dst.left), dh = float(dst.bottom - dst.top);
-    const float kx = dw / float(sw), ky = dh / float(sh);
     IDirect3DPixelShader9* boundPs = g->ps;
     for (size_t i = 0; i < layers.size(); i++) {
         const OverlayLayer* l = layers[i];
@@ -381,56 +466,23 @@ bool DrawOverlaysGpu(OverlayGpu* g, Gpu& gpu, IDirect3DDevice9* d, const std::ve
             d->SetPixelShader(needPs);
             boundPs = needPs;
         }
-        const bool srcKeyed = (l->flags & DDOVER_KEYSRCOVERRIDE) != 0;
-        const bool destKeyed = (l->flags & DDOVER_KEYDESTOVERRIDE) && !l->unkeyed && g->frameTex;
-        const D3DTEXTUREFILTERTYPE filt = srcKeyed ? D3DTEXF_POINT : D3DTEXF_LINEAR;
-        // (Point sampled when source-keyed: a key blurred by filtering would fringe.)
-        pass.Texture(0, c.tex, filt);
-        pass.Texture(1, destKeyed ? static_cast<IDirect3DBaseTexture9*>(g->frameTex) : c.tex);
-        pass.Texture(2, destKeyed && useGdi && g->gdiTex ? static_cast<IDirect3DBaseTexture9*>(g->gdiTex) : c.tex);
         const OverlayGpu::Tex& da = g->destTexs[i];
-        const bool destAlpha = l->alphaDestBuf && da.tex && da.uploaded;
-        pass.Texture(3, destAlpha ? da.tex : c.tex);
+        LayerLook look;
+        look.srcKeyed = (l->flags & DDOVER_KEYSRCOVERRIDE) != 0;
+        look.destKeyed = (l->flags & DDOVER_KEYDESTOVERRIDE) && !l->unkeyed && g->frameTex;
+        look.byGdi = look.destKeyed && useGdi && g->gdiTex;
+        look.destAlpha = l->alphaDestBuf && da.tex && da.uploaded;
+        // (Point sampled when source-keyed: a key blurred by filtering would fringe.)
+        const D3DTEXTUREFILTERTYPE filt = look.srcKeyed ? D3DTEXF_POINT : D3DTEXF_LINEAR;
+        pass.Texture(0, c.tex, filt);
+        pass.Texture(1, look.destKeyed ? static_cast<IDirect3DBaseTexture9*>(g->frameTex) : c.tex);
+        pass.Texture(2, look.byGdi ? static_cast<IDirect3DBaseTexture9*>(g->gdiTex) : c.tex);
+        pass.Texture(3, look.destAlpha ? da.tex : c.tex);
         if (c.yuv) {
             pass.Texture(4, c.uv[0], filt);
             pass.Texture(5, c.uv[1], filt);
         }
-        // A key from lo to hi, as its middle (negated) and half its width (negated); a channel's
-        // high end below its low one taken as the low one, as on the CPU (Masked).
-        auto key = [](uint32_t lo, uint32_t hi, float* mid, float* half) {
-            for (int ch = 0; ch < 3; ch++) {
-                const float a = float((lo >> (16 - 8 * ch)) & 255) / 255.0f, b = float((hi >> (16 - 8 * ch)) & 255) / 255.0f;
-                const float h = b > a ? (b - a) / 2 : 0.0f;
-                mid[ch] = -(a + h);
-                half[ch] = -h;
-            }
-            mid[3] = half[3] = 0;
-        };
-        auto gamma = [&](uint32_t v) {
-            return keyGamma ? (uint32_t(keyGamma[0][(v >> 16) & 255]) << 16) | (uint32_t(keyGamma[1][(v >> 8) & 255]) << 8) |
-                                  keyGamma[2][v & 255]
-                            : v;
-        };
-        float k[9][4] = {};  // (c4: the shader's own)
-        key(l->srcKeyArgb, l->srcKeyHiArgb, k[0], k[6]);
-        key(gamma(l->destKeyArgb), gamma(l->destKeyHiArgb), k[1], k[7]);
-        key(l->destKeyArgb, l->destKeyHiArgb, k[5], k[8]);
-        k[2][0] = destKeyed && useGdi && g->gdiTex ? 0.0f : 10.0f;
-        k[2][1] = destKeyed ? 1.0f : 0.0f;
-        k[2][2] = -l->destEps;
-        k[3][1] = -0.5f / 255.0f;
-        k[3][2] = srcKeyed ? 1.0f : 0.0f;
-        d->SetPixelShaderConstantF(0, &k[0][0], 4);
-        d->SetPixelShaderConstantF(5, k[5], 4);
-        d->SetPixelShaderConstantF(9, &l->color.m[0][0], 3);
-        // The weight: the texel's alpha by the layer's scale and bias (as it is where the decoding
-        // put the weights there), times the destination's factor: 1 - s3's alpha (with NEG, s3's
-        // alpha), or without a destination alpha surface the constant's.
-        const bool texelWeights = l->TexelWeights();
-        const float alpha[2][4] = {{texelWeights ? 1.0f : l->alphaScale, texelWeights ? 0.0f : l->alphaBias, 0, 0},
-                                   {destAlpha ? (l->alphaDestNeg ? 1.0f : -1.0f) : 0.0f,
-                                    destAlpha ? (l->alphaDestNeg ? 0.0f : 1.0f) : l->alphaDest, 0, 0}};
-        d->SetPixelShaderConstantF(12, alpha[0], 2);
+        SendLayer(d, l, look, keyGamma);
         // (Blended by its weight, the shader's alpha, unless it has none.)
         pass.State(D3DRS_ALPHABLENDENABLE, !l->Opaque());
         if (!l->Opaque()) {
@@ -438,30 +490,7 @@ bool DrawOverlaysGpu(OverlayGpu* g, Gpu& gpu, IDirect3DDevice9* d, const std::ve
             pass.State(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
             pass.State(D3DRS_BLENDOP, D3DBLENDOP_ADD);
         }
-        // Where the visible part goes in the back buffer, and the coordinates at its corners.
-        const float x0 = float(dst.left) + float(vis.left - src.left) * kx - 0.5f;
-        const float y0 = float(dst.top) + float(vis.top - src.top) * ky - 0.5f;
-        const float x1 = float(dst.left) + float(vis.right - src.left) * kx - 0.5f;
-        const float y1 = float(dst.top) + float(vis.bottom - src.top) * ky - 0.5f;
-        const float osw = float(l->src.right - l->src.left), osh = float(l->src.bottom - l->src.top);
-        const float odw = float(l->dst.right - l->dst.left), odh = float(l->dst.bottom - l->dst.top);
-        auto ou = [&](LONG x) {
-            const float t = float(x - l->dst.left) * osw / odw;
-            return ((l->ddfx & DDOVERFX_MIRRORLEFTRIGHT) ? float(l->src.right) - t : float(l->src.left) + t) / float(c.w);
-        };
-        auto ov = [&](LONG y) {
-            const float t = float(y - l->dst.top) * osh / odh - l->BobShift();
-            return ((l->ddfx & DDOVERFX_MIRRORUPDOWN) ? float(l->src.bottom) - t : float(l->src.top) + t) / float(c.h);
-        };
-        const float u0 = ou(vis.left), u1 = ou(vis.right), v0 = ov(vis.top), v1 = ov(vis.bottom);
-        const float f0 = float(vis.left - src.left) / float(sw), f1 = float(vis.right - src.left) / float(sw);
-        const float g0 = float(vis.top - src.top) / float(sh), g1 = float(vis.bottom - src.top) / float(sh);
-        // (The destination alpha surface: over the whole primary.)
-        const float a0 = float(vis.left) / float(l->destW), a1 = float(vis.right) / float(l->destW);
-        const float b0 = float(vis.top) / float(l->destH), b1 = float(vis.bottom) / float(l->destH);
-        const float q[4][10] = {{x0, y0, 0, 1, u0, v0, f0, g0, a0, b0}, {x1, y0, 0, 1, u1, v0, f1, g0, a1, b0},
-                                {x0, y1, 0, 1, u0, v1, f0, g1, a0, b1}, {x1, y1, 0, 1, u1, v1, f1, g1, a1, b1}};
-        pass.DrawUP(D3DPT_TRIANGLESTRIP, 2, q, sizeof(q[0]));
+        DrawLayer(pass, l, c, vis, src, dst);
     }
     gpu.CloseScene();
     return true;

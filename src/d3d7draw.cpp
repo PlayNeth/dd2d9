@@ -124,14 +124,17 @@ const WORD* Device7::SafeIndices(const WORD* idx, DWORD ni, DWORD n) {
 }
 
 // fromVB: the vertices are a vertex buffer's (a transformed one's leave the clip status alone).
-HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx,
-                            DWORD ni, bool fromVB, const GpuContext::VbRef* vbRef) try {
-    const void* const origV = v;
+HRESULT Device7::DrawCommon(GpuContext::DrawCall c, bool fromVB) try {
+    const auto t = D3DPRIMITIVETYPE(c.primType);
+    DWORD& fvf = c.fvf;
+    UINT& n = c.vertexCount;
+    const WORD*& idx = c.indices;
+    const UINT ni = c.indexCount;
     const IndexMemoScope memo;  // (SafeIndices's range, for the rest of this call)
     if (!ValidPrim(t)) return D3D_OK;  // no such primitive: XP returns D3D_OK too (what it draws is undefined, V §5.3)
-    const UINT prims = PrimCount(t, idx ? ni : n);
-    if (!prims || !n) return D3D_OK;
-    if (!v || (idx == nullptr && ni)) return DDERR_INVALIDPARAMS;
+    c.primCount = PrimCount(t, idx ? ni : n);
+    if (!c.primCount || !n) return D3D_OK;
+    if (!c.verts || (idx == nullptr && ni)) return DDERR_INVALIDPARAMS;
     if (n > 0x01000000 || ni > 0x01000000) return DDERR_INVALIDPARAMS;  // sizes that wrap a 32-bit size_t
     if (rt_->CantDraw(false)) {
         if (inScene_) lostInScene_ = true;
@@ -140,12 +143,12 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
     fvf &= ~DWORD(0xF001);  // reserved bits (D3D9's LASTBETA flags, RESERVED0)
     // (On a T&L HAL device the driver clips, and the runtime keeps no clip status: §6.)
     const bool rhw = (fvf & 0x0E) == D3DFVF_XYZRHW;
-    if (csTracking_ && kind_ != kTnLHAL && (fvf & 0x0E) && !(rhw && fromVB)) TrackClipStatus(fvf, v, stride, n);
+    if (csTracking_ && kind_ != kTnLHAL && (fvf & 0x0E) && !(rhw && fromVB)) TrackClipStatus(fvf, c.verts, c.stride, n);
     if (idx && !(idx = SafeIndices(idx, ni, n))) return DDERR_OUTOFMEMORY;
     // Lit vertices without a normal: XP lights them with a zero one (ambient and emissive
     // only); D3D9 (DXVK) leaves them unlit. Given a zero normal here.
     if (rs_[D3DRENDERSTATE_LIGHTING] == TRUE && !rhw && !(fvf & D3DFVF_NORMAL)) {
-        const UINT posSize = FvfSize(fvf & 0x0E), newStride = stride + 12;
+        const UINT posSize = FvfSize(fvf & 0x0E), newStride = c.stride + 12;
         // Indexed: only the vertices the indices reach (a VB draw often names the whole buffer
         // for a few triangles); those below the lowest are left zero, never read.
         DWORD lo = 0;
@@ -158,13 +161,12 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
         if (!Reserve(&withNormal, size_t(newStride) * n)) return DDERR_OUTOFMEMORY;
         withNormal.assign(size_t(newStride) * n, 0);
         for (DWORD i = lo; i < n; i++) {
-            const uint8_t* src = static_cast<const uint8_t*>(v) + size_t(i) * stride;
+            const uint8_t* src = c.Vertex(i);
             uint8_t* dst = withNormal.data() + size_t(i) * newStride;
             memcpy(dst, src, posSize);
-            memcpy(dst + posSize + 12, src + posSize, stride - posSize);
+            memcpy(dst + posSize + 12, src + posSize, c.stride - posSize);
         }
-        v = withNormal.data();
-        stride = newStride;
+        c.Replace(withNormal.data(), newStride);
         fvf |= D3DFVF_NORMAL;
     }
     Use u(this);
@@ -185,19 +187,18 @@ HRESULT Device7::DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT s
     // gpups with table fog: the lighting shader too, whatever the lights, so the pixel
     // shader has each pixel's depth (gpups.cpp) and the fog is the same on every D3D9.
     const bool psFog = g_config.gpuPs && !rhw && rs_[D3DRENDERSTATE_FOGENABLE] == TRUE && rs_[35] != D3DFOG_NONE;
-    const GpuContext::VbRef* const fwdVb = (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr;
+    c.zEnabled = rs_[7] != D3DZB_FALSE;
     if ((cpuLit && g_config.gpuLights) || (psFog && !cpuLit)) {
         SendFog(fvf);  // (table fog's start and end, which D3D9 takes from its states with the shader too)
-        if (LitOnGpu(t, fvf, v, stride, n, idx, ni, prims, fwdVb)) return D3D_OK;
+        if (LitOnGpu(c)) return D3D_OK;
     }
-    if (cpuLit && !LightOnCpu(&fvf, &v, &stride, &n, idx, ni)) return DDERR_OUTOFMEMORY;
+    if (cpuLit && !LightOnCpu(&c)) return DDERR_OUTOFMEMORY;
     if (const DWORD lighting = cpuLit ? DWORD(FALSE) : rs_[D3DRENDERSTATE_LIGHTING]; lighting != lightingSent_) {
         ctx_.SetRenderState(137, lighting);
         lightingSent_ = lighting;
     }
     SendFog(fvf);
-    ctx_.Draw(t, fvf, v, stride, n, idx, ni, prims, rs_[7] != D3DZB_FALSE, nullptr, 0,
-              (vbRef && vbRef->vb && v == origV) ? vbRef : nullptr);
+    ctx_.Draw(c);
     return D3D_OK;
 } catch (const std::bad_alloc&) {  // (the GPU copies of the target and the textures, the draw's scratch vertices)
     return DDERR_OUTOFMEMORY;
@@ -240,13 +241,13 @@ void Device7::SendFog(DWORD fvf) {
 HRESULT Device7::DrawPrimitive(D3DPRIMITIVETYPE t, DWORD fvf, void* v, DWORD n, DWORD) {
     Guard l;
     HoldVB(nullptr);  // drawing from its own buffer drops the device's hold on a VB
-    return DrawCommon(t, fvf, v, FvfSize(fvf), n, nullptr, 0, false);
+    return DrawCommon({DWORD(t), fvf, v, FvfSize(fvf), n}, false);
 }
 
 HRESULT Device7::DrawIndexedPrimitive(D3DPRIMITIVETYPE t, DWORD fvf, void* v, DWORD n, WORD* idx, DWORD ni, DWORD) {
     Guard l;
     HoldVB(nullptr);
-    return DrawCommon(t, fvf, v, FvfSize(fvf), n, idx, ni, false);
+    return DrawCommon({DWORD(t), fvf, v, FvfSize(fvf), n, idx, ni}, false);
 }
 
 HRESULT Device7::DrawPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIMITIVESTRIDEDDATA* d, DWORD n, DWORD) {
@@ -255,7 +256,7 @@ HRESULT Device7::DrawPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIM
     Guard l;
     HoldVB(nullptr);
     if (!Gather(fvf, *d, n, &gathered_)) return DDERR_OUTOFMEMORY;
-    return DrawCommon(t, fvf, gathered_.data(), FvfSize(fvf), n, nullptr, 0, false);
+    return DrawCommon({DWORD(t), fvf, gathered_.data(), FvfSize(fvf), n}, false);
 }
 
 HRESULT Device7::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DDRAWPRIMITIVESTRIDEDDATA* d, DWORD n,
@@ -265,7 +266,7 @@ HRESULT Device7::DrawIndexedPrimitiveStrided(D3DPRIMITIVETYPE t, DWORD fvf, D3DD
     Guard l;
     HoldVB(nullptr);
     if (!Gather(fvf, *d, n, &gathered_)) return DDERR_OUTOFMEMORY;
-    return DrawCommon(t, fvf, gathered_.data(), FvfSize(fvf), n, idx, ni, false);
+    return DrawCommon({DWORD(t), fvf, gathered_.data(), FvfSize(fvf), n, idx, ni}, false);
 }
 
 // The device holds the last VB it drew from directly (V §8.7).
@@ -515,13 +516,13 @@ HRESULT Device7::DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWOR
         if (r < 0) return DDERR_OUTOFMEMORY;
         if (r > 0)
             return clipped_.empty() ? D3D_OK
-                                    : DrawCommon(ot, vb->fvf_, clipped_.data(), vb->stride_,
-                                                 DWORD(clipped_.size() / vb->stride_), nullptr, 0, true);
+                                    : DrawCommon({DWORD(ot), vb->fvf_, clipped_.data(), vb->stride_,
+                                                  UINT(clipped_.size() / vb->stride_)}, true);
     }
-    const GpuContext::VbRef vbr = vb->gpuVb_
-                                        ? GpuContext::VbRef{vb->gpuVb_, vb->mem_.data(), vb->stride_, vb->count_, start}
-                                        : GpuContext::VbRef{};
-    return DrawCommon(t, vb->fvf_, mem, vb->stride_, n, idx, ni, true, vb->gpuVb_ ? &vbr : nullptr);
+    GpuContext::DrawCall c = {DWORD(t), vb->fvf_, mem, vb->stride_, n, idx, ni};
+    const GpuContext::VbRef ref = {vb->gpuVb_, vb->mem_.data(), vb->stride_, vb->count_, start};
+    if (vb->gpuVb_) c.vb = &ref;
+    return DrawCommon(c, true);
 }
 
 HRESULT Device7::DrawPrimitiveVB(D3DPRIMITIVETYPE t, IDirect3DVertexBuffer7* p, DWORD start, DWORD n, DWORD) {

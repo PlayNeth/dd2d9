@@ -121,12 +121,37 @@ HRESULT DDraw::EnumDisplayModes(DWORD flags, const void* filter, void* ctx, void
     return DD_OK;
 }
 
-HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
-    // As ddraw.dll: the structure of DirectX 1, 3, 5 or 6, both checked before either is written.
-    auto sizeOk = [](const DDCAPS* c) {
-        return !c || c->dwSize == 0xAC || c->dwSize == 0x13C || c->dwSize == 0x16C || c->dwSize == sizeof(DDCAPS);
-    };
-    if ((!drv && !hel) || !sizeOk(drv) || !sizeOk(hel)) return DDERR_INVALIDPARAMS;
+// GetCaps: what overlays add to the driver's caps.
+static void AddOverlayCaps(DDCAPS& c) {
+    // Overlays (overlay.cpp): emulated, any stretch, mirroring, colour keys (ranges too).
+    c.dwCaps |= DDCAPS_OVERLAY | DDCAPS_OVERLAYSTRETCH | DDCAPS_OVERLAYFOURCC;
+    c.dwCKeyCaps |= DDCKEYCAPS_DESTOVERLAY | DDCKEYCAPS_SRCOVERLAY | DDCKEYCAPS_DESTOVERLAYCLRSPACE |
+                    DDCKEYCAPS_SRCOVERLAYCLRSPACE;
+    // Bob and fields (see DrawOverlays), and the video port the Voodoo3's driver has (one
+    // that can't be made: see ddvideoport.cpp), with the autoflipping and hardware bob
+    // that go with it, as XP reported them.
+    c.dwCaps2 |= DDCAPS2_CANBOBINTERLEAVED | DDCAPS2_CANBOBNONINTERLEAVED | DDCAPS2_CANFLIPODDEVEN |
+                 DDCAPS2_CANBOBHARDWARE | DDCAPS2_AUTOFLIPOVERLAY | DDCAPS2_VIDEOPORT | DDCAPS2_COLORCONTROLOVERLAY;
+    c.dwMaxVideoPorts = 1;
+    // Alpha, as the DirectX 7 SDK has it (the Voodoo3 has none; see OverlayLayer): the
+    // overlay's own (its format's), alpha surfaces for it and for the destination (any
+    // surface with alpha in its format), constants for both, and edge blending.
+    c.dwFXAlphaCaps |= DDFXALPHACAPS_OVERLAYALPHAPIXELS | DDFXALPHACAPS_OVERLAYALPHAPIXELSNEG |
+                       DDFXALPHACAPS_OVERLAYALPHASURFACES | DDFXALPHACAPS_OVERLAYALPHASURFACESNEG |
+                       DDFXALPHACAPS_OVERLAYALPHAEDGEBLEND;
+    c.dwAlphaOverlayConstBitDepths = DDBD_2 | DDBD_4 | DDBD_8;
+    c.dwAlphaOverlayPixelBitDepths = c.dwAlphaOverlaySurfaceBitDepths = DDBD_1 | DDBD_4 | DDBD_8;
+    c.dwFXCaps |= kOverlayFxCaps;
+    c.ddsCaps.dwCaps |= DDSCAPS_OVERLAY;
+    c.dwMaxVisibleOverlays = 16;  // (overlay.cpp's kMaxVisibleOverlays)
+    c.dwMinOverlayStretch = 1;    // thousandths (overlay.cpp's kMinStretch, kMaxStretch)
+    c.dwMaxOverlayStretch = 100000;
+    Guard l;
+    for (Surface* s : OverlayZOrder())
+        if (s->desc.ddsCaps.dwCaps & DDSCAPS_VISIBLE) c.dwCurrVisibleOverlays++;
+}
+
+static DDCAPS DriverCaps(const DDraw* dd) {
     DDCAPS c = {};
     c.dwSize = sizeof(c);
     c.dwCaps = DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_BLTSTRETCH | DDCAPS_COLORKEY | DDCAPS_PALETTE |
@@ -155,8 +180,8 @@ HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
     }
     {
         Guard l;
-        c.dwVidMemTotal = DWORD(VidMemTotal());
-        c.dwVidMemFree = VidMemFree();
+        c.dwVidMemTotal = DWORD(DDraw::VidMemTotal());
+        c.dwVidMemFree = dd->VidMemFree();
     }
     c.ddsCaps.dwCaps = DDSCAPS_BACKBUFFER | DDSCAPS_COMPLEX | DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER |
                        DDSCAPS_OFFSCREENPLAIN | DDSCAPS_PALETTE | DDSCAPS_PRIMARYSURFACE | DDSCAPS_SYSTEMMEMORY |
@@ -168,34 +193,7 @@ HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
         c.ddsCaps.dwCaps |= DDSCAPS_3DDEVICE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_MIPMAP;
         c.dwZBufferBitDepths = DDBD_16 | DDBD_24 | DDBD_32;
     }
-    if (OverlaysOffered(this)) {
-        // Overlays (overlay.cpp): emulated, any stretch, mirroring, colour keys (ranges too).
-        c.dwCaps |= DDCAPS_OVERLAY | DDCAPS_OVERLAYSTRETCH | DDCAPS_OVERLAYFOURCC;
-        c.dwCKeyCaps |= DDCKEYCAPS_DESTOVERLAY | DDCKEYCAPS_SRCOVERLAY | DDCKEYCAPS_DESTOVERLAYCLRSPACE |
-                        DDCKEYCAPS_SRCOVERLAYCLRSPACE;
-        // Bob and fields (see DrawOverlays), and the video port the Voodoo3's driver has (one
-        // that can't be made: see ddvideoport.cpp), with the autoflipping and hardware bob
-        // that go with it, as XP reported them.
-        c.dwCaps2 |= DDCAPS2_CANBOBINTERLEAVED | DDCAPS2_CANBOBNONINTERLEAVED | DDCAPS2_CANFLIPODDEVEN |
-                     DDCAPS2_CANBOBHARDWARE | DDCAPS2_AUTOFLIPOVERLAY | DDCAPS2_VIDEOPORT | DDCAPS2_COLORCONTROLOVERLAY;
-        c.dwMaxVideoPorts = 1;
-        // Alpha, as the DirectX 7 SDK has it (the Voodoo3 has none; see OverlayLayer): the
-        // overlay's own (its format's), alpha surfaces for it and for the destination (any
-        // surface with alpha in its format), constants for both, and edge blending.
-        c.dwFXAlphaCaps |= DDFXALPHACAPS_OVERLAYALPHAPIXELS | DDFXALPHACAPS_OVERLAYALPHAPIXELSNEG |
-                           DDFXALPHACAPS_OVERLAYALPHASURFACES | DDFXALPHACAPS_OVERLAYALPHASURFACESNEG |
-                           DDFXALPHACAPS_OVERLAYALPHAEDGEBLEND;
-        c.dwAlphaOverlayConstBitDepths = DDBD_2 | DDBD_4 | DDBD_8;
-        c.dwAlphaOverlayPixelBitDepths = c.dwAlphaOverlaySurfaceBitDepths = DDBD_1 | DDBD_4 | DDBD_8;
-        c.dwFXCaps |= kOverlayFxCaps;
-        c.ddsCaps.dwCaps |= DDSCAPS_OVERLAY;
-        c.dwMaxVisibleOverlays = 16;  // (overlay.cpp's kMaxVisibleOverlays)
-        c.dwMinOverlayStretch = 1;    // thousandths (overlay.cpp's kMinStretch, kMaxStretch)
-        c.dwMaxOverlayStretch = 100000;
-        Guard l;
-        for (Surface* s : OverlayZOrder())
-            if (s->desc.ddsCaps.dwCaps & DDSCAPS_VISIBLE) c.dwCurrVisibleOverlays++;
-    }
+    if (OverlaysOffered(dd)) AddOverlayCaps(c);
     c.ddsOldCaps.dwCaps = c.ddsCaps.dwCaps;  // the DirectX 5 field, same value
     c.dwSVBCaps = c.dwCaps;
     c.dwSVBCKeyCaps = c.dwCKeyCaps;
@@ -203,10 +201,12 @@ HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
     c.dwVSBCaps = c.dwCaps;
     c.dwSSBCaps = c.dwCaps;
     for (int i = 0; i < DD_ROP_SPACE; i++) c.dwSVBRops[i] = c.dwVSBRops[i] = c.dwSSBRops[i] = c.dwRops[i];
-    DD2D9_TRACE("GetCaps(%p, %p) -> dwCaps 0x%08lx, ddsCaps 0x%08lx%s", static_cast<void*>(drv),
-               static_cast<void*>(hel), c.dwCaps, c.ddsCaps.dwCaps, (c.dwCaps & DDCAPS_3D) ? " (3D)" : "");
-    // The emulation layer's (HEL) caps are a fixed set in ddraw.dll: these, the same 380
-    // bytes on two Windows XP machines with different display drivers.
+    return c;
+}
+
+// The emulation layer's (HEL) caps are a fixed set in ddraw.dll: these, the same 380
+// bytes on two Windows XP machines with different display drivers.
+static DDCAPS EmulationCaps(const DDCAPS& c) {
     DDCAPS helCaps = {};
     helCaps.dwSize = sizeof(helCaps);
     helCaps.dwCaps = (c.dwCaps & DDCAPS_3D) | DDCAPS_BLT | DDCAPS_BLTSTRETCH | DDCAPS_PALETTE | DDCAPS_COLORKEY |
@@ -226,6 +226,19 @@ HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
     helCaps.dwSVBFXCaps = helCaps.dwVSBFXCaps = helCaps.dwSSBFXCaps = helCaps.dwFXCaps;
     for (int i = 0; i < DD_ROP_SPACE; i++)
         helCaps.dwRops[i] = helCaps.dwSVBRops[i] = helCaps.dwVSBRops[i] = helCaps.dwSSBRops[i] = c.dwRops[i];
+    return helCaps;
+}
+
+HRESULT DDraw::GetCaps(DDCAPS* drv, DDCAPS* hel) {
+    // As ddraw.dll: the structure of DirectX 1, 3, 5 or 6, both checked before either is written.
+    auto sizeOk = [](const DDCAPS* c) {
+        return !c || c->dwSize == 0xAC || c->dwSize == 0x13C || c->dwSize == 0x16C || c->dwSize == sizeof(DDCAPS);
+    };
+    if ((!drv && !hel) || !sizeOk(drv) || !sizeOk(hel)) return DDERR_INVALIDPARAMS;
+    DDCAPS c = DriverCaps(this);
+    DD2D9_TRACE("GetCaps(%p, %p) -> dwCaps 0x%08lx, ddsCaps 0x%08lx%s", static_cast<void*>(drv),
+               static_cast<void*>(hel), c.dwCaps, c.ddsCaps.dwCaps, (c.dwCaps & DDCAPS_3D) ? " (3D)" : "");
+    DDCAPS helCaps = EmulationCaps(c);
     // An object limited to one side: a hardware-only one reports no surface caps for the
     // emulation; an emulation-only one has no driver, and says so.
     if (capsSide == kHardwareOnly) helCaps.ddsCaps.dwCaps = helCaps.ddsOldCaps.dwCaps = 0;
@@ -313,11 +326,92 @@ static bool DescMatches(const DDSURFACEDESC2& want, const Surface* s) {
     return true;
 }
 
+namespace {
+// EnumSurfaces' callback, given a surface (or none) and its description.
+struct EnumCaller {
+    void* callback;
+    void* ctx;
+    int version;  // the interface version called
+
+    HRESULT operator()(Surface* s, const DDSURFACEDESC2& d) const {
+        using CB = HRESULT(WINAPI*)(void*, void*, void*);
+        union {
+            DDSURFACEDESC v1;
+            DDSURFACEDESC2 v2;
+        } out;
+        if (version >= 4) {
+            out.v2.dwSize = sizeof(DDSURFACEDESC2);
+            DescOut(d, &out);
+        } else {
+            DescOutEnum(d, &out.v1);  // as ddraw.dll: the new structure cut short
+        }
+        return reinterpret_cast<CB>(callback)(s ? s->Iface(version) : nullptr, &out, ctx);
+    }
+};
+}  // namespace
+
+// EnumCreatable: one description, if a surface could be made of it.
+static void TryCreate(DDraw* dd, const DDSURFACEDESC2& d, const EnumCaller& call, int ddVersion) {
+    if (d.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) {
+        // Not really created (that would start presenting): the display's description.
+        DDSURFACEDESC2 got = {};
+        got.dwSize = sizeof(got);
+        got.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
+        DWORD w, h, bpp;
+        {
+            Guard l;
+            dd->DisplayMode(&w, &h, &bpp);
+        }
+        const Format f = Format::ForDisplayBpp(bpp);
+        got.dwWidth = w;
+        got.dwHeight = h;
+        got.lPitch = LONG(((w * f.Bytes()) + 7) & ~7u);
+        got.ddsCaps.dwCaps = d.ddsCaps.dwCaps | DDSCAPS_VISIBLE | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM;
+        f.ToDDPF(&got.ddpfPixelFormat);
+        call(nullptr, got);
+        return;
+    }
+    union {
+        DDSURFACEDESC v1;
+        DDSURFACEDESC2 v2;
+    } in;
+    in.v1.dwSize = call.version >= 4 ? sizeof(DDSURFACEDESC2) : sizeof(DDSURFACEDESC);
+    DescOut(d, &in);
+    void* iface = nullptr;
+    DDSURFACEDESC2 got;
+    // With the rules of the interface called (IDirectDraw2's, not IDirectDraw's).
+    if (FAILED(dd->CreateSurfaceImpl(&in, &iface, nullptr, ddVersion, &got))) return;
+    call(nullptr, got);
+}
+
+// The descriptions surfaces could be created with (no surface handed out): the one
+// asked for, or without a size, one for each display mode. As in ddraw.dll, the
+// callback's answer doesn't stop it.
+static HRESULT EnumCreatable(DDraw* dd, const DDSURFACEDESC2& want, const EnumCaller& call, int ddVersion) {
+    if (want.dwFlags & (DDSD_WIDTH | DDSD_HEIGHT)) {
+        TryCreate(dd, want, call, ddVersion);
+    } else {  // in the display's format, unless the game asks for another
+        std::vector<SIZE> sizes;
+        try {
+            sizes = ModeSizes();
+        } catch (const std::bad_alloc&) {
+            return DDERR_OUTOFMEMORY;
+        }
+        for (const SIZE& sz : sizes) {
+            DDSURFACEDESC2 d = want;
+            d.dwFlags |= DDSD_WIDTH | DDSD_HEIGHT;
+            d.dwWidth = DWORD(sz.cx);
+            d.dwHeight = DWORD(sz.cy);
+            TryCreate(dd, d, call, ddVersion);
+        }
+    }
+    return DD_OK;
+}
+
 // Checks in ddraw.dll's order (spec: re/spec/ddraw-object.md, EnumSurfaces). The wrapper
 // checked the filter's size for the interface version.
 HRESULT DDraw::EnumSurfaces(DWORD flags, const void* filter, void* ctx, void* callback, int version, int ddVersion) {
     if (!callback || IsBadCodePtr(reinterpret_cast<FARPROC>(callback)) || (flags & ~0x1Fu)) return DDERR_INVALIDPARAMS;
-    using CB = HRESULT(WINAPI*)(void*, void*, void*);
     DDSURFACEDESC2 want = {};
     if (filter && !DescIn(filter, &want)) return DDERR_INVALIDPARAMS;
     const bool all = flags & DDENUMSURFACES_ALL, match = flags & DDENUMSURFACES_MATCH;
@@ -335,74 +429,8 @@ HRESULT DDraw::EnumSurfaces(DWORD flags, const void* filter, void* ctx, void* ca
         if (create && (want.dwFlags & keys)) return DDERR_INVALIDPARAMS;
     }
     if (!create && !(flags & DDENUMSURFACES_DOESEXIST)) return DDERR_INVALIDPARAMS;
-    auto call = [&](Surface* s, const DDSURFACEDESC2& d) {
-        union {
-            DDSURFACEDESC v1;
-            DDSURFACEDESC2 v2;
-        } out;
-        if (version >= 4) {
-            out.v2.dwSize = sizeof(DDSURFACEDESC2);
-            DescOut(d, &out);
-        } else {
-            DescOutEnum(d, &out.v1);  // as ddraw.dll: the new structure cut short
-        }
-        return reinterpret_cast<CB>(callback)(s ? s->Iface(version) : nullptr, &out, ctx);
-    };
-    if (flags & DDENUMSURFACES_CANBECREATED) {
-        // The descriptions surfaces could be created with (no surface handed out): the one
-        // asked for, or without a size, one for each display mode. As in ddraw.dll, the
-        // callback's answer doesn't stop it.
-        auto tryCreate = [&](const DDSURFACEDESC2& d) {
-            if (d.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE) {
-                // Not really created (that would start presenting): the display's description.
-                DDSURFACEDESC2 got = {};
-                got.dwSize = sizeof(got);
-                got.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
-                DWORD w, h, bpp;
-                {
-                    Guard l;
-                    DisplayMode(&w, &h, &bpp);
-                }
-                const Format f = Format::ForDisplayBpp(bpp);
-                got.dwWidth = w;
-                got.dwHeight = h;
-                got.lPitch = LONG(((w * f.Bytes()) + 7) & ~7u);
-                got.ddsCaps.dwCaps = d.ddsCaps.dwCaps | DDSCAPS_VISIBLE | DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM;
-                f.ToDDPF(&got.ddpfPixelFormat);
-                call(nullptr, got);
-                return;
-            }
-            union {
-                DDSURFACEDESC v1;
-                DDSURFACEDESC2 v2;
-            } in;
-            in.v1.dwSize = version >= 4 ? sizeof(DDSURFACEDESC2) : sizeof(DDSURFACEDESC);
-            DescOut(d, &in);
-            void* iface = nullptr;
-            DDSURFACEDESC2 got;
-            // With the rules of the interface called (IDirectDraw2's, not IDirectDraw's).
-            if (FAILED(CreateSurfaceImpl(&in, &iface, nullptr, ddVersion, &got))) return;
-            call(nullptr, got);
-        };
-        if (want.dwFlags & (DDSD_WIDTH | DDSD_HEIGHT)) {
-            tryCreate(want);
-        } else {  // in the display's format, unless the game asks for another
-            std::vector<SIZE> sizes;
-            try {
-                sizes = ModeSizes();
-            } catch (const std::bad_alloc&) {
-                return DDERR_OUTOFMEMORY;
-            }
-            for (const SIZE& sz : sizes) {
-                DDSURFACEDESC2 d = want;
-                d.dwFlags |= DDSD_WIDTH | DDSD_HEIGHT;
-                d.dwWidth = DWORD(sz.cx);
-                d.dwHeight = DWORD(sz.cy);
-                tryCreate(d);
-            }
-        }
-        return DD_OK;
-    }
+    const EnumCaller call = {callback, ctx, version};
+    if (flags & DDENUMSURFACES_CANBECREATED) return EnumCreatable(this, want, call, ddVersion);
     // The surfaces that exist, as ddraw.dll lists them: once for each interface version of
     // theirs that is held, the one handed out last first.
     std::vector<std::pair<LONG, Surface*>> held;

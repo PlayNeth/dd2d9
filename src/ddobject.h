@@ -219,6 +219,10 @@ public:
 private:
     ~DDraw();
     void ApplyWindow();
+    void CenterWindow(LONG style, LONG exStyle, const RECT& wa);
+    void CoverScreen();
+    void FocusLost(DWORD thread);  // OnActivate's two halves
+    void SetUpAgain();
     void CoverMonitor(HWND insertAfter, UINT flags);  // client area over the monitor, frame outside
     void ConfineCursor(bool on, bool keepLock = false);  // g_displayLock held
     void Uncover();
@@ -229,6 +233,11 @@ private:
     LONG ChangeDisplay(DEVMODEW* dm, DWORD flags);  // ChangeDisplaySettingsEx, for every object
     void RestoreDisplay();
     void SaveWindow();
+    // SetCooperativeLevel's parts (ddmode.cpp; g_displayLock held).
+    HRESULT CheckCoopLevel(HWND hwnd, DWORD flags) const;
+    HRESULT SetGameWindows(HWND& hwnd, DWORD flags);
+    void LeaveExclusive(bool restore, bool modeBack, bool restack);
+    void NewPrimary(Surface* front);  // CreateSurface's; g_lock held
     void UpdateRefreshRate();
     // The display setting in effect: the one ApplyWindow used for the game's mode, or before
     // SetDisplayMode, the configured one.

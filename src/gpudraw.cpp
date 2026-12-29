@@ -391,16 +391,16 @@ struct Cutter {
 // resolution=: lines of transformed vertices, a pixel of the larger image wide by themselves, as
 // wide as the game's: each a quad over the pixels it had there (from its first to short of its
 // last, a pixel high or, steeper, wide). Not culled nor in wireframe, as lines aren't.
-void GpuContext::Impl::ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const uint8_t* verts, UINT stride, UINT vertexCount,
-                                  const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled) {
+void GpuContext::Impl::ThickLines(GpuContext& ctx, const DrawCall& c) {
     std::vector<uint8_t> quads;
-    const UINT count = indices ? indexCount : vertexCount;
-    for (UINT i = 0; i < primCount; i++) {
+    const bool strip = c.primType == D3DPT_LINESTRIP;
+    const UINT stride = c.stride, count = c.indices ? c.indexCount : c.vertexCount;
+    for (UINT i = 0; i < c.primCount; i++) {
         const UINT a = strip ? i : 2 * i, b = a + 1;
         if (b >= count) break;
-        const UINT ia = indices ? indices[a] : a, ib = indices ? indices[b] : b;
-        if (ia >= vertexCount || ib >= vertexCount) continue;
-        const uint8_t *va = verts + size_t(ia) * stride, *vb = verts + size_t(ib) * stride;
+        const UINT ia = c.indices ? c.indices[a] : a, ib = c.indices ? c.indices[b] : b;
+        if (ia >= c.vertexCount || ib >= c.vertexCount) continue;
+        const uint8_t *va = c.Vertex(ia), *vb = c.Vertex(ib);
         float pa[2], pb[2];
         memcpy(pa, va, 8);
         memcpy(pb, vb, 8);
@@ -410,11 +410,11 @@ void GpuContext::Impl::ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const 
         quads.resize(at + size_t(stride) * 6);
         const uint8_t* const from[6] = {va, vb, va, va, vb, vb};
         static const float kOut[6] = {0, 0, 1, 1, 0, 1};
-        for (int c = 0; c < 6; c++) {
-            uint8_t* const o = quads.data() + at + size_t(c) * stride;
-            memcpy(o, from[c], stride);
-            float q[2] = {from[c] == va ? pa[0] : pb[0], from[c] == va ? pa[1] : pb[1]};
-            q[across] += kOut[c];
+        for (int k = 0; k < 6; k++) {
+            uint8_t* const o = quads.data() + at + size_t(k) * stride;
+            memcpy(o, from[k], stride);
+            float q[2] = {from[k] == va ? pa[0] : pb[0], from[k] == va ? pa[1] : pb[1]};
+            q[across] += kOut[k];
             memcpy(o, q, 8);
         }
     }
@@ -422,23 +422,15 @@ void GpuContext::Impl::ThickLines(GpuContext& ctx, bool strip, DWORD fvf, const 
     if (!n) return;
     dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
-    ctx.Draw(D3DPT_TRIANGLELIST, fvf, quads.data(), stride, n, nullptr, 0, n / 3, zEnabled);
+    ctx.Draw({D3DPT_TRIANGLELIST, c.fvf, quads.data(), stride, n, nullptr, 0, n / 3, c.zEnabled});
     dev->SetRenderState(D3DRS_CULLMODE, rsMirror[D3DRS_CULLMODE]);
     dev->SetRenderState(D3DRS_FILLMODE, rsMirror[D3DRS_FILLMODE]);
 }
 
 // What a draw is made from and what its steps (GpuContext::Impl's, below, in Draw's order) find
-// out about it. The first are the call's own; the cut at depth 0 and 1 (CutDepth) and the copy
+// out about it. The call's own come first; the cut at depth 0 and 1 (CutDepth) and the copy
 // with fixed-up vertices (FixInCopy) put their own in their place.
-struct DrawFacts {
-    DWORD primType;
-    const DWORD fvf;
-    const void* verts;
-    const UINT stride;
-    UINT vertexCount;
-    const WORD* indices;
-    UINT indexCount, primCount;
-    const bool zEnabled;
+struct DrawFacts : GpuContext::DrawCall {
     const GpuContext::DrawSeg* const segs;  // several draws (null: one)
     const UINT segCount;
     const bool tl;  // transformed vertices
@@ -463,8 +455,6 @@ struct DrawFacts {
     bool useTlVs = false;  // gputl: the fix-ups by tlVs, its constants tlC (c0, c1) and tlB
     float tlC[2][4] = {};
     BOOL tlB[16] = {};
-
-    const uint8_t* Vertex(UINT i) const { return static_cast<const uint8_t*>(verts) + size_t(i) * stride; }
 };
 
 // What transformed vertices need changed (FixTransformed).
@@ -508,8 +498,8 @@ static void DrawEach(GpuContext& ctx, const DrawFacts& f) {
             own.assign(f.indices + g.firstIndex, f.indices + g.firstIndex + g.indexCount);
             for (WORD& i : own) i = WORD(i - g.firstVertex);
         }
-        ctx.Draw(f.primType, f.fvf, f.Vertex(g.firstVertex), f.stride, g.vertexCount, g.indexed ? own.data() : nullptr,
-                 g.indexed ? g.indexCount : 0, g.primCount, f.zEnabled);
+        ctx.Draw({f.primType, f.fvf, f.Vertex(g.firstVertex), f.stride, g.vertexCount, g.indexed ? own.data() : nullptr,
+                  g.indexed ? g.indexCount : 0, g.primCount, f.zEnabled});
     }
 }
 
@@ -759,7 +749,7 @@ static bool CutDepth(DrawFacts& f) {
         if (lines) cut.Line(vtx(a), vtx(b));
         else cut.Triangle(vtx(a), vtx(b), vtx(c));
     }
-    f.verts = cut.out.data();
+    f.Replace(cut.out.data(), f.stride);
     f.vertexCount = UINT(cut.out.size() / f.stride);
     f.primType = lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST;
     f.primCount = f.vertexCount / (lines ? 2 : 3);
@@ -888,7 +878,7 @@ void GpuContext::Impl::FixInCopy(DrawFacts& f, const TlFixes& fix) {
             v[1] = (v[1] + shift) * scale;
         }
     }
-    f.verts = scratch.data();
+    f.Replace(scratch.data(), stride);
 }
 
 // drawtrace=on: the draw's line in the log.
@@ -957,20 +947,17 @@ bool GpuContext::Impl::BindTlVs(const DrawFacts& f) {
     return true;
 }
 
-void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride, UINT vertexCount,
-                      const WORD* indices, UINT indexCount, UINT primCount, bool zEnabled, const DrawSeg* segs,
-                      UINT segCount, const VbRef* vb) {
+void GpuContext::Draw(const DrawCall& c, const DrawSeg* segs, UINT segCount) {
     Impl& p = *p_;
-    if (!p.dev || !primCount || !verts || !vertexCount) return;
+    if (!p.dev || !c.primCount || !c.verts || !c.vertexCount) return;
     if (segCount < 2) segs = nullptr, segCount = 0;
-    const bool tl = (fvf & 0x0E) == 0x04 && stride >= 16;
-    DrawFacts f{primType, fvf, verts, stride, vertexCount, indices, indexCount, primCount, zEnabled, segs, segCount, tl};
+    const bool tl = (c.fvf & 0x0E) == 0x04 && c.stride >= 16;
+    DrawFacts f{c, segs, segCount, tl};
     p.flat2d = false;
-    const bool lines = primType == D3DPT_LINELIST || primType == D3DPT_LINESTRIP;
+    const bool lines = c.primType == D3DPT_LINELIST || c.primType == D3DPT_LINESTRIP;
     if (tl && lines && p.gpu.drawScale > 1 && p.rt && !p.rt->buf->fmt.pal8) {
         if (segs) return DrawEach(*this, f);
-        return p.ThickLines(*this, primType == D3DPT_LINESTRIP, fvf, static_cast<const uint8_t*>(verts), stride, vertexCount,
-                            indices, indexCount, primCount, zEnabled);
+        return p.ThickLines(*this, c);
     }
 
     // What the vertices say.
@@ -991,19 +978,19 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
     if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE && !p.CutoutsFor(f)) return DrawEach(*this, f);
 
     // The states that go with the draw.
-    IDirect3DVertexDeclaration9* decl = p.Decl(fvf);
+    IDirect3DVertexDeclaration9* decl = p.Decl(c.fvf);
     if (!decl) return;
-    p.DepthStates(zEnabled);
+    p.DepthStates(c.zEnabled);
     // Transformed vertices aren't clipped: the hardware of the era clamped their depth to
     // the depth range per pixel. With clipping, D3D9 cuts triangles where their z leaves
     // [0, 1] (NFS Porsche Unleashed's sky haze, z up to 11, was cut in wedges on Intel's
     // driver); without it most drivers clamp, but not DXVK, nor Wine's own Direct3D in every
     // case: by now nothing past that range reaches it (zsplit). Their x and y stay within the
     // guard band: the game's or dd2d9's own clipper (Direct3D 3-6) sees to it.
-    p.SetClipping((fvf & 0x0E) == 0x04 ? DWORD(FALSE) : p.gameClipping);
+    p.SetClipping((c.fvf & 0x0E) == 0x04 ? DWORD(FALSE) : p.gameClipping);
     // (alternatepixelcenter, resolution=: see PixelShift.)
-    f.shift = p.PixelShift() + (tl && p.k > 1 && primType == D3DPT_POINTLIST ? 0.5f : 0.0f);  // (a point's middle)
-    if ((fvf & 0x0E) != 0x04 && p.projDirty) p.SendProjection(f.shift);
+    f.shift = p.PixelShift() + (tl && p.k > 1 && c.primType == D3DPT_POINTLIST ? 0.5f : 0.0f);  // (a point's middle)
+    if ((c.fvf & 0x0E) != 0x04 && p.projDirty) p.SendProjection(f.shift);
 
     // The vertices as Direct3D 9 is to have them, and the draw.
     if (tl && !p.FixTransformed(*this, f)) return;
@@ -1017,41 +1004,41 @@ void GpuContext::Draw(DWORD primType, DWORD fvf, const void* verts, UINT stride,
         p.UseVs(nullptr);  // (the fixed pipeline: DrawLit's shader may be bound)
     }
     if (p.planesSent) p.GamePlanes();
-    p.IssueDraw(f.primType, f.verts, stride, f.vertexCount, f.indices, f.indexCount, f.primCount,
-                (!segs && f.verts == f.gameVerts) ? vb : nullptr);
-    p.Drawn(zEnabled, f.flat2d, f.flatRect);
+    if (segs) f.vb = nullptr;
+    p.IssueDraw(f);
+    p.Drawn(c.zEnabled, f.flat2d, f.flatRect);
 }
 
-void GpuContext::Impl::IssueDraw(DWORD primType, const void* verts, UINT stride, UINT vertexCount,
-                                 const WORD* indices, UINT indexCount, UINT primCount, const VbRef* vb) {
-    const bool canVb = vb && vb->vb && stride > 0 && vb->stride == stride && vb->totalVerts > 0;
+void GpuContext::Impl::IssueDraw(const DrawCall& c) {
+    const VbRef* const vb = c.vb;
+    const bool canVb = vb && vb->vb && c.stride > 0 && vb->stride == c.stride && vb->totalVerts > 0;
     IDirect3DVertexBuffer9* d3dvb =
         canVb ? EnsureGpuVb(gpu, dev, vb->vb, vb->mem, vb->stride * vb->totalVerts) : nullptr;
-    if (indices) {
+    if (c.indices) {
         // Only the vertices the indices use are copied to the GPU (D3D9 takes them from the
         // lowest one): a few triangles from a big vertex buffer don't send all of it.
         WORD lo, hi;
-        IndexRangeOf(indices, indexCount, &lo, &hi);
+        IndexRangeOf(c.indices, c.indexCount, &lo, &hi);
         // No indices, or one past the vertices: D3D9 would read past what it copied. (The
         // callers replace such indices with vertex 0 already, as XP's runtime tolerated them.)
-        if (lo > hi || hi >= vertexCount) return;
+        if (lo > hi || hi >= c.vertexCount) return;
         const UINT numVerts = UINT(hi - lo) + 1;
         UINT ibStart = 0;
-        if (d3dvb && UploadDynIb(gpu, dev, &dynIb, &ibCap, &ibPos, indices, indexCount, &ibStart)) {
-            BindStream0(gpu, dev, d3dvb, stride);
+        if (d3dvb && UploadDynIb(gpu, dev, &dynIb, &ibCap, &ibPos, c.indices, c.indexCount, &ibStart)) {
+            BindStream0(gpu, dev, d3dvb, c.stride);
             BindIndices(gpu, dev, dynIb);
-            dev->DrawIndexedPrimitive(D3DPRIMITIVETYPE(primType), INT(vb->start), lo, numVerts, ibStart, primCount);
+            dev->DrawIndexedPrimitive(D3DPRIMITIVETYPE(c.primType), INT(vb->start), lo, numVerts, ibStart, c.primCount);
         } else {
-            dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(primType), lo, numVerts, primCount, indices, D3DFMT_INDEX16,
-                                        verts, stride);
+            dev->DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE(c.primType), lo, numVerts, c.primCount, c.indices, D3DFMT_INDEX16,
+                                        c.verts, c.stride);
             gpu.lastVbEpoch = -1;
             gpu.lastIbEpoch = -1;
         }
     } else if (d3dvb) {
-        BindStream0(gpu, dev, d3dvb, stride);
-        dev->DrawPrimitive(D3DPRIMITIVETYPE(primType), vb->start, primCount);
+        BindStream0(gpu, dev, d3dvb, c.stride);
+        dev->DrawPrimitive(D3DPRIMITIVETYPE(c.primType), vb->start, c.primCount);
     } else {
-        dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(primType), primCount, verts, stride);
+        dev->DrawPrimitiveUP(D3DPRIMITIVETYPE(c.primType), c.primCount, c.verts, c.stride);
         gpu.lastVbEpoch = -1;
     }
 }

@@ -343,11 +343,10 @@ public:
     bool lightsOver_ = false;
     bool lightsOverLogged_ = false;
     DWORD lightingSent_ = 0xFFFFFFFF;  // LIGHTING as last sent to D3D9 (off for a draw lit here)
-    bool LightOnCpu(DWORD* fvf, const void** v, UINT* stride, DWORD* n, const WORD* idx, DWORD ni);
+    bool LightOnCpu(GpuContext::DrawCall* c);
     // gpulights=on: such a draw lit by the lighting vertex shader instead (false: not
     // drawn, LightOnCpu's way then).
-    bool LitOnGpu(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
-                  UINT prims, const GpuContext::VbRef* vbRef = nullptr);
+    bool LitOnGpu(const GpuContext::DrawCall& c);
     D3DCLIPSTATUS cs_ = {};
     // The clip status drawing updates (as XP's front end): kept only once the game has asked
     // for it (GetClipStatus), as it costs a transform of every untransformed vertex drawn.
@@ -406,8 +405,8 @@ private:
     void Capture(StateBlock* b);
     HRESULT Replay(const StateBlock* b);
     DWORD NewHandle(StateBlock* b);
-    HRESULT DrawCommon(D3DPRIMITIVETYPE t, DWORD fvf, const void* v, UINT stride, DWORD n, const WORD* idx, DWORD ni,
-                       bool fromVB, const GpuContext::VbRef* vbRef = nullptr);
+    // (c's primitive count and zEnabled: DrawCommon's to fill in.)
+    HRESULT DrawCommon(GpuContext::DrawCall c, bool fromVB);
     HRESULT DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni);
     const WORD* SafeIndices(const WORD* idx, DWORD ni, DWORD n);
     DWORD ClipSpacePlanes(float (*out)[4]) const;
