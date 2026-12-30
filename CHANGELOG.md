@@ -3,6 +3,27 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.5.2
+- **MDK's Direct3D versions (`MDKD3D.EXE`, `MDKA3D3D.EXE`) no longer crash at the start.** The hardware device's
+  description named fields no driver of the time did (its transform, lighting and clipping caps, and the most
+  vertices it takes), and MDK sized its execute buffers by them: 1 KB for the 40 KB it then writes. The fields
+  named are now the ones XP and Windows 98 name with a Voodoo3, and XP in VMware (`fmtprobe`).
+- **The extents execute buffers give back (`D3DSTATUS`) are as large as `ddraw.dll`'s.** They were a pixel short on
+  each side for vertices transformed, so a game that clears and redraws only what they cover could leave a
+  line behind. `GetClipStatus` gave them short too, and left out the part of a triangle the screen's edge cuts,
+  transformed vertices (Direct3D 2 and 3), and the first draw after a `SetClipStatus` (Direct3D 7). All of it as
+  measured on XP and on Windows 98 with a Voodoo3 (`fmtprobe`'s section 44).
+- **The alpha test takes an alpha equal to its reference for equal** with Wine's own Direct3D, whose test took
+  some a hair above it: `D3DCMP_EQUAL` drew nothing, `D3DCMP_LESSEQUAL` left those pixels out and
+  `D3DCMP_GREATER` drew them. Done by dd2d9's pixel shader now, in the 256 steps the reference has, as XP and a
+  Voodoo3 do it (`fmtprobe`'s section 40). Not with `gpups=off`.
+- An indexed draw of transformed vertices from a large buffer looks only at the vertices it uses: 10 microseconds
+  a draw rather than 150 with 65,534 vertices in the buffer.
+- Tests: `losstest soak` is new: a minute of making, drawing with and releasing the same things, after which the memory,
+  handles and Direct3D 9 objects must have levelled off. `ddtest` holds lights, texture operations, the pixels
+  triangles cover, the alpha test and the extents against what XP SP3 drew and answered. `fmtprobe` asks for those (sections
+  40 to 44), takes a list of sections (`fmtprobe only 40 41`), and runs on a processor without SSE again.
+
 ## 2.5.1
 - **A window moved over another of the program's no longer leaves its picture in it.** With the primary's clipper
   on one window, the picture that follows another as it moves (since 2.5.0) went through that clipper: the
