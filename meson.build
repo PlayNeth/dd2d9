@@ -141,6 +141,7 @@ old_windows = ['-Wl,--major-os-version=4', '-Wl,--minor-os-version=0', '-Wl,--ma
                '-Wl,--minor-subsystem-version=0']
 executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp', 'tests/fmtprobe_exclusive.cpp',
   'tests/fmtprobe_tries.cpp', 'tests/fmtprobe_surfaces.cpp', 'tests/fmtprobe_screen.cpp',
+  'tests/fmtprobe_drawing.cpp', 'tests/old_cpu.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('advapi32')],
   cpp_args : old_cpu,
@@ -148,7 +149,7 @@ executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp', 'tests/fmtpr
   win_subsystem : 'windows,4.0',
   install : false)
 # fmtprobe's gamma calibrator (tests/fmtcal.cpp), put beside it.
-shared_library('fmtcal', 'tests/fmtcal.cpp',
+shared_library('fmtcal', 'tests/fmtcal.cpp', 'tests/old_cpu.cpp',
   name_prefix : '',
   cpp_args : old_cpu,
   link_args : static_link + ['-Wl,--kill-at'] + old_windows,

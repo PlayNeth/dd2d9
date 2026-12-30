@@ -25,7 +25,9 @@
 //     key-up), YUV fills and planar surfaces, the gamma calibrator (fmtcal.dll), and the
 //     primary copied to the clipboard on PrintScreen (EnablePrintScreen), and GDI's palette
 //     of an 8-bit screen beside DirectDraw's palettes, and a palette's entries read back
-//     (their peFlags).
+//     (their peFlags);
+//   - what Direct3D draws: texture stages, blends, fog, lights, the pixels covered, execute
+//     buffers (fmtprobe_drawing.cpp).
 // Each section runs in a process of its own too ("fmtprobe section N", appending to the file),
 // so that one a ddraw.dll crashes or hangs in costs only itself.
 #include "fmtprobe2.h"
@@ -1107,6 +1109,11 @@ static const Section kSections[] = {
     {"palette entries read back", PaletteFlags, 120},
     {"a windowed primary and the program's windows",
      [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { WindowedPictures(dd7); }); }, 120},
+    {"what Direct3D 7 draws", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnColours(dd7); }); }, 300},
+    {"which pixels Direct3D 7 draws", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnPixels(dd7); }); }, 300},
+    {"Direct3D 2's lights and fog", OldLights, 300},
+    {"execute buffers", ExecuteBuffers, 120},
+    {"extents and clip status", Extents, 120},
 };
 
 int SectionIndex(void (*run)()) {
@@ -1129,39 +1136,61 @@ int FmtprobeSection(const char* number, const char* path, CreateExFn createEx) {
     return 0;
 }
 
-void FmtprobeMore(const char* path) {
-    char exe[MAX_PATH];
+// Section i in a process of its own; a note in the file where it didn't end by itself.
+static void RunSection(int i, const char* path) {
+    char exe[MAX_PATH], cmd[MAX_PATH + 32], note[160] = "";
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    for (int i = 0; i < int(sizeof(kSections) / sizeof(kSections[0])); i++) {
-        char cmd[MAX_PATH + 32], note[160] = "";
-        snprintf(cmd, sizeof(cmd), "\"%s\" section %d", exe, i);
-        STARTUPINFOA si = {};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi = {};
-        if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-            snprintf(note, sizeof(note), "could not be started (%lu)", GetLastError());
-        } else {
-            DWORD code = 0;
-            if (WaitForSingleObject(pi.hProcess, kSections[i].seconds * 1000) != WAIT_OBJECT_0) {
-                TerminateProcess(pi.hProcess, 1);
-                WaitForSingleObject(pi.hProcess, 5000);
-                snprintf(note, sizeof(note), "did not finish in %lu seconds and was stopped", kSections[i].seconds);
-            } else if (GetExitCodeProcess(pi.hProcess, &code) && code) {
-                snprintf(note, sizeof(note), "ended early (exit code 0x%08lx)", code);
-            }
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
+    snprintf(cmd, sizeof(cmd), "\"%s\" section %d", exe, i);
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        snprintf(note, sizeof(note), "could not be started (%lu)", GetLastError());
+    } else {
+        DWORD code = 0;
+        if (WaitForSingleObject(pi.hProcess, kSections[i].seconds * 1000) != WAIT_OBJECT_0) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            snprintf(note, sizeof(note), "did not finish in %lu seconds and was stopped", kSections[i].seconds);
+        } else if (GetExitCodeProcess(pi.hProcess, &code) && code) {
+            snprintf(note, sizeof(note), "ended early (exit code 0x%08lx)", code);
         }
-        if (!note[0]) continue;
-        // (A section stopped in a display mode of its own: the desktop's back.)
-        ChangeDisplaySettingsA(nullptr, 0);
-        if (FILE* f = fopen(path, "a")) {
-            fprintf(f, "\n(The section \"%s\" %s.)\n", kSections[i].name, note);
-            fclose(f);
-        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
     }
+    if (!note[0]) return;
+    // (A section stopped in a display mode of its own: the desktop's back.)
+    ChangeDisplaySettingsA(nullptr, 0);
+    if (FILE* f = fopen(path, "a")) {
+        fprintf(f, "\n(The section \"%s\" %s.)\n", kSections[i].name, note);
+        fclose(f);
+    }
+}
+
+static void End(const char* path) {
     if (FILE* f = fopen(path, "a")) {
         fprintf(f, "\nEnd of the probe.\n");
         fclose(f);
     }
+}
+
+void FmtprobeMore(const char* path) {
+    for (int i = 0; i < int(sizeof(kSections) / sizeof(kSections[0])); i++) RunSection(i, path);
+    End(path);
+}
+
+void FmtprobeOnly(const char* numbers, const char* path) {
+    char* next = nullptr;
+    for (const char* p = numbers;; p = next) {
+        const long i = strtol(p, &next, 10);
+        if (next == p) break;
+        if (i < 0 || i >= long(sizeof(kSections) / sizeof(kSections[0]))) continue;
+        // (Which one, in case the machine itself doesn't come back from it.)
+        if (FILE* f = fopen(path, "a")) {
+            fprintf(f, "\n[section %ld, \"%s\"]\n", i, kSections[i].name);
+            fclose(f);
+        }
+        RunSection(int(i), path);
+    }
+    End(path);
 }

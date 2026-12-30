@@ -627,6 +627,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     char* name = strrchr(path, '\\') + 1;
     CharLowerA(name);
     const bool asked6 = strstr(cmd, "dx6") || strstr(name, "dx6");
+    // (Asked for some sections alone: FmtprobeOnly, below; they append to the same file.)
+    const char* const only = !strncmp(cmd, "only ", 5) ? cmd + 5 : nullptr;
     strcpy(name, asked6 ? "fmtprobe-dx6.txt" : "fmtprobe.txt");
     if (!strncmp(cmd, "section ", 8)) return FmtprobeSection(cmd + 8, path, found);
     char file[MAX_PATH];
@@ -637,6 +639,11 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     const HMODULE ddraw = GetModuleHandleA("ddraw.dll");
     GetModuleFileNameA(ddraw, path, MAX_PATH);
     fprintf(g_out, "ddraw.dll: %s\n", path);
+    OSVERSIONINFOA os = {};
+    os.dwOSVersionInfoSize = sizeof(os);
+    if (GetVersionExA(&os))
+        fprintf(g_out, "Windows %lu.%lu, build %u (%s) %s\n", os.dwMajorVersion, os.dwMinorVersion, unsigned(LOWORD(os.dwBuildNumber)),
+                os.dwPlatformId == VER_PLATFORM_WIN32_NT ? "NT" : "9x", os.szCSDVersion);
     const CreateExFn createEx = asked6 ? nullptr : found;
     IDirectDraw* dd1 = nullptr;
     HRESULT hr = DirectDrawCreate(nullptr, &dd1, nullptr);
@@ -670,6 +677,15 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     mode.dwSize = sizeof(mode);
     dd1->GetDisplayMode(&mode);
     fprintf(g_out, "desktop: %lux%lu, %lu bits\n", mode.dwWidth, mode.dwHeight, mode.ddpfPixelFormat.dwRGBBitCount);
+
+    if (only) {
+        if (dd7) dd7->Release();
+        if (dd4) dd4->Release();
+        dd1->Release();
+        fclose(g_out);
+        FmtprobeOnly(only, file);
+        return 0;
+    }
 
     IDirect3D7* d3d7 = nullptr;
     if (dd7) {
