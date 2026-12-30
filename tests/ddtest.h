@@ -134,3 +134,5 @@ int RunNoWindowChanges();
 int RunAudit(bool borderless);
 int RunOverlay();
 int RunMeasured();
+int RunDrawnLights();
+int RunDrawnPixels();

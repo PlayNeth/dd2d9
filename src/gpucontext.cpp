@@ -33,7 +33,7 @@ bool GpuContext::Begin(bool* fresh) {
         p_->clippingSet = 2;
         p_->psEpoch = -1;  // (another context's shader may be bound: UsePs)
         p_->palEpoch = -1;  // (and its palettes, BindPalette)
-        p_->fogOffSent = false;
+        p_->fogOffSent = p_->testOffSent = false;
         p_->fogWSet = -1;
         p_->fogStandIn = false;
         for (DWORD i = 0; i < p_->gpu.lightsTop; i++) p_->dev->LightEnable(i, FALSE);
@@ -45,7 +45,12 @@ bool GpuContext::Begin(bool* fresh) {
 
 void GpuContext::SetRenderState(DWORD state, DWORD value) {
     const bool changed = state >= 256 || p_->rsMirror[state] != value;
+    const bool alphaState = changed && (state == D3DRS_ALPHATESTENABLE || state == D3DRS_ALPHAREF || state == D3DRS_ALPHAFUNC);
+    const bool compared = alphaState && p_->AlphaCompared();
     if (state < 256) p_->rsMirror[state] = value;  // as the game set it (drawtrace)
+    // (The colour key's test goes on and off between draws: only a change UsePs would see.)
+    if (alphaState && (compared || p_->AlphaCompared())) p_->psSerial++;
+    if (state == D3DRS_ALPHATESTENABLE) p_->testOffSent = false;  // (as FOGENABLE, below)
     if (state == D3DRS_FOGENABLE) p_->fogOffSent = false;  // (D3D9 has the game's now, see UsePs)
     if (changed) switch (state) {  // what UsePs reads
         case D3DRS_FOGENABLE: case D3DRS_SPECULARENABLE: case D3DRS_FOGCOLOR: case D3DRS_FOGTABLEMODE:

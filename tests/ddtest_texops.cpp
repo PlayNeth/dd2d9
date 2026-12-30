@@ -1,8 +1,9 @@
 // ddtest texops: Direct3D 7's texture stages, specular add and table fog, drawn by dd2d9's
 // pixel shaders (gpups=on) and by D3D9's fixed pipeline (gpups=off) alike. Each case is a
 // quad of constant colours (diffuse, specular, TFACTOR, two one-colour textures) in its own
-// cell of an A8R8G8B8 target; the expected colours are dd2d9's own: Direct3D's formulas for
-// each op worked through in floats, each stage clamped to 0..1, not measured on XP.
+// cell of an A8R8G8B8 target. The expected colours: what XP SP3's RGB device drew, for the
+// operations and arguments it has (fmtprobe's section 40); for the others dd2d9's own, Direct3D's
+// formulas worked through in floats, each stage clamped to 0..1.
 #include "ddtest.h"
 
 #include <algorithm>
@@ -252,16 +253,28 @@ int RunTexOps() {
     DDSURFACEDESC2 ld = {};
     ld.dwSize = sizeof(ld);
     if (SUCCEEDED(rt->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+        // What XP SP3's RGB device drew of them (fmtprobe's section 40), where it has the op: the
+        // twenty ops in their order here, then the others by name. (Not its ADDSMOOTH, whose green
+        // ran over, nor its MODULATEALPHA_ADDCOLOR and MODULATECOLOR_ADDALPHA, which left out a term.)
+        static const DWORD kXpOps[20] = {0x8040C020, 0x60A05030, 0x30283C06, 0x6050780C, 0xC0A0F018, 0xE0E0FF50, 0x60609000,
+                                         0xC0C0FF00, 0x20007000, 0,          0x6C7C7A2A, 0x70708828, 0x726A8F27, 0xAF8FE737};
+        static const struct {
+            const char* name;
+            DWORD xp;
+        } kXpOthers[] = {{"complement texture", 0x2F771329}, {"alphareplicate", 0x60502818}, {"specular add", 0x30587C56}, {"no texture", 0x60A05030}};
         for (size_t i = 0; i < cases.size(); i++) {
             const int x = int(i % 8) * 16 + 8, y = int(i / 8) * 16 + 8;
+            DWORD xp = i < 20 ? kXpOps[i] : 0;
+            for (const auto& o : kXpOthers)
+                if (!strcmp(o.name, cases[i].name)) xp = o.xp;
             const DWORD got = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(ld.lpSurface) + y * ld.lPitch)[x];
             const Rgba e = Expected(cases[i]);
             const auto q = [](float v) { return DWORD(std::lround(Sat(v) * 255.0f)); };
-            const DWORD want = q(e.a) << 24 | q(e.r) << 16 | q(e.g) << 8 | q(e.b);
+            const DWORD want = xp ? xp : q(e.a) << 24 | q(e.r) << 16 | q(e.g) << 8 | q(e.b);
             int worst = 0;
             for (int sh = 0; sh < 32; sh += 8)
                 worst = std::max(worst, std::abs(int((got >> sh) & 0xFF) - int((want >> sh) & 0xFF)));
-            CHECK(worst <= 2, "texops: %s: 0x%08lx (dd2d9's own: 0x%08lx, within 2)", cases[i].name, got, want);
+            CHECK(worst <= 2, "texops: %s: 0x%08lx (%s: 0x%08lx, within 2)", cases[i].name, got, xp ? "XP" : "dd2d9's own", want);
         }
         rt->Unlock(nullptr);
     }
@@ -423,6 +436,56 @@ int RunTexOps() {
         }
         if (bump) bump->Release();
         if (two) two->Release();
+    }
+    // The alpha test around its reference (0x60 with alphas 0x5F, 0x60, 0x61), each function: what
+    // XP SP3's RGB device and a Voodoo3 on Windows 98 draw. The alpha from the vertices, then from
+    // a texture (0x80, against 0x7F, 0x80 and 0x81) times the vertices' 0xFF. (Without gpups the
+    // test is Direct3D 9's own, and wined3d's takes 0x60 for more than 0x60.)
+    {
+        char ps[8];
+        GetPrivateProfileStringA("dd2d9", "gpups", "on", ps, sizeof(ps), ".\\dd2d9.ini");
+        const DWORD T7 = D3DTA_TEXTURE, D7 = D3DTA_DIFFUSE;
+        dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG2);
+        dev->SetTextureStageState(0, D3DTSS_COLORARG2, D7);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, T7);
+        dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D7);
+        dev->SetRenderState(D3DRENDERSTATE_ALPHATESTENABLE, TRUE);
+        for (int textured = 0; textured < 2; textured++) {
+            dev->SetTexture(0, textured ? tex[0] : nullptr);
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET, 0, 1.0f, 0);
+            dev->BeginScene();
+            for (DWORD f = D3DCMP_NEVER; f <= D3DCMP_ALWAYS; f++)
+                for (DWORD k = 0; k < 3; k++) {
+                    dev->SetRenderState(D3DRENDERSTATE_ALPHAFUNC, f);
+                    dev->SetRenderState(D3DRENDERSTATE_ALPHAREF, textured ? 0x81 - k : 0x60);
+                    const DWORD c = (textured ? 0xFF000000 : (0x5F + k) << 24) | 0xFFFFFF;
+                    const float x0 = float(f - 1) * 16, y0 = float(k) * 16;
+                    const V q[4] = {{x0, y0, 0.5f, 1, c, 0, 0, 0}, {x0 + 16, y0, 0.5f, 1, c, 0, 1, 0},
+                                    {x0, y0 + 16, 0.5f, 1, c, 0, 0, 1}, {x0 + 16, y0 + 16, 0.5f, 1, c, 0, 1, 1}};
+                    dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1,
+                                       const_cast<V*>(q), 4, 0);
+                }
+            dev->EndScene();
+            char drawn[40] = "";
+            if (SUCCEEDED(rt->Lock(nullptr, &ld, DDLOCK_WAIT | DDLOCK_READONLY, nullptr))) {
+                char* o = drawn;
+                for (int f = 0; f < 8; f++) {
+                    for (int k = 0; k < 3; k++)
+                        *o++ = reinterpret_cast<const DWORD*>(static_cast<const BYTE*>(ld.lpSurface) + (k * 16 + 8) * ld.lPitch)[f * 16 + 8]
+                                   ? '1' : '0';
+                    *o++ = f < 7 ? ' ' : 0;
+                }
+                rt->Unlock(nullptr);
+            }
+            static const char kXp[] = "000 100 010 110 001 101 011 111";
+            if (!strcmp(ps, "off")) fprintf(g_out, "SKIP texops: the alpha test at its reference (gpups=off): %s\n", drawn);
+            else CHECK(!strcmp(drawn, kXp), "texops: the alpha test, alphas one below, at and one above its reference%s: %s (XP: %s)",
+                       textured ? ", a texture's" : "", drawn, kXp);
+        }
+        dev->SetRenderState(D3DRENDERSTATE_ALPHATESTENABLE, FALSE);
+        dev->SetTexture(0, nullptr);
     }
     // Table fog through Direct3D 7's own transform (white unlit vertices, red fog, linear
     // from 1 to 3): through a perspective projection (w = z) from w, through an orthographic

@@ -265,8 +265,9 @@ void D3d7Test::ValidateDevice() {
           ok, p0, badOp, p1, badArg, p2, badAlpha, p3, tooMany, p4, vc.wMaxTextureBlendStages);
 }
 
-// The clip status a draw leaves (GetClipStatus once first: dd2d9 tracks it from then
-// on): a triangle with one corner past the left edge, the others inside.
+// The clip status a draw leaves: a triangle with one corner past the left edge, the others inside.
+// The extents: those two a pixel wider, and to the left edge, where the part drawn ends (as XP has
+// them: ddtest_drawn.cpp).
 void D3d7Test::ClipStatus() {
     D3DMATRIX id = {};
     id._11 = id._22 = id._33 = id._44 = 1.0f;
@@ -276,7 +277,6 @@ void D3d7Test::ClipStatus() {
     dev->SetRenderState(D3DRENDERSTATE_LIGHTING, FALSE);
     dev->SetRenderState(D3DRENDERSTATE_EXTENTS, TRUE);
     D3DCLIPSTATUS cs = {};
-    dev->GetClipStatus(&cs);
     cs.dwFlags = D3DCLIPSTATUS_STATUS | D3DCLIPSTATUS_EXTENTS2;
     cs.dwStatus = D3DSTATUS_DEFAULT;  // (intersection bits all set, union none)
     cs.minx = cs.miny = 1e9f;
@@ -291,11 +291,11 @@ void D3d7Test::ClipStatus() {
     D3DCLIPSTATUS got = {};
     dev->GetClipStatus(&got);
     const float hw = w * 0.5f, hh = h * 0.5f;  // (0.5, ±0.5) on the screen
-    const bool ext = std::fabs(got.minx - (hw + 0.5f * hw)) < 1 && std::fabs(got.maxx - got.minx) < 1 &&
-                     std::fabs(got.miny - (hh - 0.5f * hh)) < 1 && std::fabs(got.maxy - (hh + 0.5f * hh)) < 1;
+    const bool ext = std::fabs(got.minx) < 0.5f && std::fabs(got.maxx - (hw + 0.5f * hw + 1)) < 0.5f &&
+                     std::fabs(got.miny - (hh - 0.5f * hh - 1)) < 0.5f && std::fabs(got.maxy - (hh + 0.5f * hh + 1)) < 0.5f;
     CHECK((got.dwStatus & 0xFFF) == D3DCLIP_LEFT && !((got.dwStatus >> 12) & 0xFFF) && ext,
-          "clip status of a draw: 0x%08lx (union LEFT, no intersection), extents %.1f..%.1f x %.1f..%.1f",
-          got.dwStatus, got.minx, got.maxx, got.miny, got.maxy);
+          "clip status of a draw: 0x%08lx (union LEFT, no intersection), extents %.1f..%.1f x %.1f..%.1f (%.1f..%.1f x %.1f..%.1f)",
+          got.dwStatus, got.minx, got.maxx, got.miny, got.maxy, 0.0f, hw * 1.5f + 1, hh * 0.5f - 1, hh * 1.5f + 1);
     // Vertex blending and a user clip plane: one weight of 0, so the second world matrix
     // (10 to the left) places every vertex, all past the left edge and behind the plane
     // x >= 0 (in world space): union and intersection both LEFT | GEN0.

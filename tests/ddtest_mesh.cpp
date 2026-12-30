@@ -1,7 +1,7 @@
 // ddtest mesh: Direct3D 3-6 untransformed vertices lit, fogged and clipped, for the vertex
 // shader (gpumesh=on) and the CPU's front end (gpumesh=off) alike. The expected colours are
-// dd2d9's own: XP's lighting models (Direct3D 3/5 and 6) worked through by hand for each case,
-// not measured on XP.
+// dd2d9's own: XP's lighting models (Direct3D 3/5 and 6) worked through by hand for each case.
+// (The ones measured on XP, and the same models: ddtest_drawn.cpp, run with these.)
 #include "ddtest.h"
 
 #include <cmath>
@@ -213,12 +213,12 @@ int RunMesh() {
         D3DCLIPSTATUS got = {};
         got.dwFlags = D3DCLIPSTATUS_STATUS | D3DCLIPSTATUS_EXTENTS2;
         dev->GetClipStatus(&got);
-        // (Inside vertices' screen positions: x 16, y 16 and 48; the one past the right edge
-        // isn't in the extents.)
+        // (The vertices inside: x 16, y 16 and 48, a pixel wider; the part drawn of what the right
+        // edge cuts: to 64. As XP has them: ddtest_drawn.cpp.)
         CHECK(SUCCEEDED(r) && (got.dwStatus & D3DSTATUS_CLIPUNIONRIGHT) && !(got.dwStatus & D3DSTATUS_CLIPUNIONLEFT) &&
-                  got.minx == 16.0f && got.maxx == 16.0f && got.miny == 16.0f && got.maxy == 48.0f,
+                  got.minx == 15.0f && got.maxx == 64.0f && got.miny == 15.0f && got.maxy == 49.0f,
               "mesh: the clip status after a triangle past the right edge: 0x%08lx (union right, not left), extents "
-              "%g,%g-%g,%g (16,16-16,48)", got.dwStatus, got.minx, got.miny, got.maxx, got.maxy);
+              "%g,%g-%g,%g (15,15-64,49)", got.dwStatus, got.minx, got.miny, got.maxx, got.maxy);
     }
     // DX6 IDirect3DDevice3: optimized VBuf through gpumesh, stage 1 TEXCOORDINDEX=0, and D3DZB_USEW
     // with a perspective projection.

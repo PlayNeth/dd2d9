@@ -206,4 +206,79 @@ bool GatherStrided(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, UIN
     return true;
 }
 
+// ---------------------------------------------------------------- extents
+
+void CutExtents::Cut(const ClipPoint* p, int n, DWORD planes) {
+    // How far inside each plane a point is, in D3DCLIP_* order (LEFT, RIGHT, TOP, BOTTOM, FRONT, BACK).
+    const auto inside = [](const ClipPoint& a, int plane) {
+        switch (plane) {
+        case 0: return a.x;
+        case 1: return a.w - a.x;
+        case 2: return a.w - a.y;
+        case 3: return a.y;
+        case 4: return a.z;
+        default: return a.w - a.z;
+        }
+    };
+    constexpr int kMost = 3 + 6;  // (a plane adds one corner at most)
+    ClipPoint poly[kMost], next[kMost];
+    std::copy(p, p + n, poly);
+    for (int plane = 0; plane < 6 && n; plane++) {
+        if (!(planes & (1u << plane))) continue;
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            const ClipPoint &a = poly[i], &b = poly[i + 1 < n ? i + 1 : 0];
+            const float da = inside(a, plane), db = inside(b, plane);
+            if (da >= 0 && m < kMost) next[m++] = a;
+            if ((da >= 0) != (db >= 0) && m < kMost) {
+                const float t = da / (da - db);
+                next[m++] = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t};
+            }
+        }
+        std::copy(next, next + m, poly);
+        n = m;
+    }
+    for (int i = 0; i < n; i++) {
+        const float rhw = poly[i].w != 0.0f ? 1.0f / poly[i].w : 2097152.0f;
+        GrowExtents(ext_, std::clamp(v_.x + v_.w * poly[i].x * rhw, v_.x, v_.x + v_.w),
+                    std::clamp(v_.y + v_.h - v_.h * poly[i].y * rhw, v_.y, v_.y + v_.h));
+    }
+}
+
+DWORD TlClipCodes(const uint8_t* v, UINT stride, DWORD n, const ViewRect& view, bool depth, float (*ext)[4], bool guardBand,
+                  WORD* codes, DWORD* andCodes) {
+    // x, y and z below their lower bounds: D3DCLIP_LEFT, TOP and FRONT, bits 0, 2 and 4; at the
+    // upper ones or past them: RIGHT, BOTTOM and BACK, the bits after those.
+    static const BYTE kSpread[8] = {0, 1, 4, 5, 16, 17, 20, 21};
+    const int tested = depth ? 7 : 3;
+    const __m128 lo = _mm_setr_ps(view.x, view.y, 0.0f, 0.0f);
+    const __m128 hi = _mm_setr_ps(view.x + view.w, view.y + view.h, 1.0f, 0.0f);
+    const __m128 sign = _mm_set1_ps(-0.0f), zero = _mm_setzero_ps();
+    const DWORD out = guardBand ? D3DCLIP_FRONT | D3DCLIP_BACK : ~DWORD(0);  // what keeps a vertex out of the extents
+    DWORD orCodes = 0, andC = 0xFFFF;
+    for (DWORD i = 0; i < n; i++) {
+        const __m128 f = _mm_loadu_ps(reinterpret_cast<const float*>(v + size_t(i) * stride));
+        const __m128 behind = _mm_cmplt_ps(_mm_shuffle_ps(f, f, 0xFF), zero);
+        const __m128 p = _mm_xor_ps(f, _mm_and_ps(behind, sign));
+        const DWORD code = DWORD(kSpread[_mm_movemask_ps(_mm_cmplt_ps(p, lo)) & tested]) |
+                           DWORD(kSpread[_mm_movemask_ps(_mm_cmpge_ps(p, hi)) & tested]) << 1;
+        if (ext && !(code & out)) GrowExtents(*ext, _mm_cvtss_f32(p), _mm_cvtss_f32(_mm_shuffle_ps(p, p, 1)));
+        orCodes |= code;
+        andC &= code;
+        if (codes) codes[i] = WORD(code);
+    }
+    *andCodes = andC;
+    return orCodes;
+}
+
+void TlCutExtents(D3DPRIMITIVETYPE type, const uint8_t* v, UINT stride, DWORD n, const WORD* idx, DWORD ni, const ViewRect& view,
+                  const WORD* codes, float (&ext)[4]) {
+    // (On the screen a line is straight as it is: w 1.)
+    const auto at = [&](DWORD i) {
+        const float* f = reinterpret_cast<const float*>(v + size_t(i) * stride);
+        return ClipPoint{(f[0] - view.x) / view.w, (view.y + view.h - f[1]) / view.h, f[2], 1.0f};
+    };
+    CutExtents(view, ext).Primitives(type, idx, idx ? ni : n, n, [&](DWORD i) { return codes[i]; }, at);
+}
+
 }  // namespace dd2d9

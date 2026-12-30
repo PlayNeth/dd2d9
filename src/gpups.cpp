@@ -14,7 +14,11 @@
 //   colour scaled by the texel's luminance);
 // - the specular colour added with SPECULARENABLE, after the stages, not clamped before fog;
 // - table fog here, from the depth of each pixel (see below), where the vertex shader gives
-//   it; else Direct3D 9's fixed fog after the shader, as before.
+//   it; else Direct3D 9's fixed fog after the shader, as before;
+// - an alpha test that compares (not ALWAYS, NEVER or against 0) done here, on the alpha in the
+//   256 steps of its reference, as XP's rasterizer and a Voodoo3 do it. Direct3D 9's own compares
+//   what the interpolation left with wined3d: 0x60 a little above 0x60 / 255, so that EQUAL drew
+//   nothing and GREATER drew it.
 //
 // Table fog's depth: the vertex shader (dd2d9's, lit.vsa or tl.vsa) writes the clip-space z
 // and w into t7; texture coordinates are interpolated with perspective, so t7.x / t7.y is the
@@ -118,10 +122,10 @@ constexpr DWORD kCur = 0, kTmp = 1, kArg1 = 2, kArg2 = 3, kRes = 4, kBump = 5, k
 // Constants: c0 TFACTOR, c1 the fog colour, c2 fog (start, end, 1 / (end - start), density),
 // c3 (0, 0.5, 1, 2), c4 (4, -0.5, -1, log2(e)), c5 (255 / 256, 1 / 512, 0.5, 0): an index's
 // palette texel; c6 + s and c14 + s: stage s's bump matrix ((00, 01, 0, 0) and (10, 11,
-// luminance scale, offset)); c22 + s and c27 + s: an 8-bit texture's size ((w, h, 0, 0) and
-// (1 / w, 1 / h, 0, 0)).
-constexpr DWORD kCTf = 0, kCFogColor = 1, kCFog = 2, kC3 = 3, kC4 = 4, kC5 = 5, kCBump0 = 6, kCBump1 = 14, kCSize = 22,
-                kCInvSize = 27;
+// luminance scale, offset)), c6's z and w, free of it, the alpha test's 255 and -reference;
+// c22 + s and c27 + s: an 8-bit texture's size ((w, h, 0, 0) and (1 / w, 1 / h, 0, 0)).
+constexpr DWORD kCTf = 0, kCFogColor = 1, kCFog = 2, kC3 = 3, kC4 = 4, kC5 = 5, kCBump0 = 6, kCAlpha = 6,
+                kCBump1 = 14, kCSize = 22, kCInvSize = 27;
 
 }  // namespace
 
@@ -203,6 +207,7 @@ class Builder {
         // end, as Wine's and DXVK's fixed pipelines do (what dd2d9 showed before gpups).
         if (k_.specular) e_.A(kAdd, kCur, kMaskRgb, {R(kCur), V(1)});
         if (k_.fogTable) Fog();
+        if (k_.alphaFunc) AlphaTest();
         e_.Ins(kMov, e_.Dst(kColorOut, 0, kMaskAll, false), {R(kCur)});
         e_.code.push_back(kEnd);
         if (e_.arith > 64 || e_.tex > 32) return false;
@@ -390,6 +395,19 @@ class Builder {
         // colour = f colour + (1 - f) fog colour (lrp's destination none of its sources)
         e_.A(kLrp, kRes, kMaskRgb, {R(kFog, kXxxx), R(kCur), C(kCFogColor)}, false, 2);
         e_.A(kMov, kCur, kMaskRgb, {R(kRes)});
+    }
+
+    // The alpha test: d = 255 a - reference; what fails the comparison by half a step or more
+    // is dropped (texkill: below 0), and what is less than half a step off counts as equal.
+    void AlphaTest() {
+        const bool either = k_.alphaFunc == D3DCMP_EQUAL || k_.alphaFunc == D3DCMP_NOTEQUAL;
+        const bool above = k_.alphaFunc == D3DCMP_GREATER || k_.alphaFunc == D3DCMP_GREATEREQUAL || k_.alphaFunc == D3DCMP_NOTEQUAL;
+        const bool withEqual = k_.alphaFunc == D3DCMP_EQUAL || k_.alphaFunc == D3DCMP_LESSEQUAL || k_.alphaFunc == D3DCMP_GREATEREQUAL;
+        e_.A(kMul, kTmp, kMaskAll, {R(kCur, kWwww), C(kCAlpha, kZzzz)});
+        e_.A(kAdd, kTmp, kMaskAll, {R(kTmp), C(kCAlpha, kWwww)});
+        if (either) e_.A(kAbs, kTmp, kMaskAll, {R(kTmp)});
+        e_.A(kAdd, kTmp, kMaskAll, {above ? R(kTmp) : Neg(R(kTmp)), withEqual ? C(kC3, kYyyy) : C(kC4, kYyyy)});
+        e_.Texkill(kTmp);
     }
 
     const PsKey& k_;

@@ -388,33 +388,6 @@ void Device::ExecPickTriangles(const ExecWalk& w, const uint8_t* rec, DWORD coun
     }
 }
 
-// The extents also grow by the part of a triangle the clip volume cuts that is
-// drawn (its corners off the viewport don't count, the points where its edges
-// cross the viewport's do), as XP's clipper grows them by the vertices it makes.
-// Retained Mode clears and redraws the 32-pixel squares the extents touch: by the
-// corners inside alone, an object crossing the screen's edge, or a wall with all
-// its corners off it, came back too small or empty (Biko: black squares and stale
-// pieces behind the characters).
-void Device::ExecGrowExtents(const WORD* idx, DWORD count) {
-    for (DWORD i = 0; i < count; i++) {
-        const WORD a = idx[3 * i], b = idx[3 * i + 1], c = idx[3 * i + 2];
-        if (a >= tl.size() || b >= tl.size() || c >= tl.size()) continue;
-        const WORD ca = tl[a].code & 0x3F, cb = tl[b].code & 0x3F, cc = tl[c].code & 0x3F;
-        if ((ca & cb & cc) || !(ca | cb | cc)) continue;  // wholly outside, or inside (counted)
-        PVert poly[kMaxPoly] = {tl[a], tl[b], tl[c]};
-        const int pn = ClipPoly(poly, 3, ca | cb | cc, 0, true);
-        for (int j = 0; j < pn; j++) {
-            Project(map, &poly[j]);
-            const float x = std::clamp(poly[j].sx, map.X, map.X + map.W);
-            const float y = std::clamp(poly[j].sy, map.Y, map.Y + map.H);
-            ext[0] = std::min(ext[0], x);
-            ext[1] = std::min(ext[1], y);
-            ext[2] = std::max(ext[2], x);
-            ext[3] = std::max(ext[3], y);
-        }
-    }
-}
-
 void Device::ExecTriangles(ExecWalk& w, const uint8_t* rec, DWORD count) {
     std::vector<WORD>& idx = execIdx;  // (kept from Execute to Execute)
     // Each record's v1, v2, v3 (its first three WORDs): 8 bytes copied a triangle, the
@@ -430,7 +403,7 @@ void Device::ExecTriangles(ExecWalk& w, const uint8_t* rec, DWORD count) {
         return id < 0 || execGpu[size_t(id)].outside;
     };
     if (count && w.flags == D3DEXECUTE_CLIPPED && !w.copied && !rs[30] && mayCut())
-        ExecGrowExtents(idx.data(), count);
+        GrowByCut(D3DPT_TRIANGLELIST, tl.data(), DWORD(tl.size()), idx.data(), 3 * count);
     if (count) ExecDraw(w, D3DPT_TRIANGLELIST, idx.data(), 3 * count);
 }
 
@@ -519,10 +492,7 @@ void Device::ExecCopyVertices(ExecWalk& w, const D3DPROCESSVERTICES& p, const ui
         o.tex[0][0] = s.tu;
         o.tex[0][1] = s.tv;
         o.code = 0;
-        ext[0] = std::min(ext[0], s.sx);
-        ext[1] = std::min(ext[1], s.sy);
-        ext[2] = std::max(ext[2], s.sx);
-        ext[3] = std::max(ext[3], s.sy);
+        GrowExtents(ext, s.sx, s.sy);
     }
     w.copied = true;
     status &= 0xFF000FFF;

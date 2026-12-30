@@ -702,6 +702,20 @@ presentation does this), or the game's DX7 state is silently changed.
 - **ValidateDevice**: D3D9's ValidateDevice is meaningful for fixed-function stages on native drivers but DXVK returns
   D3D_OK for nearly everything; prefer dd2d9's own checks (see item 17).
 
+### What XP's RGB device draws (measured, `fmtprobe`'s section 40)
+
+- Texture-stage operations as their formulas say (within 1 of 255), blend factors too. It has no DOTPRODUCT3,
+  BLENDCURRENTALPHA, MODULATEINVALPHA_ADDCOLOR or MODULATEINVCOLOR_ADDALPHA, nor TFACTOR and SPECULAR as arguments:
+  ValidateDevice refuses them (D3DERR_UNSUPPORTEDCOLOROPERATION, D3DERR_UNSUPPORTEDCOLORARG; COMPLEMENT on some
+  operations 0x8876081C) and the draw passes the diffuse on. Its ADDSMOOTH overflows (0xC0 and 0xA0: 0x00), and
+  its MODULATEALPHA_ADDCOLOR and MODULATECOLOR_ADDALPHA leave the added term out. dd2d9 draws them all.
+- The alpha test compares 8 bits: 0x60 against 0x60 is equal. (A Voodoo3 on Windows 98 too.)
+- Lights as dd2d9's within 2, with one bug: the red of a D3DMCS_COLOR2 source is the vertex's specular green
+  (0x43 where Windows 98 with DirectX 8.1 has 0x36, dd2d9's).
+- RANGEFOGENABLE does nothing on it. (On Windows 98, the RGB device and the Voodoo3 fog by range.)
+- Table fog by z: it has no WFOG. The Voodoo3 fogs by w, orthographic projections too (LINEAR then none at all).
+- Triangles cover the pixels whose centres (whole coordinates) are inside, the top and left edges' included.
+
 ### Pitfalls
 
 - DXVK: no W-buffer, no cubic magnification filters, no P8 formats, clip status not computed, ValidateDevice lenient.

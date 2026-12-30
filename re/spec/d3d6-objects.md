@@ -263,6 +263,14 @@ Front end (D3DFE_PVFUNCS::TransformVertices, TransformVertices_6deb3880.c:13–1
   D3DFE_ConvertExtent: round each edge, **x1−1, y1−1, x2+1, y2+1**, clamp to the integer viewport
   rectangle (D3DFE_ConvertExtent_6decbd35.c:9–28). A caller that does not
   initialise drExtent gets garbage mixed in.
+* The device's own extents (execute buffers, Get/SetClipStatus) work the same way, measured on XP SP3 and on
+  Windows 98 with a Voodoo3 (`fmtprobe`'s section 44), a quad from 20 to 40: **each** transform of vertices
+  widens them by the adjust value (GetClipStatus 19–41, after the same draw again 18–42, two PROCESSVERTICES 17–43
+  in dsStatus, which ConvertExtent widens by one more); transformed vertices (COPY, D3DFVF_TLVERTEX) don't (20–40, 19–41
+  in dsStatus). A quad from 20 to 90 in a 64-pixel viewport: 19–64; of transformed vertices 20–64 on the
+  Voodoo3 and Ramp, 20–90 on the RGB and MMX devices (their guard band: nothing is clipped). D3DDP_DONOTCLIP
+  changes nothing of it for the quad inside; D3DDP_DONOTUPDATEEXTENTS leaves them alone. All merge the clip
+  codes into dwStatus, D3DFVF_TLVERTEX too.
 
 ### 1.8 LightElements — LightElements_6deaba91.c:8
 
@@ -714,10 +722,12 @@ the instruction are processed):
   (ProcessVerticesLegacy_6ded2c0f.c:108–113). Lit vertices use the viewport's lights (§1.14)
   (127). Untransformed-but-unlit D3DLVERTEX keep their colour and specular (114–117). Vertex fog
   per D3DLIGHTSTATE_FOGMODE etc. (132–140).
-* *Uncertain quirk*: the light flag set by a TRANSFORMLIGHT record is not cleared by a later
+* *A bug of XP's, not copied*: the light flag set by a TRANSFORMLIGHT record is not cleared by a later
   TRANSFORM record in the same Execute (only Execute's reset clears it, Execute_6dea444e.c:71); a
-  following D3DLVERTEX batch would then be "lit" using its reserved/colour DWORDs as the normal.
-  Not verified by test.
+  following D3DLVERTEX batch is then "lit" using its reserved/colour DWORDs as the normal. Measured
+  (`fmtprobe`'s section 43): with a material and a red light, vertices of colour 0x4080C0 come out black after
+  a TRANSFORMLIGHT, in the same instruction or another, on XP SP3 (RGB, MMX and Ramp) and on Windows 98 with a
+  Voodoo3; as given before one, or without a material. dd2d9 gives them their own colour always.
 * Output of an outside vertex (clipped execute) is **clip-space x', y', z', w'** in the sx, sy,
   sz, rhw slots, an inside vertex screen coordinates and rhw = 1/w (ProcessVerticesLegacy:80–101,
   155–168); the clipper consumes these. The TL buffer is internal (games never see it).
@@ -991,8 +1001,6 @@ viewport mapping (Mclip) and DX5/6 lighting, so share the execute-buffer CPU fro
 * The exact D3DSPAN format handling (driver side).
 * Directional1C vs Directional2 differences (not read); the v1 light specular details; the
   behaviour of D3DLIGHT dltType 5/invalid when lit (probable fault).
-* Whether the TRANSFORMLIGHT light flag really leaks into later TRANSFORM batches of the same
-  Execute (§6.4) — needs a test.
 * The device's viewport method at vtable +0x78 (what it sends to the driver) and SetClipStatus's
   exact fields beyond the extents (device scope).
 * D3DOP_TEXTURELOAD's behaviour for mismatched mip chains / sizes (the loop that walks the chains

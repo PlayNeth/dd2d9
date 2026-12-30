@@ -172,7 +172,7 @@ HRESULT Viewport::TransformVertices(DWORD n, D3DTRANSFORMDATA* d, DWORD flags, D
     MakeMap(data, &m);
     const D3DMATRIX wvp = Mul(Mul(dev->world, dev->view), dev->proj);
     const D3DMATRIX M = Mul(wvp, m.mclip);
-    const float adj = dev->kind == kHAL && dev->hal.dvExtentsAdjust > 0 ? dev->hal.dvExtentsAdjust : 1.0f;
+    const float adj = dev->ExtentsWider();
     float ex[4] = {float(d->drExtent.x1), float(d->drExtent.y1), float(d->drExtent.x2), float(d->drExtent.y2)};
     DWORD andCodes = 0xFFFFFFFF, orCodes = 0;
     bool outsideVp = false;

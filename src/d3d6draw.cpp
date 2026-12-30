@@ -17,6 +17,7 @@ constexpr float kGuard = 2.0f;
 
 // Scratch reused from draw to draw (every caller holds g_lock).
 std::vector<PVert> t_pverts;
+std::vector<WORD> t_tlCodes;  // (TrackTransformed's)
 std::vector<WORD> t_safeIdx;  // indices past the vertices, as vertex 0
 std::vector<uint8_t> t_out;
 std::vector<WORD> t_idx;
@@ -526,6 +527,40 @@ void CountPrims(Device* d, D3DPRIMITIVETYPE t, UINT prims, DWORD verts) {
     d->stats.dwVerticesProcessed += verts;
 }
 
+// The extents also grow by the part of a primitive the clip volume cuts that is drawn, as XP's
+// clipper grows them by the vertices it makes. Retained Mode clears and redraws the 32-pixel
+// squares the extents touch: by the corners inside alone, an object crossing the screen's edge,
+// or a wall with all its corners off it, came back too small or empty (Biko: black squares and
+// stale pieces behind the characters).
+void Device::GrowByCut(D3DPRIMITIVETYPE t, const PVert* v, DWORD n, const WORD* idx, DWORD ni) {
+    CutExtents(map.View(), ext).Primitives(
+        t, idx, idx ? ni : n, n, [&](DWORD i) { return v[i].code; },
+        [&](DWORD i) { return ClipPoint{v[i].cx, v[i].cy, v[i].cz, v[i].cw}; });
+}
+
+void Device::TrackTransformed(const GpuContext::DrawCall& c, DWORD flags) {
+    const DWORD n = c.vertexCount;
+    const uint8_t* const v = c.Vertex(0);
+    const bool extents = !(flags & D3DDP_DONOTUPDATEEXTENTS);
+    if (flags & D3DDP_DONOTCLIP) {
+        for (DWORD i = 0; i < n && extents; i++) {
+            const float* f = reinterpret_cast<const float*>(v + size_t(i) * c.stride);
+            GrowExtents(ext, f[0], f[1]);
+        }
+        return;
+    }
+    // (XP's RGB and MMX rasterizers have a guard band, its Ramp one and dd2d9's hardware device's
+    // driver as their descriptions say.)
+    const bool guard = kind == kRGB || kind == kMMX || (kind == kHAL && hal.dvGuardBandLeft != 0);
+    if (t_tlCodes.size() < n) t_tlCodes.resize(n);
+    DWORD andCodes;
+    const DWORD orCodes =
+        TlClipCodes(v, c.stride, n, map.View(), rs[7] != D3DZB_FALSE, extents ? &ext : nullptr, guard, t_tlCodes.data(), &andCodes);
+    if (extents && (orCodes & (guard ? D3DCLIP_FRONT | D3DCLIP_BACK : ~0u)))
+        TlCutExtents(D3DPRIMITIVETYPE(c.primType), v, c.stride, n, c.indices, c.indexCount, map.View(), t_tlCodes.data(), ext);
+    status = MergeClipStatus(status, orCodes, andCodes);
+}
+
 // The draws of Device2 and Device3 (B §8). Scratch that can't grow gives E_OUTOFMEMORY, as
 // XP's TL buffer (V §1), not an exception through the game's call.
 HRESULT Device::DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbClip, bool deref) try {
@@ -596,7 +631,9 @@ HRESULT Device::DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbCl
     }
     if ((fvf & 0x0E) == D3DFVF_XYZRHW) {
         // Transformed: drawn as they are; Direct3D 9's viewport clips them.
-        if (!(flags & D3DDP_DONOTCLIP)) status &= 0xFF000FFF;
+        // (A processed vertex buffer's codes were merged when it was processed.)
+        if (clipAsked && !vbClip) TrackTransformed(c, flags);
+        else if (!(flags & D3DDP_DONOTCLIP)) status &= 0xFF000FFF;
         Use u(this);
         if (!u.ok) return D3D_OK;
         BindTextures9();
@@ -626,7 +663,8 @@ HRESULT Device::DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbCl
             const bool extents = !(flags & D3DDP_DONOTUPDATEEXTENTS);
             if (clipAsked && (clip || extents)) {
                 if (t_pverts.size() < n) t_pverts.resize(n);
-                TransformVerts(this, c.Vertex(0), c.stride, fvf, n, clip, false, extents, t_pverts.data(), 1, 0);
+                const DWORD codes = TransformVerts(this, c.Vertex(0), c.stride, fvf, n, clip, false, extents, t_pverts.data(), 1, 0);
+                if (extents && codes) GrowByCut(t, t_pverts.data(), n, idx, ni);
             }
             return D3D_OK;
         }
@@ -640,6 +678,7 @@ HRESULT Device::DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbCl
     const DWORD codes =
         TransformVerts(this, c.Vertex(0), c.stride, fvf, n, clip, light, !(flags & D3DDP_DONOTUPDATEEXTENTS),
                        t_pverts.data(), lo, hi);
+    if (clipAsked && codes && !(flags & D3DDP_DONOTUPDATEEXTENTS)) GrowByCut(t, t_pverts.data(), n, idx, ni);
     DrawPVerts(this, t, t_pverts.data(), n, idx, ni, clip, std::min<DWORD>((fvf >> 8) & 0xF, 8), clip && !codes);
     return D3D_OK;
 } catch (const std::bad_alloc&) {

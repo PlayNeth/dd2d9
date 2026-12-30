@@ -81,6 +81,13 @@ bool GpuContext::Impl::PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownC
     return s == 8 || tss[s][D3DTSS_COLOROP] == D3DTOP_DISABLE;
 }
 
+// An alpha test whose answer hangs on alphas a step apart (against 0, or without a comparison,
+// it doesn't: the colour key's is GREATER 0).
+bool GpuContext::Impl::AlphaCompared() const {
+    const DWORD func = rsMirror[D3DRS_ALPHAFUNC];
+    return rsMirror[D3DRS_ALPHATESTENABLE] == TRUE && (rsMirror[D3DRS_ALPHAREF] & 0xFF) && func > D3DCMP_NEVER && func < D3DCMP_ALWAYS;
+}
+
 // The shader of a key: the one made before, or made now (null: it can't be, kept so).
 IDirect3DPixelShader9* GpuContext::Impl::PsFor(const PsKey& key) {
     if (IDirect3DPixelShader9* const* const known = psCache.Find(key)) return *known;
@@ -117,6 +124,7 @@ void GpuContext::Impl::SendPsConsts() {
         c[14 + b][2] = F(tss[b][D3DTSS_BUMPENVLSCALE]);
         c[14 + b][3] = F(tss[b][D3DTSS_BUMPENVLOFFSET]);
     }
+    c[6][2] = 255.0f, c[6][3] = -float(rsMirror[D3DRS_ALPHAREF] & 0xFF);  // (the alpha test's)
     for (DWORD i = 0; i < kMaxTexStages; i++)
         if (palStage[i] && palW[i] && palH[i]) {
             c[22 + i][0] = float(palW[i]), c[22 + i][1] = float(palH[i]);
@@ -148,14 +156,15 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
     // (An 8-bit texture's filter and size: sampler states and the texture, not in psSerial.)
     const bool same = !anyPal && psSerialSeen == psSerial && psOurVsSeen == ourVs && psDepthSeen == depthT7 &&
                       psOwnSeen == ownCoords && psFogWSeen == fogWSet &&
-                      !memcmp(psTexSeen, kinds, sizeof kinds) && psBound == psLast && fogOffSent == psLastFog;
+                      !memcmp(psTexSeen, kinds, sizeof kinds) && psBound == psLast && fogOffSent == psLastFog &&
+                      testOffSent == psLastTest;
     if (same) return psLastFog;
     const bool constsStale = psSerialSeen != psSerial || anyPal;
     psSerialSeen = psSerial;
     psOurVsSeen = ourVs, psDepthSeen = depthT7, psOwnSeen = ownCoords, psFogWSeen = fogWSet;
     memcpy(psTexSeen, kinds, sizeof kinds);
     IDirect3DPixelShader9* ps = nullptr;
-    bool fogHere = false;
+    bool fogHere = false, testHere = false;
     // The fixed pipeline's own vertex fog (not dd2d9's vertex shaders, which write oFog
     // themselves): no shader. wined3d with a pixel shader bound draws it as linear whatever
     // its mode (Wine's test_negative_fixedfunction_fog, EXP vertex fog: case 4).
@@ -174,9 +183,11 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
                 key.fogMode = uint8_t(rsMirror[D3DRS_FOGTABLEMODE]);
                 key.fogW = uint8_t(depth == 1);
             }
+            key.alphaFunc = AlphaCompared() ? uint8_t(rsMirror[D3DRS_ALPHAFUNC]) : 0;
             // (Another texture of the same kind: the same shader, the last looked up.)
             ps = PsFor(key);
             fogHere = ps && key.fogTable;
+            testHere = ps && key.alphaFunc;
             if (ps && (constsStale || !psConstKnown)) SendPsConsts();
         }
     }
@@ -198,8 +209,13 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
         dev->SetRenderState(D3DRS_FOGENABLE, fogHere ? FALSE : rsMirror[D3DRS_FOGENABLE]);
         fogOffSent = fogHere;
     }
+    if (testHere != testOffSent) {  // (ALPHATESTENABLE the same way)
+        dev->SetRenderState(D3DRS_ALPHATESTENABLE, testHere ? FALSE : rsMirror[D3DRS_ALPHATESTENABLE]);
+        testOffSent = testHere;
+    }
     psLast = ps;
     psLastFog = fogHere;
+    psLastTest = testHere;
     return fogHere;
 }
 

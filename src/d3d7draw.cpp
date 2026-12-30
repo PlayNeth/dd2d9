@@ -143,7 +143,7 @@ HRESULT Device7::DrawCommon(GpuContext::DrawCall c, bool fromVB) try {
     fvf &= ~DWORD(0xF001);  // reserved bits (D3D9's LASTBETA flags, RESERVED0)
     // (On a T&L HAL device the driver clips, and the runtime keeps no clip status: §6.)
     const bool rhw = (fvf & 0x0E) == D3DFVF_XYZRHW;
-    if (csTracking_ && kind_ != kTnLHAL && (fvf & 0x0E) && !(rhw && fromVB)) TrackClipStatus(fvf, c.verts, c.stride, n);
+    if (csTracking_ && kind_ != kTnLHAL && (fvf & 0x0E) && !(rhw && fromVB)) TrackClipStatus(c);
     if (idx && !(idx = SafeIndices(idx, ni, n))) return DDERR_OUTOFMEMORY;
     // Lit vertices without a normal: XP lights them with a zero one (ambient and emissive
     // only); D3D9 (DXVK) leaves them unlit. Given a zero normal here.

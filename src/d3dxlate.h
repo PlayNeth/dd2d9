@@ -8,6 +8,7 @@
 
 #include <d3d.h>
 
+#include <algorithm>
 #include <vector>
 
 namespace dd2d9 {
@@ -119,5 +120,82 @@ inline HRESULT ValidateStages(const DWORD (&tss)[8][64], DWORD textures, DWORD o
 inline DWORD MergeClipStatus(DWORD status, DWORD orCodes, DWORD andCodes) {
     return (status | (orCodes & 0xFFF)) & ((andCodes << 12) | 0xFF000FFF);
 }
+
+// ---- extents (minx, miny, maxx, maxy), as XP SP3 and Windows 98 give them (fmtprobe's section 44)
+
+// The viewport's rectangle.
+struct ViewRect {
+    float x, y, w, h;
+};
+
+inline void GrowExtents(float (&ext)[4], float x, float y) {
+    ext[0] = std::min(ext[0], x);
+    ext[1] = std::min(ext[1], y);
+    ext[2] = std::max(ext[2], x);
+    ext[3] = std::max(ext[3], y);
+}
+
+// What each transform of vertices does after it has grown them: a pixel more on each side
+// (`adjust`, the driver's dvExtentsAdjust: ExtentsAdjust), within the viewport. Each time: the same
+// vertices drawn twice leave them two pixels wider than the vertices.
+inline void WidenExtents(float (&ext)[4], const ViewRect& v, float adjust) {
+    ext[0] = std::min(ext[0], std::max(ext[0] - adjust, v.x));
+    ext[1] = std::min(ext[1], std::max(ext[1] - adjust, v.y));
+    ext[2] = std::max(ext[2], std::min(ext[2] + adjust, v.x + v.w));
+    ext[3] = std::max(ext[3], std::min(ext[3] + adjust, v.y + v.h));
+}
+inline float ExtentsAdjust(bool hardware, float dvExtentsAdjust) { return hardware && dvExtentsAdjust > 0 ? dvExtentsAdjust : 1.0f; }
+
+// A vertex in the front end's 0..w clip volume.
+struct ClipPoint {
+    float x, y, z, w;
+};
+
+// The extents grown by the drawn part of the primitives the clip volume cuts, as XP's clipper
+// grows them by the vertices it makes. code(i): vertex i's clip code; at(i): its ClipPoint. (User
+// clip planes: a vertex behind one doesn't count, but the part of a primitive one cuts away does.)
+class CutExtents {
+public:
+    CutExtents(const ViewRect& v, float (&ext)[4]) : v_(v), ext_(ext) {}
+    template <class Code, class At>
+    void Primitives(D3DPRIMITIVETYPE type, const WORD* idx, DWORD count, DWORD vertices, const Code& code, const At& at) {
+        // (The whole viewport already: nothing drawn in it makes them larger.)
+        if (ext_[0] <= v_.x && ext_[1] <= v_.y && ext_[2] >= v_.x + v_.w && ext_[3] >= v_.y + v_.h) return;
+        const auto vertex = [&](DWORD i) { return idx ? DWORD(idx[i]) : i; };
+        const auto one = [&](DWORD a, DWORD b, DWORD c, int n) {
+            a = vertex(a), b = vertex(b), c = vertex(c);
+            if (a >= vertices || b >= vertices || c >= vertices) return;
+            const DWORD ca = code(a), cb = code(b), cc = code(c), any = ca | cb | cc;
+            if (!any || (ca & cb & cc)) return;  // (inside: counted already; wholly outside: nothing)
+            const ClipPoint p[3] = {at(a), at(b), at(c)};
+            Cut(p, n, any & 0x3F);
+        };
+        switch (type) {
+        case D3DPT_LINELIST: for (DWORD i = 0; i + 1 < count; i += 2) one(i, i + 1, i + 1, 2); break;
+        case D3DPT_LINESTRIP: for (DWORD i = 0; i + 1 < count; i++) one(i, i + 1, i + 1, 2); break;
+        case D3DPT_TRIANGLELIST: for (DWORD i = 0; i + 2 < count; i += 3) one(i, i + 1, i + 2, 3); break;
+        case D3DPT_TRIANGLESTRIP: for (DWORD i = 0; i + 2 < count; i++) one(i, i + 1, i + 2, 3); break;
+        case D3DPT_TRIANGLEFAN: for (DWORD i = 1; i + 1 < count; i++) one(0, i, i + 1, 3); break;
+        default: break;  // (points aren't cut)
+        }
+    }
+
+private:
+    void Cut(const ClipPoint* p, int n, DWORD planes);
+    const ViewRect v_;
+    float (&ext_)[4];
+};
+
+// The clip codes of transformed vertices (re/spec/d3d7-draw-vb.md §7.1): each against the
+// viewport's rectangle, and its z against 0..1 with `depth` (a Z buffer on); its x, y and z are
+// negated first where rhw is negative. ext: grown by those inside (negated so), or, with a guard
+// band and nothing outside but the viewport's sides, by all of them; null: left alone. Each one's
+// code into codes[] when given. Returns the codes' union, *andCodes their intersection.
+DWORD TlClipCodes(const uint8_t* v, UINT stride, DWORD n, const ViewRect& view, bool depth, float (*ext)[4], bool guardBand,
+                  WORD* codes, DWORD* andCodes);
+// The extents a draw of transformed vertices leaves with clipping (`codes`: TlClipCodes'): the
+// cut primitives' part, where there is no guard band.
+void TlCutExtents(D3DPRIMITIVETYPE type, const uint8_t* v, UINT stride, DWORD n, const WORD* idx, DWORD ni, const ViewRect& view,
+                  const WORD* codes, float (&ext)[4]);
 
 }  // namespace dd2d9

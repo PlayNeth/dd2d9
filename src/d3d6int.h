@@ -417,6 +417,7 @@ struct VpMap {
     float X = 0, Y = 0, W = 1, H = 1;          // the viewport rectangle
     D3DMATRIX mclip = kIdentity;             // projected point -> XP's clip space
     float cx = -1, cy = 1, cw = 2, ch = 2, zmin = 0, zmax = 1;
+    ViewRect View() const { return {X, Y, W, H}; }
 };
 
 inline void Project(const VpMap& m, PVert* p) {
@@ -594,6 +595,12 @@ public:
     // use when they are fewer than half (B §8.1).
     // (c's primitive count and zEnabled: DrawCommon's to fill in.)
     HRESULT DrawCommon(GpuContext::DrawCall c, DWORD flags, const WORD* vbClip = nullptr, bool deref = false);
+    // The clip status and extents a draw leaves, once the game has asked for them (clipAsked):
+    // of transformed vertices; and what the clip volume leaves of the primitives it cuts, of
+    // untransformed ones (TransformVerts has done the rest).
+    void TrackTransformed(const GpuContext::DrawCall& c, DWORD flags);
+    void GrowByCut(D3DPRIMITIVETYPE t, const PVert* v, DWORD n, const WORD* idx, DWORD ni);
+    float ExtentsWider() const { return ExtentsAdjust(kind == kHAL, hal.dvExtentsAdjust); }
     HRESULT ExecuteI(ExecBuf* eb, DWORD flags);
     // ExecuteI's steps (d3d6exec.cpp): its walk, what draws the primitives waiting, and the
     // instructions, each given its records (inside the buffer, checked).
@@ -607,7 +614,6 @@ public:
     void ExecLines(ExecWalk& w, const uint8_t* rec, DWORD count);
     void ExecPickTriangles(const ExecWalk& w, const uint8_t* rec, DWORD count);
     void ExecTriangles(ExecWalk& w, const uint8_t* rec, DWORD count);
-    void ExecGrowExtents(const WORD* idx, DWORD count);
     HRESULT ExecMatrixLoad(const uint8_t* rec, DWORD count);
     HRESULT ExecMatrixMultiply(const uint8_t* rec, DWORD count);
     HRESULT ExecStateTransform(const uint8_t* rec, DWORD count);

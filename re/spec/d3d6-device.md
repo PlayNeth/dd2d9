@@ -971,8 +971,8 @@ D3DVIEWPORT2 of the current viewport (§5.6):
   drivers each implemented their own mapping.
 - What a stale TEXTUREHANDLE does after SetRenderTarget invalidated the handles (driver-specific).
 - The stored descriptors' dwSize when the driver gives no extended caps (GetCaps overwrites the caller's dwSize).
-- Handling of D3DDP_DONOTCLIP / D3DDP_DONOTUPDATEEXTENTS for untransformed vertices (inside the PSGP/FE
-  transform functions, not traced), and the vertex colour used for unlit vertices without a diffuse colour.
+- The vertex colour used for unlit vertices without a diffuse colour. (D3DDP_DONOTCLIP and
+  D3DDP_DONOTUPDATEEXTENTS with untransformed vertices: d3d6-objects.md §1.7, measured.)
 - SetLightState with state 0 (reads the override mask at index −1).
 - Which app-compat entries set dwAppHackFlags bits 6-8 (texture-enumeration mode, 10-format cap).
 - The DDI 2 SetRenderTarget fallback (context destroy/recreate) in detail; XP-era HAL drivers are DDI 3.

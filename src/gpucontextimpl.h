@@ -54,13 +54,14 @@ struct GpuContext::Impl final : Gpu::Owner {
     DWORD tss[8][33] = {};
 
     // gpups (gpups.cpp): the shaders made, by key; what D3D9 has bound and the constants sent
-    // (for `dev` while g_deviceStateEpoch holds); FOGENABLE sent off for the shader's fog.
+    // (for `dev` while g_deviceStateEpoch holds); FOGENABLE and ALPHATESTENABLE sent off for the
+    // shader's own fog and alpha test.
     ShaderCache<PsKey, IDirect3DPixelShader9> psCache;
     IDirect3DPixelShader9* psBound = nullptr;
     LONG psEpoch = -1;
     float psConst[32][4] = {};
     bool psConstKnown = false;
-    bool fogOffSent = false;
+    bool fogOffSent = false, testOffSent = false;
     bool psFailedLogged = false;
     // What UsePs last worked from: unchanged (no state it reads set since, psSerial; the same
     // textures, vertex shader and fog projection), its answer stands without a look at the
@@ -70,12 +71,13 @@ struct GpuContext::Impl final : Gpu::Owner {
     bool psOurVsSeen = false, psDepthSeen = false, psOwnSeen = false;
     int psFogWSeen = -2;
     IDirect3DPixelShader9* psLast = nullptr;
-    bool psLastFog = false;
+    bool psLastFog = false, psLastTest = false;
     // Binds the shader for the state now (or none: gpups=off, past ps_2_0's limits), its
     // constants; `ourVs` dd2d9's vertex shader draws (texture coordinates as TCI names them,
     // t7 free for the depth where `depthT7`). Returns whether the shader does table fog (the
     // vertex shader is then to write t7).
     bool UsePs(bool ourVs, bool depthT7, bool ownCoords = false);  // ownCoords: stage s's in t#s
+    bool AlphaCompared() const;
     // UsePs's steps, in its order.
     bool PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, PsKey* key, bool (&coordUsed)[8]) const;
     IDirect3DPixelShader9* PsFor(const PsKey& key);

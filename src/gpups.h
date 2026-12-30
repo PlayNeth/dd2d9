@@ -28,7 +28,8 @@ struct PsKey {
     uint8_t fogTable;  // table fog done here (t7: z and w in clip space)
     uint8_t fogMode;   // D3DFOG_LINEAR, EXP, EXP2
     uint8_t fogW;      // from w (a perspective projection), else z
-    uint8_t pad[3];
+    uint8_t alphaFunc;  // the alpha test done here (D3DCMP_LESS to GREATEREQUAL), or 0
+    uint8_t pad[2];
 };
 
 // The shader's tokens; false where it is past ps_2_0's limits.

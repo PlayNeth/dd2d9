@@ -45,33 +45,44 @@ D3DMATRIX NormalMatrix(const D3DMATRIX& m) {
 
 // The clip status a draw leaves (§5.1, §5.2, D3DFE_UpdateClipStatus): with CLIPPING on, the
 // vertices' clip codes merged into it (MergeClipStatus) and, with D3DRENDERSTATE_EXTENTS, the
-// extents grown by the vertices inside; with it off, transformed vertices still grow the
-// extents, all of them, and untransformed ones leave both alone. Not for a T&L HAL device's
-// draws, nor for a transformed vertex buffer's (§4 step 3a; the caller sees to those).
-void Device7::TrackClipStatus(DWORD fvf, const void* v, UINT stride, DWORD n) {
+// extents grown by the vertices inside and by the drawn part of the primitives the viewport
+// cuts, untransformed ones a pixel wider (WidenExtents); with it off, transformed vertices
+// still grow the extents, all of them, and untransformed ones leave both alone. Not for a T&L
+// HAL device's draws, nor for a transformed vertex buffer's (§4 step 3a; the caller sees to those).
+void Device7::TrackClipStatus(const GpuContext::DrawCall& c) {
     const bool clip = rs_[D3DRENDERSTATE_CLIPPING] == TRUE, extents = rs_[D3DRENDERSTATE_EXTENTS] == TRUE;
+    const auto type = D3DPRIMITIVETYPE(c.primType);
+    const DWORD n = c.vertexCount;
+    const uint8_t* const v = c.Vertex(0);
     DWORD orCodes, andCodes;
-    if ((fvf & 0x0E) == D3DFVF_XYZRHW) {
+    if ((c.fvf & 0x0E) == D3DFVF_XYZRHW) {
         if (!clip) {
             for (DWORD i = 0; i < n && extents; i++) {
-                const float* f = reinterpret_cast<const float*>(static_cast<const uint8_t*>(v) + size_t(i) * stride);
-                GrowExtents(f[0], f[1]);
+                const float* f = reinterpret_cast<const float*>(v + size_t(i) * c.stride);
+                GrowExtents(ext_, f[0], f[1]);
             }
             return;
         }
-        orCodes = TlClipCodes(static_cast<const uint8_t*>(v), stride, n, extents, nullptr, &andCodes);
+        clipCodes_.resize(n);
+        orCodes = TlCodes(v, c.stride, n, extents, clipCodes_.data(), &andCodes);
+        if (extents && (orCodes & (GuardBand() ? D3DCLIP_FRONT | D3DCLIP_BACK : ~0u)))
+            TlCutExtents(type, v, c.stride, n, c.indices, c.indexCount, View(), clipCodes_.data(), ext_);
     } else {
         if (!clip) return;
-        orCodes = ClipCodes(fvf, v, stride, n, extents, &andCodes);
+        orCodes = ClipCodes(c.fvf, v, c.stride, n, extents, &andCodes);
+        if (extents && orCodes)
+            CutExtents(View(), ext_).Primitives(
+                type, c.indices, c.indices ? c.indexCount : n, n, [&](DWORD i) { return clipCodes_[i]; },
+                [&](DWORD i) { return clipPoints_[i]; });
     }
-    if (n) cs_.dwStatus = MergeClipStatus(cs_.dwStatus, orCodes, andCodes);
+    clipStatus_ = MergeClipStatus(clipStatus_, orCodes, andCodes);
 }
 
-void Device7::GrowExtents(float x, float y) {
-    cs_.minx = std::min(cs_.minx, x);
-    cs_.maxx = std::max(cs_.maxx, x);
-    cs_.miny = std::min(cs_.miny, y);
-    cs_.maxy = std::max(cs_.maxy, y);
+ViewRect Device7::View() const { return {float(vp_.dwX), float(vp_.dwY), float(vp_.dwWidth), float(vp_.dwHeight)}; }
+
+// The driver draws past the viewport's sides itself: vertices there needn't be clipped (§7.1).
+bool Device7::GuardBand() const {
+    return caps_.dvGuardBandLeft != 0 || caps_.dvGuardBandTop != 0 || caps_.dvGuardBandRight != 0 || caps_.dvGuardBandBottom != 0;
 }
 
 // The user clip planes in `on` (CLIPPLANEENABLE's bits) a world-space point (homogeneous: a
@@ -86,10 +97,11 @@ DWORD Device7::PlaneCodes(const float* wp, DWORD on) const {
 }
 
 // The clip codes of untransformed vertices (§7.3): each one's in the front end's 0..w volume
-// and against the user clip planes (world space); with `extents`, the extents grown by the
-// vertices inside. Vertex blending as the draw does it: min(the FVF's weights, VERTEXBLEND, 3)
-// weights after the position, the last world matrix weighted 1 - their sum. Returns the
-// codes' union, *andCodes their intersection.
+// and against the user clip planes (world space); with `extents`, those grown by the
+// vertices inside and widened, and each one's code and place in that volume kept (clipCodes_,
+// clipPoints_), for the caller to add what the viewport cuts. Vertex blending as
+// the draw does it: min(the FVF's weights, VERTEXBLEND, 3) weights after the position, the last
+// world matrix weighted 1 - their sum. Returns the codes' union, *andCodes their intersection.
 DWORD Device7::ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool extents, DWORD* andCodes) {
     const DWORD posType = fvf & 0x0E, betas = posType >= 0x06 ? (posType - 0x04) / 2 : 0;
     const DWORD blend = std::min<DWORD>(std::min<DWORD>(rs_[D3DRENDERSTATE_VERTEXBLEND], betas), 3);
@@ -101,6 +113,8 @@ DWORD Device7::ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool ex
     const DWORD planesOn = rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F;
     const D3DVIEWPORT7& vp = vp_;
     DWORD orCodes = 0, andC = 0xFFF;
+    if (extents) clipPoints_.resize(n), clipCodes_.resize(n);
+    bool grew = false;
     const __m128 vp0 = _mm_loadu_ps(&vpm._11), vp1 = _mm_loadu_ps(&vpm._21);
     const __m128 vp2 = _mm_loadu_ps(&vpm._31), vp3 = _mm_loadu_ps(&vpm._41);
     for (DWORD i = 0; i < n; i++) {
@@ -115,57 +129,44 @@ DWORD Device7::ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool ex
                                                _mm_mul_ps(_mm_set1_ps(wp[3]), vp3)));
         _mm_store_ps(clip, c);
         const float cx = clip[0], cy = clip[1], cz = clip[2], cw = clip[3];
-        const DWORD code = ClipCode01((cx + cw) * 0.5f, (cy + cw) * 0.5f, cz, cw) | PlaneCodes(wp, planesOn);
+        const float fx = (cx + cw) * 0.5f, fy = (cy + cw) * 0.5f;
+        const DWORD code = ClipCode01(fx, fy, cz, cw) | PlaneCodes(wp, planesOn);
         orCodes |= code;
         andC &= code;
+        if (extents) clipPoints_[i] = {fx, fy, cz, cw}, clipCodes_[i] = WORD(code);
         if (!code && extents && cw != 0) {
             const float rhw = 1.0f / cw;
-            GrowExtents(cx * rhw * (vp.dwWidth * 0.5f) + vp.dwX + vp.dwWidth * 0.5f,
+            GrowExtents(ext_, cx * rhw * (vp.dwWidth * 0.5f) + vp.dwX + vp.dwWidth * 0.5f,
                         -cy * rhw * (vp.dwHeight * 0.5f) + vp.dwY + vp.dwHeight * 0.5f);
+            grew = true;
         }
     }
+    if (grew) WidenExtents(ext_, View(), ExtentsWider());
     *andCodes = andC;
     return orCodes;
 }
 
-// The clip codes of transformed vertices (§7.1): each against the viewport's rectangle, and its z
-// against 0..1 only with a Z buffer on; its x, y and z are negated first where rhw is negative.
-// With `extents`, the extents grown by those inside (negated so); each one's code into codes[]
-// when given. Returns the codes' union, *andCodes their intersection.
-DWORD Device7::TlClipCodes(const uint8_t* v, UINT stride, DWORD n, bool extents, WORD* codes, DWORD* andCodes) {
-    // x, y and z below their lower bounds: D3DCLIP_LEFT, TOP and FRONT, bits 0, 2 and 4; at the
-    // upper ones or past them: RIGHT, BOTTOM and BACK, the bits after those.
-    static const BYTE kSpread[8] = {0, 1, 4, 5, 16, 17, 20, 21};
-    const int tested = rs_[D3DRENDERSTATE_ZENABLE] != 0 ? 7 : 3;
-    const __m128 lo = _mm_setr_ps(float(vp_.dwX), float(vp_.dwY), 0.0f, 0.0f);
-    const __m128 hi = _mm_setr_ps(float(vp_.dwX + vp_.dwWidth), float(vp_.dwY + vp_.dwHeight), 1.0f, 0.0f);
-    const __m128 sign = _mm_set1_ps(-0.0f), zero = _mm_setzero_ps();
-    DWORD orCodes = 0, andC = 0xFFFF;
-    for (DWORD i = 0; i < n; i++) {
-        const __m128 f = _mm_loadu_ps(reinterpret_cast<const float*>(v + size_t(i) * stride));
-        const __m128 behind = _mm_cmplt_ps(_mm_shuffle_ps(f, f, 0xFF), zero);
-        const __m128 p = _mm_xor_ps(f, _mm_and_ps(behind, sign));
-        const DWORD code = DWORD(kSpread[_mm_movemask_ps(_mm_cmplt_ps(p, lo)) & tested]) |
-                           DWORD(kSpread[_mm_movemask_ps(_mm_cmpge_ps(p, hi)) & tested]) << 1;
-        if (extents && !code) GrowExtents(_mm_cvtss_f32(p), _mm_cvtss_f32(_mm_shuffle_ps(p, p, 1)));
-        orCodes |= code;
-        andC &= code;
-        if (codes) codes[i] = WORD(code);
-    }
-    *andCodes = andC;
-    return orCodes;
+DWORD Device7::TlCodes(const uint8_t* v, UINT stride, DWORD n, bool extents, WORD* codes, DWORD* andCodes) {
+    return TlClipCodes(v, stride, n, View(), rs_[D3DRENDERSTATE_ZENABLE] != 0, extents ? &ext_ : nullptr, GuardBand(), codes, andCodes);
+}
+
+// The game asks for the clip status, or sets it to read it after a draw: drawing keeps it from now on.
+void Device7::StartClipStatus() {
+    if (!csTracking_) DD2D9_LOG("Direct3D: the game uses the clip status: drawing updates it from now on");
+    csTracking_ = true;
 }
 
 HRESULT Device7::SetClipStatus(D3DCLIPSTATUS* cs) {
     if (!cs) return DDERR_INVALIDPARAMS;
     if (cs->dwFlags & D3DCLIPSTATUS_EXTENTS3) return DDERR_INVALIDPARAMS;
     Guard g;
-    if (cs->dwFlags & D3DCLIPSTATUS_STATUS) cs_.dwStatus = cs->dwStatus;
+    StartClipStatus();
+    if (cs->dwFlags & D3DCLIPSTATUS_STATUS) clipStatus_ = cs->dwStatus;
     if (cs->dwFlags & D3DCLIPSTATUS_EXTENTS2) {
-        cs_.minx = cs->minx;
-        cs_.maxx = cs->maxx;
-        cs_.miny = cs->miny;
-        cs_.maxy = cs->maxy;
+        ext_[0] = cs->minx;
+        ext_[1] = cs->miny;
+        ext_[2] = cs->maxx;
+        ext_[3] = cs->maxy;
     }
     return D3D_OK;
 }
@@ -173,14 +174,13 @@ HRESULT Device7::SetClipStatus(D3DCLIPSTATUS* cs) {
 HRESULT Device7::GetClipStatus(D3DCLIPSTATUS* cs) {
     if (!cs) return DDERR_INVALIDPARAMS;
     Guard g;
-    if (!csTracking_) DD2D9_LOG("Direct3D: the game reads the clip status: drawing updates it from now on");
-    csTracking_ = true;
+    StartClipStatus();
     cs->dwFlags = D3DCLIPSTATUS_EXTENTS2;
-    cs->dwStatus = cs_.dwStatus;
-    cs->minx = cs_.minx;
-    cs->maxx = cs_.maxx;
-    cs->miny = cs_.miny;
-    cs->maxy = cs_.maxy;  // minz/maxz left alone
+    cs->dwStatus = clipStatus_;
+    cs->minx = ext_[0];
+    cs->miny = ext_[1];
+    cs->maxx = ext_[2];
+    cs->maxy = ext_[3];  // minz/maxz left alone
     return D3D_OK;
 }
 
@@ -655,6 +655,7 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
     // The user clip planes give clip codes too (GEN0-5, from the world-space point).
     const DWORD planesOn = clip ? dev->rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F : 0;
     const bool fog = VertexFogOn(dev->rs_);
+    bool grew = false;
     DWORD orCodes = 0, andCodes = 0xFFFF;
     const __m128 m0 = _mm_loadu_ps(&wvp._11), m1 = _mm_loadu_ps(&wvp._21);
     const __m128 m2 = _mm_loadu_ps(&wvp._31), m3 = _mm_loadu_ps(&wvp._41);
@@ -725,7 +726,7 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
             po[2] = cz * rhw * (vp.dvMaxZ - vp.dvMinZ) + vp.dvMinZ;
             // Without an rhw slot XP writes it anyway, into the next vertex (Wine's test).
             if (dstRhw || o + 16 <= dstVb->mem_.data() + dstVb->mem_.size()) po[3] = rhw;
-            if (extents) dev->GrowExtents(sx, sy);
+            if (extents) GrowExtents(dev->ext_, sx, sy), grew = true;
         }
         // Colours.
         const DWORD srcDiffuse = in.diffuse >= 0 ? *reinterpret_cast<const DWORD*>(v + in.diffuse) : 0xFFFFFFFF;
@@ -753,8 +754,9 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
             for (DWORD t = 0; t < in.texCount; t++)
                 memcpy(o + out.tex[t], v + in.tex[t], std::min(in.texSize[t], out.texSize[t]));
     }
+    if (grew) WidenExtents(dev->ext_, dev->View(), dev->ExtentsWider());
     if (clip) {
-        if (count) dev->cs_.dwStatus = MergeClipStatus(dev->cs_.dwStatus, orCodes, andCodes);
+        if (count) dev->clipStatus_ = MergeClipStatus(dev->clipStatus_, orCodes, andCodes);
         dstVb->hasClipCodes_ = true;
     } else if (dstVb->clip_.size() >= size_t(dstIndex) + count) {
         // Written in screen space now: not clipped (V §8.5 step 8), whatever an earlier
@@ -780,14 +782,14 @@ HRESULT VertexBuffer7::ProcessVertices(DWORD op, DWORD dst, DWORD count, IDirect
         if ((fvf_ & 0x0E) != D3DFVF_XYZRHW) {
             if ((op & D3DVOP_CLIP) && (fvf_ & 0x0E) && count) {
                 const DWORD orCodes = dev->ClipCodes(fvf_, v, stride_, count, false, &andCodes);
-                dev->cs_.dwStatus = MergeClipStatus(dev->cs_.dwStatus, orCodes, andCodes);
+                dev->clipStatus_ = MergeClipStatus(dev->clipStatus_, orCodes, andCodes);
             }
             return D3D_OK;
         }
         WORD* codes = (op & D3DVOP_CLIP) && !clip_.empty() ? clip_.data() + dst : nullptr;
-        const DWORD orCodes = dev->TlClipCodes(v, stride_, count, (op & D3DVOP_EXTENTS) != 0, codes, &andCodes);
+        const DWORD orCodes = dev->TlCodes(v, stride_, count, (op & D3DVOP_EXTENTS) != 0, codes, &andCodes);
         if ((op & D3DVOP_CLIP) && count) {
-            dev->cs_.dwStatus = MergeClipStatus(dev->cs_.dwStatus, orCodes, andCodes);
+            dev->clipStatus_ = MergeClipStatus(dev->clipStatus_, orCodes, andCodes);
             hasClipCodes_ = true;
         }
         return D3D_OK;

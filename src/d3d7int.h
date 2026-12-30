@@ -347,15 +347,22 @@ public:
     // gpulights=on: such a draw lit by the lighting vertex shader instead (false: not
     // drawn, LightOnCpu's way then).
     bool LitOnGpu(const GpuContext::DrawCall& c);
-    D3DCLIPSTATUS cs_ = {};
     // The clip status drawing updates (as XP's front end): kept only once the game has asked
-    // for it (GetClipStatus), as it costs a transform of every untransformed vertex drawn.
+    // for it (GetClipStatus, SetClipStatus), as it costs a transform of every untransformed
+    // vertex drawn.
     bool csTracking_ = false;
-    void TrackClipStatus(DWORD fvf, const void* v, UINT stride, DWORD n);
+    void StartClipStatus();
+    DWORD clipStatus_ = 0;
+    float ext_[4] = {};                  // the extents: minx, miny, maxx, maxy
+    std::vector<ClipPoint> clipPoints_;  // (TrackClipStatus's, kept from draw to draw)
+    std::vector<WORD> clipCodes_;
+    void TrackClipStatus(const GpuContext::DrawCall& c);
+    ViewRect View() const;
+    bool GuardBand() const;
+    float ExtentsWider() const { return ExtentsAdjust(kind_ != kRGB, caps_.dvExtentsAdjust); }
     DWORD ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool extents, DWORD* andCodes);
-    DWORD TlClipCodes(const uint8_t* v, UINT stride, DWORD n, bool extents, WORD* codes, DWORD* andCodes);
+    DWORD TlCodes(const uint8_t* v, UINT stride, DWORD n, bool extents, WORD* codes, DWORD* andCodes);
     DWORD PlaneCodes(const float* wp, DWORD on) const;
-    void GrowExtents(float x, float y);
 
 private:
     static constexpr DWORD kMaxPlanes = 32;

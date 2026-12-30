@@ -70,11 +70,12 @@ shared_library('winmm', 'loader/winmm.cpp', 'loader/stubs.cpp',
 # with whichever ddraw.dll sits next to it.
 executable('ddtest', 'tests/ddtest.cpp', 'tests/ddtest_unit.cpp', 'tests/ddtest_screen.cpp', 'tests/ddtest_d3d.cpp', 'tests/ddtest_mesh.cpp', 'tests/ddtest_texops.cpp', 'tests/ddtest_gpu2d.cpp', 'tests/ddtest_modes.cpp', 'tests/ddtest_scale.cpp',
   'tests/ddtest_surfaces.cpp', 'tests/ddtest_fuzz.cpp', 'tests/ddtest_mouse.cpp', 'tests/ddtest_overlay.cpp',
-  'tests/ddtest_window.cpp', 'tests/ddtest_measured.cpp', 'tests/ddtest_input8.cpp',
+  'tests/ddtest_window.cpp', 'tests/ddtest_measured.cpp', 'tests/ddtest_drawn.cpp', 'tests/ddtest_input8.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32'), cpp.find_library('winmm'), cpp.find_library('vfw32'),
                   cpp.find_library('dinput'), cpp.find_library('dinput8')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 # ddtest's stand-in for a Windows module calling a dd2d9 hook (copied into the Windows folder).
 shared_library('wincaller', 'tests/wincaller.cpp',
@@ -88,40 +89,46 @@ executable('di8mouse', 'tests/di8mouse.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dinput8'), cpp.find_library('dinput'),
                   cpp.find_library('dxguid'), cpp.find_library('winmm'), cpp.find_library('ole32'),
                   cpp.find_library('user32'), cpp.find_library('gdi32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # GDI fullscreen test: a GDI game going fullscreen with ChangeDisplaySettings, dd2d9 brought in by
 # the loader (run beside winmm.dll and ddraw.dll; see the file).
 executable('gditest', 'tests/gditest.cpp',
   dependencies : [cpp.find_library('gdi32'), cpp.find_library('user32'), cpp.find_library('winmm')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # Performance benchmark (blitter throughput, flip loop, windowed updates).
 executable('ddbench', 'tests/ddbench.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # Reload test: the DLL freed and loaded again while the window stays subclassed.
 executable('reloadtest', 'tests/reloadtest.cpp',
   dependencies : [cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # Focus test: an exclusive-mode flip chain switched away from and back ("paintfg" arg).
 executable('focustest', 'tests/focustest.cpp',
   dependencies : [cpp.find_library('user32'), cpp.find_library('ddraw')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # Direct3D 7 test: a triangle through dd2d9's Direct3D 7, 2D on top, flipped ("3d", "gamma" args).
 executable('d3d7test', 'tests/d3d7test.cpp', 'tests/d3d7test_texture.cpp', 'tests/d3d7test_vertex.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # What a ddraw.dll and its driver answer (see the comments of fmtprobe.cpp and fmtprobe2.cpp). Built
@@ -137,7 +144,8 @@ executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp', 'tests/fmtpr
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('advapi32')],
   cpp_args : old_cpu,
-  link_args : static_link + ['-mwindows'] + old_windows,
+  link_args : static_link + old_windows,
+  win_subsystem : 'windows,4.0',
   install : false)
 # fmtprobe's gamma calibrator (tests/fmtcal.cpp), put beside it.
 shared_library('fmtcal', 'tests/fmtcal.cpp',
@@ -158,18 +166,20 @@ shared_library('hooktool', 'tests/hooktool.cpp',
 executable('losstest', 'tests/losstest.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # statetest: state that outlives what set it, or is dropped too soon (see its first lines).
 executable('statetest', 'tests/statetest.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # logtest: crashes on purpose, and what the log says of them (shared/).
-executable('logtest', 'tests/logtest.cpp', link_args : static_link + ['-mwindows'], install : false)
+executable('logtest', 'tests/logtest.cpp', link_args : static_link, win_subsystem : 'windows', install : false)
 
 # A Direct3D 9 with DF24 and DF16 but no INTZ (tests/dfshim.cpp), for dd2d9's Z buffers there.
 shared_library('dfshim', 'tests/dfshim.cpp',
@@ -185,7 +195,8 @@ fakeshim = shared_library('fakeshim', 'tests/fakeshim.cpp',
   install : false)
 executable('shimtest', 'tests/shimtest.cpp',
   link_with : fakeshim,
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # Direct3D 3-6 check and benchmark: ProcessVertices, DrawIndexedPrimitive and execute buffers,
@@ -193,14 +204,16 @@ executable('shimtest', 'tests/shimtest.cpp',
 executable('d3dimbench', 'tests/d3dimbench.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # dx9mix: a Direct3D 9 game that also uses DirectDraw.
 executable('dx9mix', 'tests/dx9mix.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('d3d9'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # locktest: the turns threads take at dd2d9's locks (src/util.cpp).
@@ -208,7 +221,8 @@ executable('locktest', 'tests/locktest.cpp', 'src/util.cpp', 'shared/clock.cpp',
   'shared/threads.cpp', 'shared/settings.cpp', 'shared/crashlog.cpp', 'shared/dpi.cpp',
   include_directories : include_directories('src', 'shared'),
   dependencies : [cpp.find_library('user32'), cpp.find_library('gdi32')],
-  link_args : static_link + ['-mwindows'],
+  link_args : static_link,
+  win_subsystem : 'windows',
   install : false)
 
 # wintests: runs tools/runtests.sh's runs on Windows itself.

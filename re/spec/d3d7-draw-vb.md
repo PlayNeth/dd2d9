@@ -292,6 +292,11 @@ D3DSTATUS_ZNOTVISIBLE), initial extents minX = minY = 2048.0, maxX = maxY = 0
 (D3DFE_Create_7391eaa5.c:117–126). Nothing resets them per frame: they accumulate until the game
 calls SetClipStatus.
 
+Extents, measured with D3DRENDERSTATE_EXTENTS on XP SP3's RGB device and on Windows 98 with a Voodoo3
+(`fmtprobe`'s section 44; d3d6-objects.md §1.7 has Direct3D 2's, the same): untransformed vertices widen them by
+the extents-adjust value (1) at each draw, transformed ones don't; what the viewport cuts counts to
+its edge, but with a guard band (the RGB device) transformed vertices past the edge count where they are.
+
 GetClipStatus (GetClipStatus_739202de.c:14–19): dwFlags = D3DCLIPSTATUS_EXTENTS2, dwStatus,
 minx/maxx/miny/maxy; minz/maxz untouched; always D3D_OK; no NULL check.
 SetClipStatus (SetClipStatus_73920258.c:15–34): D3DCLIPSTATUS_EXTENTS3 (4) → DDERR_INVALIDPARAMS;

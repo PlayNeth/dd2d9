@@ -501,8 +501,8 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
         sscanf(strstr(cmd, "fs8") + 3, "%d %d", &w, &h);
         r = RunFullscreen8(w, h);
     }
-    else if (strstr(cmd, "mesh")) r = RunMesh();
-    else if (strstr(cmd, "texops")) r = RunTexOps();
+    else if (strstr(cmd, "mesh")) r = RunMesh() | RunDrawnLights();
+    else if (strstr(cmd, "texops")) r = RunTexOps() | RunDrawnPixels();
     else if (strstr(cmd, "gpu2d")) r = RunGpu2d();
     else if (strstr(cmd, "modes")) r = RunModes(cmd);
     else if (strstr(cmd, "scale")) r = RunScale(cmd);

@@ -235,12 +235,11 @@ struct Work {
 struct Kept {
     DWORD orCodes = 0, andCodes = 0xFFFF;
     float ext[4];
+    bool grew = false;  // a vertex counted in them
 
     void Extend(const PVert& o) {
-        ext[0] = std::min(ext[0], o.sx);
-        ext[1] = std::min(ext[1], o.sy);
-        ext[2] = std::max(ext[2], o.sx);
-        ext[3] = std::max(ext[3], o.sy);
+        GrowExtents(ext, o.sx, o.sy);
+        grew = true;
     }
 };
 
@@ -627,6 +626,7 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
         for (DWORD t = 0; t < in.texCount; t++) memcpy(o.tex[t], v + in.tex[t], 8);
     }
     if (extents) memcpy(d->ext, kept.ext, sizeof(kept.ext));
+    if (kept.grew) WidenExtents(d->ext, d->map.View(), d->ExtentsWider());
     if (clip && n) d->status = MergeClipStatus(d->status, kept.orCodes, kept.andCodes);
     return kept.orCodes;
 }
