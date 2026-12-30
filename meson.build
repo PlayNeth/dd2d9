@@ -164,7 +164,7 @@ shared_library('hooktool', 'tests/hooktool.cpp',
 
 # losstest: lost Direct3D 9 devices (with dfshim.dll), a game's threads at DirectDraw at once,
 # and cpus= (see its first lines).
-executable('losstest', 'tests/losstest.cpp',
+executable('losstest', 'tests/losstest.cpp', 'tests/losstest_soak.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('user32')],
   link_args : static_link,

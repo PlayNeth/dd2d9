@@ -173,6 +173,9 @@ run dx9-threads      $'log=1\nd3d9ex=off' b   losstest.txt losstest.exe threads
 run dx9-threads3d    $'log=1\nd3d9ex=off' b   losstest.txt losstest.exe threads3d
 run dx9-loss-allcpus $'cpus=0\nd3d9ex=off' b  losstest.txt losstest.exe loss
 run dx9-threads3d-allcpus $'cpus=0\nd3d9ex=off' b losstest.txt losstest.exe threads3d
+# The same things made and released for a minute: memory, handles and Direct3D 9's objects level off.
+run soak             'log=1'              b   losstest.txt losstest.exe soak
+run dx9-soak         $'log=1\nd3d9ex=off' b   losstest.txt losstest.exe soak
 SHIM=noex
 run noex-texops      'log=1'              b   ddtest.txt   ddtest.exe texops
 SHIM=fifo

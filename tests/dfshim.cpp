@@ -626,6 +626,20 @@ extern "C" __declspec(dllexport) void WINAPI DfshimCounts(void* out) {
     LeaveCriticalSection(&g_cs);
 }
 
+// The references to every device there is. (Each texture, surface, buffer, shader or state block
+// of a device holds one: what is alive on the devices.)
+extern "C" __declspec(dllexport) LONG WINAPI DfshimLive() {
+    LONG n = 0;
+    EnterCriticalSection(&g_cs);
+    for (Device& e : g_devices)
+        if (e.dev) {
+            e.dev->AddRef();
+            n += LONG(e.dev->Release());
+        }
+    LeaveCriticalSection(&g_cs);
+    return n;
+}
+
 // The system's d3d9.dll's `name`; null where that is this one, or has none.
 static FARPROC System(const char* name) {
     static const HMODULE sys = [] {
