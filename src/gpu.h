@@ -64,10 +64,10 @@ inline void IndexRange16(const WORD* idx, size_t n, WORD* lo, WORD* hi) {
     *lo = l, *hi = h;
 }
 
-// The range IndexRange16 found for one set of indices, kept while one Direct3D 7 draw call
-// lasts (Device7::DrawCommon and DrawVB, IndexMemoScope): the checks after SafeIndices's (the zero
-// normal's copy, LightOnCpu, GpuContext::Draw) take it instead of going through the indices
-// again. Only the same pointer and count; nothing outlives the call (the game may rewrite its
+// The range IndexRange16 found for one set of indices, kept while one draw lasts (Direct3D 7's
+// Device7::DrawCommon and DrawVB, GpuContext::Draw; IndexMemoScope): the checks after
+// SafeIndices's (the zero normal's copy, LightOnCpu, GpuContext::Draw) take it instead of
+// going through the indices again. Only the same pointer and count; nothing outlives the call (the game may rewrite its
 // indices between calls). g_lock.
 struct IndexMemo {
     const WORD* idx = nullptr;

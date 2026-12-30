@@ -159,6 +159,22 @@ int RunExecute() {
         if (eb2) eb2->Release();
     }
 
+    // What a driver's description has (XP and Windows 98 with a Voodoo3, XP in VMware): neither the
+    // flags of the limits nor of the transform, clipping and lighting caps, nor those caps. MDK takes
+    // dwMaxVertexCount for its execute buffer's size in bytes where its flag is there.
+    {
+        D3DDEVICEDESC hal = {}, hel = {};
+        hal.dwSize = hel.dwSize = sizeof(D3DDEVICEDESC);
+        dev->GetCaps(&hal, &hel);
+        CHECK(hal.dwFlags == 0x1E3 && hal.dwMaxVertexCount == 0x400 && !hal.dwMaxBufferSize && !hal.bClipping &&
+                  !hal.dtcTransformCaps.dwCaps && !hal.dlcLightingCaps.dwCaps && !hal.dlcLightingCaps.dwLightingModel,
+              "the hardware's description: flags 0x%lx, %lu vertices, %lu bytes, clipping %d, transform 0x%lx, lighting 0x%lx (%lu)",
+              hal.dwFlags, hal.dwMaxVertexCount, hal.dwMaxBufferSize, hal.bClipping, hal.dtcTransformCaps.dwCaps,
+              hal.dlcLightingCaps.dwCaps, hal.dlcLightingCaps.dwLightingModel);
+        CHECK(hel.dwFlags == 0x1F && hel.dwMaxVertexCount == 0x400, "the emulation's beside it: flags 0x%lx, %lu vertices",
+              hel.dwFlags, hel.dwMaxVertexCount);
+    }
+
     // The span is drawn on XP's driver path: executed unclipped, or (as here) clipped after a
     // PROCESSVERTICES COPY. (Clipped otherwise it's skipped.)
     auto pixel = [&](int x, int y) {

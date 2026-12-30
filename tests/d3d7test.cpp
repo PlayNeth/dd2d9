@@ -332,6 +332,28 @@ void D3d7Test::UnusedVertex() {
     CHECK(NearRgb(a1, b1, 8) && NearRgb(a2, b2, 8) && a1 != 0,
           "an indexed draw's unused vertex with a negative rhw changes nothing: 0x%06lx 0x%06lx, drawn without it 0x%06lx 0x%06lx",
           a1, a2, b1, b2);
+    // From the middle of a big buffer, its other vertices junk; the triangle's own need fixing up
+    // (an rhw of 0, a depth past 1): with the depth test off in a copy or a shader, on by the cut.
+    std::vector<Vertex> big(1000, Vertex{-9, 7, 5.0f, -3.0f, 0xFF00FF00});
+    own[1].rhw = 0, own[2].z = 1.5f;
+    WORD middle[3] = {500, 501, 502};
+    std::copy(own, own + 3, big.begin() + 500);
+    for (const DWORD zOn : {FALSE, TRUE}) {
+        DWORD px[2][2];
+        for (int k = 0; k < 2; k++) {
+            dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
+            dev->SetRenderState(D3DRENDERSTATE_ZENABLE, zOn);
+            dev->BeginScene();
+            dev->DrawIndexedPrimitive(D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, k ? own : big.data(), k ? 3 : 1000,
+                                      k ? all : middle, 3, 0);
+            dev->EndScene();
+            px[k][0] = Pixel(400, 305), px[k][1] = Pixel(330, 380);
+        }
+        CHECK(NearRgb(px[0][0], px[1][0], 8) && NearRgb(px[0][1], px[1][1], 8) && px[0][0] != 0 && px[0][1] != 0,
+              "an indexed draw from the middle of a big buffer (depth test %s): 0x%06lx 0x%06lx, from its own vertices 0x%06lx 0x%06lx",
+              zOn ? "on" : "off", px[0][0], px[0][1], px[1][0], px[1][1]);
+    }
+    dev->SetRenderState(D3DRENDERSTATE_ZENABLE, FALSE);
 }
 
 // Transformed vertices past depth 1 with the depth test on (NFS Porsche Unleashed's

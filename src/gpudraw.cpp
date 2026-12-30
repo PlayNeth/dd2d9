@@ -435,8 +435,12 @@ struct DrawFacts : GpuContext::DrawCall {
     const UINT segCount;
     const bool tl;  // transformed vertices
 
+    // An indexed draw (one, transformed): the lowest vertex its indices name, and vertexCount is
+    // past the highest (UsedRange).
+    UINT firstVertex = 0;
+
     const void* const gameVerts = verts;  // (drawtrace: what the game gave)
-    const UINT gameCount = vertexCount;
+    UINT gameCount = vertexCount;
 
     // Emulated W buffering: where a transformed vertex's depth comes from (WDepthKind), none
     // of them without it; and the scale of wScaled, the Z buffer's or this draw's own (WScaleOf).
@@ -532,6 +536,18 @@ void GpuContext::Impl::WDepthKind(DrawFacts& f) {
     }
 }
 
+// An indexed draw's vertices: from the lowest its indices name to the highest. Games draw a
+// few triangles at a time from a big buffer, all of which was scanned (and copied) each time.
+static void UsedRange(DrawFacts& f) {
+    if (!f.tl || f.segs || !f.indices) return;
+    WORD lo, hi;
+    IndexRangeOf(f.indices, f.indexCount, &lo, &hi);
+    if (lo > hi || hi >= f.vertexCount) return;  // (not drawn: IssueDraw)
+    g_indexMemo = {f.indices, f.indexCount, lo, hi};
+    f.firstVertex = lo;
+    f.vertexCount = f.gameCount = UINT(hi) + 1;
+}
+
 // The vertices the draw uses, scanned. Their range first (several draws: each one's,
 // each vertex once; between their ranges may lie vertices none of them uses), which is
 // quick. With indices, the range may hold vertices they don't name, and those may hold
@@ -550,7 +566,7 @@ static void ScanDraw(DrawFacts& f) {
     TlScan& scan = f.scan;
     bool anyIndexed = !f.segs && f.indices;
     if (!f.segs) {
-        scan = ScanTl(f.Vertex(0), f.stride, f.vertexCount);
+        scan = ScanTl(f.Vertex(f.firstVertex), f.stride, f.vertexCount - f.firstVertex);
     } else {
         auto& spans = g_spans;
         spans.clear();
@@ -680,7 +696,7 @@ bool GpuContext::Impl::SegsApartBound(const DrawFacts& f) const {
 // different ones, to be drawn one by one.
 bool GpuContext::Impl::CutoutsFor(const DrawFacts& f) {
     if (!f.segs) {
-        ClampCutouts(f.fvf, f.verts, f.stride, f.vertexCount);
+        ClampCutouts(f.fvf, f.Vertex(f.firstVertex), f.stride, f.vertexCount - f.firstVertex);
         return true;
     }
     DWORD all[8][2], own[8][2];
@@ -750,6 +766,7 @@ static bool CutDepth(DrawFacts& f) {
         else cut.Triangle(vtx(a), vtx(b), vtx(c));
     }
     f.Replace(cut.out.data(), f.stride);
+    f.firstVertex = 0;
     f.vertexCount = UINT(cut.out.size() / f.stride);
     f.primType = lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST;
     f.primCount = f.vertexCount / (lines ? 2 : 3);
@@ -794,7 +811,7 @@ bool GpuContext::Impl::FixTransformed(GpuContext& ctx, DrawFacts& f) {
     if (f.wScaled) {
         const float scaleRhw = f.gathered ? WScaleRhw(reinterpret_cast<const uint8_t*>(g_usedTl.data()), 16,
                                                       UINT(g_usedTl.size() / 4), scan.maxRhw)
-                                          : WScaleRhw(f.Vertex(0), f.stride, f.vertexCount, scan.maxRhw);
+                                          : WScaleRhw(f.Vertex(f.firstVertex), f.stride, f.vertexCount - f.firstVertex, scan.maxRhw);
         *f.wScale = WScaleAfter(*f.wScale, scaleRhw, *f.wWritten);
         *f.wWritten = *f.wWritten || WritesDepth(f.zEnabled);
     }
@@ -851,10 +868,10 @@ void GpuContext::Impl::FixInCopy(DrawFacts& f, const TlFixes& fix) {
     const auto [clampZ, badRhw, flatRhw, wz, minRhw] = fix;
     const bool wRange = f.wRange, wNearEnd = f.wNearEnd;
     const float shift = f.shift, wScale = *f.wScale, scale = float(k);
-    const UINT stride = f.stride, count = f.vertexCount;
-    const uint8_t* const src = f.Vertex(0);
-    scratch.assign(src, src + size_t(count) * stride);
-    for (UINT i = 0; i < count; i++) {
+    const UINT stride = f.stride, first = f.firstVertex, count = f.vertexCount;
+    scratch.resize(size_t(count) * stride);  // (those below the first: never read)
+    memcpy(scratch.data() + size_t(first) * stride, f.Vertex(first), size_t(count - first) * stride);
+    for (UINT i = first; i < count; i++) {
         float* v = reinterpret_cast<float*>(scratch.data() + size_t(i) * stride);
         if (clampZ) v[2] = std::clamp(v[2], 0.0f, 1.0f);
         // Emulated W buffering: depth from 1/w (rhw), which varies linearly across
@@ -886,7 +903,7 @@ void GpuContext::Impl::TraceDraw(const DrawFacts& f) const {
     const bool tl = f.tl;
     const TlScan& scan = f.scan;
     float zlo = 1e30f, zhi = -1e30f, wlo = 1e30f, whi = -1e30f;
-    for (UINT i = 0; tl && i < f.vertexCount; i++) {
+    for (UINT i = f.firstVertex; tl && i < f.vertexCount; i++) {
         const float* v = reinterpret_cast<const float*>(f.Vertex(i));
         zlo = std::min(zlo, v[2]);
         zhi = std::max(zhi, v[2]);
@@ -961,6 +978,8 @@ void GpuContext::Draw(const DrawCall& c, const DrawSeg* segs, UINT segCount) {
     }
 
     // What the vertices say.
+    const IndexMemoScope memo;  // (UsedRange's range, for IssueDraw)
+    UsedRange(f);
     p.WDepthKind(f);
     ScanDraw(f);
     const bool flatTest = p.MayBeFlat2D(f);

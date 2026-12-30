@@ -39,13 +39,13 @@ void NullDesc(D3DDEVICEDESC* d) { BaseDesc(d); }
 void HalHalDesc(D3DDEVICEDESC* d) {
     const D3DDEVICEDESC7 h = HalDesc(false);
     BaseDesc(d);
-    d->dwFlags = 0x7FF;
+    // As drivers fill it in (a Voodoo3's on XP and 98, VMware's on XP): no transform, clipping
+    // or lighting caps, and no flags for them or for the two limits. MDK makes its execute buffer
+    // dwMaxVertexCount *bytes* long where that flag is there, and writes 32 KB into it.
+    d->dwFlags = D3DDD_COLORMODEL | D3DDD_DEVCAPS | D3DDD_LINECAPS | D3DDD_TRICAPS | D3DDD_DEVICERENDERBITDEPTH |
+                 D3DDD_DEVICEZBUFFERBITDEPTH;
     d->dcmColorModel = D3DCOLOR_RGB;
     d->dwDevCaps = h.dwDevCaps & ~DWORD(D3DDEVCAPS_HWTRANSFORMANDLIGHT);
-    d->dtcTransformCaps.dwCaps = D3DTRANSFORMCAPS_CLIP;
-    d->bClipping = TRUE;
-    d->dlcLightingCaps.dwCaps = 0xF;
-    d->dlcLightingCaps.dwLightingModel = D3DLIGHTINGMODEL_RGB;
     d->dlcLightingCaps.dwNumLights = 8;
     d->dpcLineCaps = h.dpcLineCaps;
     d->dpcTriCaps = h.dpcTriCaps;
