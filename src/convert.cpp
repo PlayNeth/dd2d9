@@ -76,9 +76,9 @@ void RowConverter::Run(const uint8_t* src, uint32_t* dst, int n) const {
     case kPal8:
         for (int i = 0; i < n; i++) dst[i] = lut_[src[i]];
         return;
-    case kPalLow: {  // the pixels of each byte from its high bits down
-        const int bits = int(f_.bpp), top = 8 - bits, mask = (1 << bits) - 1;
-        for (int i = 0, bit = 0; i < n; i++, bit += bits) dst[i] = lut_[(src[bit >> 3] >> (top - (bit & 7))) & mask];
+    case kPalLow: {  // the pixels of each byte from its low bits up (XP's RGB device; GDI's go the other way)
+        const int bits = int(f_.bpp), mask = (1 << bits) - 1;
+        for (int i = 0, bit = 0; i < n; i++, bit += bits) dst[i] = lut_[(src[bit >> 3] >> (bit & 7)) & mask];
         return;
     }
     case k16: Run16(src, dst, n); return;

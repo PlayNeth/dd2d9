@@ -56,6 +56,7 @@ void BlendPoint(const float* p, const float* weights, DWORD blend, const D3DMATR
 bool Invert(const D3DMATRIX& m, float out[16]);
 D3DMATRIX NormalMatrix(const D3DMATRIX& m);
 
+constexpr WORD kSides = D3DCLIP_LEFT | D3DCLIP_RIGHT | D3DCLIP_TOP | D3DCLIP_BOTTOM;
 constexpr WORD kInClipSpace = 0x8000;  // a clip code's mark: the vertex was stored in clip space
 
 // ---------------------------------------------------------------- Direct3D object
@@ -157,6 +158,7 @@ public:
     std::vector<uint8_t> mem_;
     std::vector<WORD> clip_;   // clip codes from ProcessVertices(D3DVOP_CLIP)
     bool hasClipCodes_ = false;
+    DWORD clipPlanes_ = 0;     // the user clip planes on then (PlaneCodes numbers them)
     bool optimized_ = false;
     DWORD locks_ = 0;
     GpuVb* gpuVb_ = nullptr;
@@ -306,9 +308,9 @@ public:
     STDMETHOD(GetInfo)(DWORD id, void* info, DWORD size) override {
         if (!info || !size) return DDERR_INVALIDOBJECT;
         memset(info, 0, size);
-        // Ids 1 to 3 are Direct3D's own, and a retail build has nothing for them; any
-        // other is the driver's, and there is none to ask (S §GetInfo).
-        return id >= 1 && id <= 3 ? S_FALSE : E_FAIL;
+        // Ids 1 to 3 are Direct3D's own, and a retail build has nothing for them; any other is
+        // the driver's: nothing either (Windows 11's), and a software device has none to ask.
+        return (id >= 1 && id <= 3) || kind_ != kRGB ? S_FALSE : E_FAIL;
     }
 
     // For VertexBuffer7::ProcessVertices.
@@ -331,6 +333,11 @@ public:
     DWORD rs_[256];
     D3DMATERIAL7 mat_ = {};
     float pvPower_ = 0.0f;  // the last material's specular power above 0 (ProcessVertices with power 0 keeps it)
+    // The power a draw's highlight has. A power of 0: 1 everywhere on a T&L HAL (Wine's
+    // test_specular_lighting on Windows); on the devices Windows lights itself the last material's
+    // above 0, no highlight before there was one (XP, 98 and Windows 11).
+    float ShinePower() const { return kind_ == kTnLHAL || mat_.dvPower > 0 ? mat_.dvPower : pvPower_; }
+    bool Shines() const { return kind_ == kTnLHAL || ShinePower() > 0; }
     struct Light {
         D3DLIGHT7 l = {};
         bool set = false, enabled = false;
@@ -339,9 +346,12 @@ public:
     };
     std::vector<Light> lights_;
     // More lights enabled than the GPU lights at once (SendLightEnables): the draws are lit
-    // here instead (LightOnCpu), by all of them, as XP's front end lit a HAL device's.
+    // here instead (LitOnGpu, LightOnCpu), by all of them, as XP's front end lit a HAL device's.
     bool lightsOver_ = false;
+    bool spotFalloff_ = false;  // a spot light with a falloff enabled: LightOnCpu
     bool lightsOverLogged_ = false;
+    bool oneCoord_[8] = {};    // the stages whose texture matrix was sent for COUNT1 (TextureMatrix)
+    DWORD specularSent_ = 0xFFFFFFFF;  // SPECULARENABLE likewise (off for a lit draw without highlight)
     DWORD lightingSent_ = 0xFFFFFFFF;  // LIGHTING as last sent to D3D9 (off for a draw lit here)
     bool LightOnCpu(GpuContext::DrawCall* c);
     // gpulights=on: such a draw lit by the lighting vertex shader instead (false: not
@@ -359,6 +369,7 @@ public:
     void TrackClipStatus(const GpuContext::DrawCall& c);
     ViewRect View() const;
     bool GuardBand() const;
+    bool InGuardBand(float x, float y) const;  // (screen coordinates; without a band: false past the corner)
     float ExtentsWider() const { return ExtentsAdjust(kind_ != kRGB, caps_.dvExtentsAdjust); }
     DWORD ClipCodes(DWORD fvf, const void* v, UINT stride, DWORD n, bool extents, DWORD* andCodes);
     DWORD TlCodes(const uint8_t* v, UINT stride, DWORD n, bool extents, WORD* codes, DWORD* andCodes);
@@ -394,9 +405,12 @@ private:
     void SendKeyAlpha();  // (PushKeyAlpha's work: once at the end of a Flush, however many asked)
     bool inFlush_ = false, keyPending_ = false;
     void PushTransform(DWORD t);
+    void PushMaterial();
     void PushLight(DWORD i);
     void SendLightEnables(bool all);
     D3DMATRIX* Matrix(DWORD t);
+    D3DMATRIX TextureMatrix(DWORD stage) const;
+    DWORD TexCoordIndex(DWORD stage) const;
     HRESULT SetRS(DWORD s, DWORD v);                     // not recorded
     HRESULT SetTSS(DWORD stage, DWORD t, DWORD v);
     HRESULT SetTex(DWORD stage, Surface* s);
@@ -417,6 +431,7 @@ private:
     HRESULT DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni);
     const WORD* SafeIndices(const WORD* idx, DWORD ni, DWORD n);
     DWORD ClipSpacePlanes(float (*out)[4]) const;
+    DWORD CodedPlanes(DWORD coded, float (*out)[4]) const;
     bool TargetsBusy() const;
     void HoldVB(VertexBuffer7* vb);
 

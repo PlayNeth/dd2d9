@@ -206,6 +206,21 @@ inline __m128 Channel(__m128i c, int shift) {
     return _mm_div_ps(_mm_cvtepi32_ps(_mm_and_si128(_mm_srli_epi32(c, shift), _mm_set1_epi32(0xFF))), Splat(255.0f));
 }
 
+// Vertex fog from the light states: none nearer than the start, all of it from the end on, and
+// linear between them whatever the mode is, EXP and EXP2 too (XP's, 98's and Windows 11's devices;
+// their Direct3D 1 and Direct3D 2 HAL devices fogged everything all the way, which dd2d9 doesn't).
+struct LightFog {
+    bool on;
+    float start, end;
+    LightFog(const Device* d, bool light) : on(d->rs[28] == TRUE), start(F(d->ls.fogStart)), end(F(d->ls.fogEnd)) {
+        if (!on || d->ls.fogMode != D3DFOG_NONE) return;
+        // Without a mode the specular's alpha is the factor: a lit vertex's is 0 (all fog) on a Direct3D 3
+        // device, and none of it is fogged on an older one.
+        on = light && d->version < 3;
+        start = 1e30f, end = 2e30f;  // (none, without an infinity in the shader)
+    }
+};
+
 // What the steps work with: the call's vertices, and what the device says of them.
 struct Work {
     const uint8_t* const src;
@@ -223,8 +238,7 @@ struct Work {
     bool spec;
     bool colorDiffuse, colorSpecular;  // the material's by the vertex's (COLORVERTEX)
     bool rangeFog;
-    DWORD fogMode;
-    float fogStart, fogEnd, fogDensity;
+    LightFog fog;
 
     const uint8_t* Src(DWORD i) const { return src + size_t(i) * stride; }
     DWORD Diffuse(const uint8_t* v) const { return in.diffuse >= 0 ? *reinterpret_cast<const DWORD*>(v + in.diffuse) : 0xFFFFFFFF; }
@@ -518,33 +532,18 @@ inline void LightFour(const Work& x, const uint8_t* const v[4], const Vec3x4& P,
 
 inline DWORD FogOne(const Work& x, const Vec3& P, DWORD specular) {
     const float dist = x.rangeFog ? sqrtf(Dot(P, P)) : P.z;
-    const float fs = x.fogStart, fe = x.fogEnd, fd = x.fogDensity;
-    float f = 1.0f;
-    if (x.fogMode == D3DFOG_LINEAR) f = fe != fs ? (fe - dist) / (fe - fs) : (dist < fs ? 1.0f : 0.0f);
-    else if (x.fogMode == D3DFOG_EXP) f = expf(-dist * fd);
-    else if (x.fogMode == D3DFOG_EXP2) f = expf(-(dist * fd) * (dist * fd));
-    f = std::clamp(f, 0.0f, 1.0f);
+    const LightFog& g = x.fog;
+    const float f = dist < g.start ? 1.0f : dist >= g.end ? 0.0f : (g.end - dist) / (g.end - g.start);
     return (specular & 0x00FFFFFF) | (TruncToDword(f * 255.0f + 0.5f) << 24);
 }
 
 inline void FogFour(const Work& x, const Vec3x4& P, DWORD specular[4]) {
     const __m128 dist = x.rangeFog ? _mm_sqrt_ps(Dot3(P.x, P.y, P.z, P.x, P.y, P.z)) : P.z;
-    const __m128 zero = _mm_setzero_ps(), one = Splat(1.0f);
-    __m128 f = one;
-    const DWORD mode = x.fogMode;
-    const float fs = x.fogStart, fe = x.fogEnd, fd = x.fogDensity;
-    if (mode == D3DFOG_LINEAR) {
-        f = fe != fs ? _mm_div_ps(_mm_sub_ps(Splat(fe), dist), Splat(fe - fs))
-                     : Sel(_mm_cmplt_ps(dist, Splat(fs)), one, zero);
-    } else if (mode == D3DFOG_EXP || mode == D3DFOG_EXP2) {
-        f = PerLane(dist, _mm_cmpeq_ps(zero, zero), [&](float dd, int) {
-            return mode == D3DFOG_EXP ? expf(-dd * fd) : expf(-(dd * fd) * (dd * fd));
-        });
-    }
-    // std::clamp(f, 0, 1) * 255 + 0.5, truncated, into the alpha (a NaN stays NaN
-    // through the clamp and truncates to 0x80000000, as TruncToDword: alpha 0).
-    const __m128 c = Sel(_mm_cmplt_ps(f, zero), zero, Sel(_mm_cmplt_ps(one, f), one, f));
-    const __m128i fa = _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(c, Splat(255.0f)), Splat(0.5f))), 24);
+    const __m128 fs = Splat(x.fog.start), fe = Splat(x.fog.end);
+    const __m128 between = _mm_div_ps(_mm_sub_ps(fe, dist), _mm_sub_ps(fe, fs));
+    const __m128 f = Sel(_mm_cmplt_ps(dist, fs), Splat(1.0f), _mm_andnot_ps(_mm_cmpge_ps(dist, fe), between));
+    // f * 255 + 0.5, truncated, into the alpha (a NaN truncates to 0x80000000, as TruncToDword: alpha 0).
+    const __m128i fa = _mm_slli_epi32(_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(f, Splat(255.0f)), Splat(0.5f))), 24);
     __m128i sp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(specular));
     sp = _mm_or_si128(_mm_and_si128(sp, _mm_set1_epi32(0x00FFFFFF)), fa);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(specular), sp);
@@ -572,12 +571,11 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
     // each material's shades).
     Color amb = FromArgb(d->ls.ambient);
     if (d->kind == kRamp) amb.r = amb.g = amb.b = 0.3f * amb.r + 0.59f * amb.g + 0.11f * amb.b;
-    const bool fog = d->rs[28] == TRUE && d->ls.fogMode != D3DFOG_NONE;
+    const LightFog fog(d, light);
     const Work x = {src, stride, out, in, d->map, clip, extents, wv, Mul(Mul(wv, d->proj), d->map.mclip),
                     {wv._41, wv._42, wv._43}, mat, light ? CachedLights(d) : kNone, amb,
                     d->rs[29] == TRUE && mat.dvPower > 0.001f, d->ls.colorVertex && in.diffuse >= 0,
-                    d->ls.colorVertex && in.specular >= 0, d->rs[48] == TRUE, d->ls.fogMode, F(d->ls.fogStart),
-                    F(d->ls.fogEnd), F(d->ls.fogDensity)};
+                    d->ls.colorVertex && in.specular >= 0, d->rs[48] == TRUE, fog};
     Kept kept;
     memcpy(kept.ext, d->ext, sizeof(kept.ext));
 
@@ -593,7 +591,7 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
 
     // Colours (lit, fogged) and texture coordinates of the vertices drawn.
     i = aFrom;
-    if ((light || fog) && aTo > aFrom && aTo - aFrom >= 4) {
+    if ((light || fog.on) && aTo > aFrom && aTo - aFrom >= 4) {
         for (; i + 4 <= aTo; i += 4) {
             const uint8_t* v[4] = {x.Src(i), x.Src(i + 1), x.Src(i + 2), x.Src(i + 3)};
             DWORD diffuse[4], specular[4];
@@ -603,7 +601,7 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
             Load3(v, 0, &px, &py, &pz);
             Xform3(px, py, pz, x.wv, true, &P.x, &P.y, &P.z);
             if (light) LightFour(x, v, P, diffuse, specular);
-            if (fog) FogFour(x, P, specular);
+            if (fog.on) FogFour(x, P, specular);
             for (int k = 0; k < 4; k++) {
                 PVert& o = out[i + k];
                 o.diffuse = diffuse[k];
@@ -617,9 +615,9 @@ DWORD TransformVerts(Device* d, const uint8_t* src, UINT stride, DWORD fvf, DWOR
         const float* p = reinterpret_cast<const float*>(v);
         DWORD diffuse = x.Diffuse(v), specular = x.Specular(v);
         Vec3 P = {0, 0, 0};
-        if (light || fog) P = XformPoint({p[0], p[1], p[2]}, x.wv);
+        if (light || fog.on) P = XformPoint({p[0], p[1], p[2]}, x.wv);
         if (light) LightOne(x, v, P, &diffuse, &specular);
-        if (fog) specular = FogOne(x, P, specular);
+        if (fog.on) specular = FogOne(x, P, specular);
         PVert& o = out[i];
         o.diffuse = diffuse;
         o.specular = specular;
@@ -683,13 +681,12 @@ bool GpuLitParams(Device* d, DWORD fvf, bool light, GpuContext::LitParams* out, 
     set(19, mat.emissive.r, mat.emissive.g, mat.emissive.b, mat.emissive.a);
     const Color amb = FromArgb(d->ls.ambient);
     set(20, amb.r, amb.g, amb.b, 0);
-    const bool fog = d->rs[28] == TRUE && d->ls.fogMode != D3DFOG_NONE;
-    const DWORD fm = d->ls.fogMode;
-    const float fs = F(d->ls.fogStart), fe = F(d->ls.fogEnd);
-    set(22, fs, fe, F(d->ls.fogDensity), fe != fs ? 1.0f / (fe - fs) : 1e30f);  // (start = end: a step, lit.vsa)
+    const LightFog fog(d, light);
+    const float end = std::max(fog.start, fog.end);  // (an end before the start: a step at the start, as LightFog's)
+    set(22, fog.start, end, 0, end > fog.start ? 1.0f / (end - fog.start) : 1e30f);  // (start = end: a step, lit.vsa)
     BOOL* b = lp.b;
     b[0] = light, b[1] = spec, b[2] = TRUE, b[3] = FALSE, b[4] = TRUE;  // the normal's length kept, the eye local
-    b[5] = fog, b[6] = fm == D3DFOG_LINEAR, b[7] = fm == D3DFOG_EXP, b[8] = fm == D3DFOG_EXP2, b[9] = d->rs[48] == TRUE;
+    b[5] = b[6] = fog.on, b[7] = b[8] = FALSE, b[9] = d->rs[48] == TRUE;
     b[10] = in.diffuse >= 0, b[11] = in.specular >= 0, b[12] = FALSE, b[13] = FALSE;  // (specular alpha 0; b13 any spot light, below)
     UINT nl = 0;
     if (light) {

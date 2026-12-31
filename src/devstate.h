@@ -71,7 +71,8 @@ private:
         D3DRS_DESTBLEND,       D3DRS_BLENDOP,           D3DRS_DITHERENABLE};
     static constexpr DWORD kStateCount = sizeof(kStates) / sizeof(kStates[0]);
     static constexpr D3DSAMPLERSTATETYPE kSamplers[] = {D3DSAMP_MINFILTER, D3DSAMP_MAGFILTER,  D3DSAMP_MIPFILTER,
-                                                        D3DSAMP_ADDRESSU,  D3DSAMP_ADDRESSV,   D3DSAMP_SRGBTEXTURE};
+                                                        D3DSAMP_ADDRESSU,  D3DSAMP_ADDRESSV,   D3DSAMP_SRGBTEXTURE,
+                                                        D3DSAMP_MAXMIPLEVEL};
     static constexpr DWORD kSamplerCount = sizeof(kSamplers) / sizeof(kSamplers[0]);
     struct Stage {
         DWORD stage;

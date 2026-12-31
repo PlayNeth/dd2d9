@@ -349,6 +349,13 @@ HRESULT Viewport::Clear(DWORD n, D3DRECT* rects, DWORD flags) try {
         flags &= ~DWORD(D3DCLEAR_TARGET);
         if (!(flags & D3DCLEAR_ZBUFFER)) return D3D_OK;
     }
+    // A background depth surface, on a software device: all of it onto the viewport's part of the Z
+    // buffer, whatever the rectangles (C §1.11; XP, 98 and Windows 11, whose hardware devices ignore it).
+    if (bgDepth && dev->kind != kHAL && (flags & D3DCLEAR_ZBUFFER) && bgDepth->buf->fmt == dev->z->buf->fmt) {
+        RECT to = {LONG(data.dwX), LONG(data.dwY), LONG(data.dwX + data.dwWidth), LONG(data.dwY + data.dwHeight)};
+        if (SUCCEEDED(dev->z->BltLocked(&to, bgDepth, nullptr, DDBLT_WAIT, nullptr, false))) flags &= ~DWORD(D3DCLEAR_ZBUFFER);
+        if (!(flags & 7)) return D3D_OK;
+    }
     ClearRects(dev, list, flags & 7, color, 1.0f, 0);
     return D3D_OK;
 } catch (const std::bad_alloc&) {  // (the rectangles' list, the fill's vertices)

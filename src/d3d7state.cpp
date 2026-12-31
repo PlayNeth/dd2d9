@@ -119,7 +119,7 @@ void Device7::PushAll() {
     }
     for (DWORD t : {1u, 2u, 3u, 4u, 5u, 6u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u}) PushTransform(t);
     ctx_.SetViewport(vp_.dwX, vp_.dwY, vp_.dwWidth, vp_.dwHeight, vp_.dvMinZ, vp_.dvMaxZ);
-    ctx_.SetMaterial(&mat_);
+    PushMaterial();
     for (DWORD i = 0; i < lights_.size(); i++) PushLight(i);
     SendLightEnables(true);
     for (DWORD i = 0; i < std::min<DWORD>(caps_.wMaxUserClipPlanes, kMaxPlanes); i++) ctx_.SetClipPlane(i, planes_[i]);
@@ -155,7 +155,7 @@ void Device7::Flush() {
     }
     for (DWORD m = std::exchange(xformDirty_, 0u); m; m &= m - 1) PushTransform(DWORD(__builtin_ctz(m)));
     if (std::exchange(vpDirty_, false)) ctx_.SetViewport(vp_.dwX, vp_.dwY, vp_.dwWidth, vp_.dwHeight, vp_.dvMinZ, vp_.dvMaxZ);
-    if (std::exchange(matDirty_, false)) ctx_.SetMaterial(&mat_);
+    if (std::exchange(matDirty_, false)) PushMaterial();
     if (std::exchange(lightsDirty_, false)) {
         for (DWORD i = 0; i < lights_.size(); i++)
             if (std::exchange(lights_[i].dirty, false)) PushLight(i);
@@ -201,6 +201,15 @@ void Device7::PushRS(DWORD s) {
         lightingSent_ = v;
         ctx_.SetRenderState(137, v);
         break;
+    case 29:  // SPECULARENABLE: off for the draws whose lighting makes no highlight (DrawCommon)
+        specularSent_ = v;
+        ctx_.SetRenderState(29, v);
+        break;
+    case 142:  // LOCALVIEWER: a stage's reflection vector depends on it
+        ctx_.SetRenderState(142, v);
+        for (DWORD i = 0; i < 8; i++)
+            if (tss_[i][D3DTSS_TEXCOORDINDEX] >> 16 == 3) PushTSS(i, D3DTSS_TEXCOORDINDEX);
+        break;
     case 35: case 36: case 37: case 140:  // FOGTABLEMODE, FOGSTART, FOGEND, FOGVERTEXMODE:
         // sent per draw (DrawCommon: SendFog), what D3D9 gets depending on the vertices
         fogSent_ = false;
@@ -209,9 +218,9 @@ void Device7::PushRS(DWORD s) {
     case 152:  // CLIPPLANEENABLE: the planes D3D9 has
         ctx_.SetRenderState(152, v & ((1u << std::min<DWORD>(caps_.wMaxUserClipPlanes, 31)) - 1));
         break;
-    case 8: case 9: case 14: case 16: case 19: case 20: case 22: case 23: case 26: case 28: case 29:
+    case 8: case 9: case 14: case 16: case 19: case 20: case 22: case 23: case 26: case 28:
     case 34: case 38: case 48: case 52: case 53: case 54: case 55: case 56: case 57:
-    case 58: case 59: case 60: case 136: case 139: case 141: case 142: case 143: case 145:
+    case 58: case 59: case 60: case 136: case 139: case 141: case 143: case 145:
     case 146: case 147: case 148:
         ctx_.SetRenderState(s, v);
         break;
@@ -278,6 +287,14 @@ void Device7::PushTSS(DWORD stage, DWORD t) {
         ctx_.SetTextureStageState(stage, t, v);
         if (stage > 0) PushKeyAlpha();
         break;
+    case D3DTSS_TEXCOORDINDEX: ctx_.SetTextureStageState(stage, t, TexCoordIndex(stage)); break;
+    case D3DTSS_TEXTURETRANSFORMFLAGS: {  // (COUNT1: as COUNT2, see TextureMatrix)
+        const bool one = (v & 0xFF) == D3DTTFF_COUNT1;
+        ctx_.SetTextureStageState(stage, t, one ? DWORD(D3DTTFF_COUNT2) : v);
+        if (one || oneCoord_[stage]) PushTransform(16 + stage);
+        oneCoord_[stage] = one;
+        break;
+    }
     default:
         if ((t >= 1 && t <= 11) || (t >= 22 && t <= 24)) ctx_.SetTextureStageState(stage, t, v);
         break;
@@ -296,11 +313,37 @@ D3DMATRIX* Device7::Matrix(DWORD t) {
     }
 }
 
+// A stage's TEXCOORDINDEX as it is applied: with LOCALVIEWER off the reflection vector is the
+// normal (XP, 98 and Windows 11; Wine's Direct3D 9 reflects all the same).
+DWORD Device7::TexCoordIndex(DWORD stage) const {
+    const DWORD v = tss_[stage][D3DTSS_TEXCOORDINDEX];
+    return v >> 16 == 3 && rs_[D3DRENDERSTATE_LOCALVIEWER] != TRUE ? (v & 0xFFFF) | D3DTSS_TCI_CAMERASPACENORMAL : v;
+}
+
+// A stage's texture matrix as it is applied. COUNT1 gives a texture u alone, its v 0 (Windows 11's
+// driver); Direct3D 9's own leave the coordinates untransformed: two then, the second's column 0.
+D3DMATRIX Device7::TextureMatrix(DWORD stage) const {
+    D3DMATRIX m = texm_[stage];
+    if ((tss_[stage][D3DTSS_TEXTURETRANSFORMFLAGS] & 0xFF) == D3DTTFF_COUNT1) m._12 = m._22 = m._32 = m._42 = 0;
+    return m;
+}
+
 void Device7::PushTransform(DWORD t) {
+    if (t >= 16 && t <= 23) {
+        const D3DMATRIX m = TextureMatrix(t - 16);
+        ctx_.SetTransform(t, &m._11);
+        return;
+    }
     const D3DMATRIX* m = Matrix(t);
     if (!m) return;
     const DWORD t9 = t == 1 ? 256 : t >= 4 && t <= 6 ? 256 + (t - 3) : t;  // WORLD, WORLDMATRIX(1-3)
     ctx_.SetTransform(t9, &m->_11);
+}
+
+void Device7::PushMaterial() {
+    D3DMATERIAL7 m = mat_;
+    m.dvPower = ShinePower();
+    ctx_.SetMaterial(&m);
 }
 
 void Device7::PushLight(DWORD i) {
@@ -321,6 +364,10 @@ void Device7::SendLightEnables(bool all) {
     DWORD enabled = 0;
     for (const Light& l : lights_) enabled += l.set && l.enabled;
     lightsOver_ = enabled > limit;
+    // A spot light with a falloff: some drivers' own lighting (Intel's) lets its factor pass 1 between
+    // the light's axis and theta, a light brighter than the game made it.
+    spotFalloff_ = false;
+    for (const Light& l : lights_) spotFalloff_ |= l.set && l.enabled && l.l.dltType == D3DLIGHT_SPOT && l.l.dvFalloff != 0.0f && l.l.dvTheta < l.l.dvPhi;
     if (lightsOver_ && !std::exchange(lightsOverLogged_, true))
         DD2D9_LOG("Direct3D 7: %lu lights enabled, the GPU lights %lu at once: such draws are lit by dd2d9 itself", enabled,
                   limit);

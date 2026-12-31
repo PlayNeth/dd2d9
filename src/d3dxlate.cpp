@@ -209,8 +209,12 @@ bool GatherStrided(DWORD fvf, const D3DDRAWPRIMITIVESTRIDEDDATA& d, DWORD n, UIN
 // ---------------------------------------------------------------- extents
 
 void CutExtents::Cut(const ClipPoint* p, int n, DWORD planes) {
-    // How far inside each plane a point is, in D3DCLIP_* order (LEFT, RIGHT, TOP, BOTTOM, FRONT, BACK).
-    const auto inside = [](const ClipPoint& a, int plane) {
+    // How far inside each plane a point is, in D3DCLIP_* order (LEFT, RIGHT, TOP, BOTTOM, FRONT, BACK, GEN0 to 5).
+    const auto inside = [&](const ClipPoint& a, int plane) {
+        if (plane >= 6) {
+            const float* q = planes_[plane - 6];
+            return q[0] * (2 * a.x - a.w) + q[1] * (2 * a.y - a.w) + q[2] * a.z + q[3] * a.w;
+        }
         switch (plane) {
         case 0: return a.x;
         case 1: return a.w - a.x;
@@ -220,10 +224,10 @@ void CutExtents::Cut(const ClipPoint* p, int n, DWORD planes) {
         default: return a.w - a.z;
         }
     };
-    constexpr int kMost = 3 + 6;  // (a plane adds one corner at most)
+    constexpr int kMost = 3 + 12;  // (a plane adds one corner at most)
     ClipPoint poly[kMost], next[kMost];
     std::copy(p, p + n, poly);
-    for (int plane = 0; plane < 6 && n; plane++) {
+    for (int plane = 0; plane < 12 && n; plane++) {
         if (!(planes & (1u << plane))) continue;
         int m = 0;
         for (int i = 0; i < n; i++) {
@@ -238,10 +242,16 @@ void CutExtents::Cut(const ClipPoint* p, int n, DWORD planes) {
         std::copy(next, next + m, poly);
         n = m;
     }
+    // (A pixel wider where a user plane cut, as the vertices inside: 98 and Windows 11.)
+    const float wider = planes >> 6 ? 1.0f : 0.0f;
+    const auto grow = [&](float x, float y) {
+        GrowExtents(ext_, std::clamp(x, v_.x, v_.x + v_.w), std::clamp(y, v_.y, v_.y + v_.h));
+    };
     for (int i = 0; i < n; i++) {
         const float rhw = poly[i].w != 0.0f ? 1.0f / poly[i].w : 2097152.0f;
-        GrowExtents(ext_, std::clamp(v_.x + v_.w * poly[i].x * rhw, v_.x, v_.x + v_.w),
-                    std::clamp(v_.y + v_.h - v_.h * poly[i].y * rhw, v_.y, v_.y + v_.h));
+        const float x = v_.x + v_.w * poly[i].x * rhw, y = v_.y + v_.h - v_.h * poly[i].y * rhw;
+        grow(x - wider, y - wider);
+        if (wider != 0.0f) grow(x + wider, y + wider);
     }
 }
 

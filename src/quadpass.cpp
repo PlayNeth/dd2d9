@@ -46,7 +46,8 @@ void QuadPass::Texture(DWORD stage, IDirect3DBaseTexture9* t, DWORD filter) {
     SetTexture9(d_, stage, t);
     const DWORD ss[][2] = {{D3DSAMP_MINFILTER, filter},          {D3DSAMP_MAGFILTER, filter},
                            {D3DSAMP_MIPFILTER, D3DTEXF_NONE},    {D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP},
-                           {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE}};
+                           {D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP}, {D3DSAMP_SRGBTEXTURE, FALSE},
+                           {D3DSAMP_MAXMIPLEVEL, 0}};
     for (const auto& s : ss) d_->SetSamplerState(stage, D3DSAMPLERSTATETYPE(s[0]), s[1]);
 }
 

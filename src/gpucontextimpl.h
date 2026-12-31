@@ -19,6 +19,14 @@ namespace dd2d9 {
 struct DrawFacts;  // gpudraw.cpp
 struct TlFixes;
 
+// Where each texture coordinate set of a vertex format sits in the vertex (as Decl lays it out).
+struct TexSets {
+    DWORD count;
+    UINT offset[8] = {};
+    uint8_t floats[8] = {};
+    explicit TexSets(DWORD fvf);
+};
+
 struct GpuContext::Impl final : Gpu::Owner {
     Gpu& gpu;
     IDirect3DDevice9* dev = nullptr;  // valid between Begin and the end of the call
@@ -45,6 +53,10 @@ struct GpuContext::Impl final : Gpu::Owner {
     DWORD magFilter[8] = {1, 1, 1, 1, 1, 1, 1, 1};  // texfilter=linear (D3D9's default: point)
     DWORD magFilterSet[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     DWORD maxAniso[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    // Each stage's MAXMIPLEVEL as the game set it, and as D3D9 has it (a hardware device: at
+    // least the level SetLOD named, as Windows' drivers).
+    DWORD maxLevel[8] = {};
+    DWORD maxLevelSet[8] = {};
     // antialiasing: each stage's addressing as the game set it and as D3D9 has it, its
     // texture coordinate set, and whether its texture is a cut-out (see ClampCutouts).
     DWORD addr[8][2] = {{1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}, {1, 1}};
@@ -52,6 +64,8 @@ struct GpuContext::Impl final : Gpu::Owner {
     DWORD tci[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     // Texture stage states as last set through this context (gpups: the shader's key).
     DWORD tss[8][33] = {};
+    uint8_t wraps = 0;      // the coordinate sets whose WRAPn has a direction on, a bit each
+    uint8_t projected = 0;  // the stages whose TEXTURETRANSFORMFLAGS have PROJECTED, a bit each
 
     // gpups (gpups.cpp): the shaders made, by key; what D3D9 has bound and the constants sent
     // (for `dev` while g_deviceStateEpoch holds); FOGENABLE and ALPHATESTENABLE sent off for the
@@ -69,6 +83,7 @@ struct GpuContext::Impl final : Gpu::Owner {
     unsigned psSerial = 1, psSerialSeen = 0;
     uint8_t psTexSeen[8] = {};  // each stage's texture's kind (PsKey::Stage::texType's, 2 for any bound)
     bool psOurVsSeen = false, psDepthSeen = false, psOwnSeen = false;
+    DWORD psTlFvfSeen = 0;
     int psFogWSeen = -2;
     IDirect3DPixelShader9* psLast = nullptr;
     bool psLastFog = false, psLastTest = false;
@@ -76,10 +91,12 @@ struct GpuContext::Impl final : Gpu::Owner {
     // constants; `ourVs` dd2d9's vertex shader draws (texture coordinates as TCI names them,
     // t7 free for the depth where `depthT7`). Returns whether the shader does table fog (the
     // vertex shader is then to write t7).
-    bool UsePs(bool ourVs, bool depthT7, bool ownCoords = false);  // ownCoords: stage s's in t#s
+    // ownCoords: stage s's coordinates in t#s; tlFvf: transformed vertices' format (0: untransformed).
+    bool UsePs(bool ourVs, bool depthT7, bool ownCoords = false, DWORD tlFvf = 0);
     bool AlphaCompared() const;
     // UsePs's steps, in its order.
-    bool PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, PsKey* key, bool (&coordUsed)[8]) const;
+    bool PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, DWORD tlFvf, PsKey* key,
+                  bool (&coordUsed)[8]) const;
     IDirect3DPixelShader9* PsFor(const PsKey& key);
     void SendPsConsts();
     void ReleasePs();
@@ -150,6 +167,7 @@ struct GpuContext::Impl final : Gpu::Owner {
         IDirect3DVertexDeclaration9* decl = nullptr;
     } declSeen[2];  // Decl's last answers, without and with pos4 (most draws use the FVF of the one before)
     std::vector<uint8_t> scratch;
+    std::vector<uint8_t> wrapped;  // WrapCoords' vertices
     IDirect3DIndexBuffer9* dynIb = nullptr;
     UINT ibCap = 0, ibPos = 0;
 
@@ -201,6 +219,12 @@ struct GpuContext::Impl final : Gpu::Owner {
     void AskAnisoLimit();
     void SmoothFilters(DWORD i, bool hasTex);
     void StageFilters(DWORD i, const IDirect3DBaseTexture9* t);
+    // WRAP0-7 (gpuwrap.cpp): the draw as a list whose texture coordinates go the shorter way across
+    // the texture's edge. False: as it is (none on, or no primitive that does).
+    bool WrapCoords(DrawCall* c);
+    bool WrapCrosses(const DrawCall& c) const;
+    bool WrapCrosses(const DrawCall& c, const DrawSeg* segs, UINT segCount) const;
+    UINT WrappedAt(const DrawCall& c, UINT (&at)[16]) const;
     // The address modes ClampCutouts sets for these vertices (each stage's U and V).
     void CutoutAddr(DWORD fvf, const void* verts, UINT stride, UINT count, DWORD (&want)[8][2]) const;
     void ClampCutouts(DWORD fvf, const void* verts, UINT stride, UINT count);

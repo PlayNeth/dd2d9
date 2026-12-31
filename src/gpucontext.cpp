@@ -58,6 +58,11 @@ void GpuContext::SetRenderState(DWORD state, DWORD value) {
         case D3DRS_FOGVERTEXMODE: p_->psSerial++; break;
         default: break;
         }
+    if (state >= D3DRS_WRAP0 && state <= D3DRS_WRAP7) {
+        const uint8_t bit = uint8_t(1u << (state - D3DRS_WRAP0));
+        p_->wraps = uint8_t(value & (D3DWRAP_U | D3DWRAP_V) ? p_->wraps | bit : p_->wraps & ~bit);
+        return;  // (WrapCoords does it, not D3D9)
+    }
     if (state == D3DRS_CLIPPING) {  // sent per draw (Draw)
         p_->gameClipping = value;
         return;
@@ -113,6 +118,10 @@ void GpuContext::SetTextureStageState(DWORD stage, DWORD type, DWORD value) {
     if (type == D3DTSS_TEXCOORDINDEX && stage < 8) p_->tci[stage] = value;
     if (stage < 8 && type < 33 && p_->tss[stage][type] != value) {
         p_->tss[stage][type] = value;
+        if (type == D3DTSS_TEXTURETRANSFORMFLAGS) {
+            const uint8_t bit = uint8_t(1u << stage);
+            p_->projected = uint8_t(value & D3DTTFF_PROJECTED ? p_->projected | bit : p_->projected & ~bit);
+        }
         p_->psSerial++;  // (UsePs: only a change; SendKeyAlpha sends the same ones again often)
     }
     if (p_->dev) p_->dev->SetTextureStageState(stage, D3DTEXTURESTAGESTATETYPE(type), value);
@@ -125,6 +134,7 @@ void GpuContext::SetSamplerState(DWORD stage, DWORD type, DWORD value) {
         if (type == D3DSAMP_MAGFILTER) p_->magFilter[stage] = p_->magFilterSet[stage] = value;
         if (type == D3DSAMP_ADDRESSU) p_->addr[stage][0] = p_->addrSet[stage][0] = value;
         if (type == D3DSAMP_ADDRESSV) p_->addr[stage][1] = p_->addrSet[stage][1] = value;
+        if (type == D3DSAMP_MAXMIPLEVEL) p_->maxLevel[stage] = p_->maxLevelSet[stage] = value;
         if (type == D3DSAMP_MAXANISOTROPY) p_->maxAniso[stage] = p_->maxAnisoSet[stage] = value;
     }
     if (p_->dev) p_->dev->SetSamplerState(stage, D3DSAMPLERSTATETYPE(type), value);
@@ -383,9 +393,9 @@ void GpuContext::Impl::SendFills(GpuSurf* zs) {
 // The indices read one by one (the shader filters what they look up).
 void GpuContext::Impl::PointFilters(DWORD i) {
     const DWORD fs[][2] = {{D3DSAMP_MINFILTER, D3DTEXF_POINT}, {D3DSAMP_MAGFILTER, D3DTEXF_POINT},
-                           {D3DSAMP_MIPFILTER, D3DTEXF_NONE}};
-    DWORD* set[] = {&minFilterSet[i], &magFilterSet[i], &mipFilterSet[i]};
-    for (int j = 0; j < 3; j++)
+                           {D3DSAMP_MIPFILTER, D3DTEXF_NONE}, {D3DSAMP_MAXMIPLEVEL, 0}};
+    DWORD* set[] = {&minFilterSet[i], &magFilterSet[i], &mipFilterSet[i], &maxLevelSet[i]};
+    for (int j = 0; j < 4; j++)
         if (*set[j] != fs[j][1]) {
             dev->SetSamplerState(i, D3DSAMPLERSTATETYPE(fs[j][0]), fs[j][1]);
             *set[j] = fs[j][1];
@@ -452,6 +462,11 @@ void GpuContext::Impl::StageFilters(DWORD i, const IDirect3DBaseTexture9* t) {
     if (mipFilterSet[i] != mipFilter[i] && !g_config.mipmaps) {
         dev->SetSamplerState(i, D3DSAMP_MIPFILTER, mipFilter[i]);
         mipFilterSet[i] = mipFilter[i];
+    }
+    const DWORD level = t && !software ? std::max(maxLevel[i], tex[i]->lod) : maxLevel[i];
+    if (level != maxLevelSet[i]) {
+        dev->SetSamplerState(i, D3DSAMP_MAXMIPLEVEL, level);
+        maxLevelSet[i] = level;
     }
     if (g_config.anisotropy > 1 || g_config.texLinear) SmoothFilters(i, t != nullptr);
     if (!g_config.mipmaps) return;
@@ -532,29 +547,13 @@ void GpuContext::Impl::BindPalette(DWORD stage, IDirect3DTexture9* palette) {
 // texture and draws a line of it at the edge (NFS III's trees and corn). Clamped, it reads
 // the edge's own transparent texels; inside, nothing changes. Tiled ones keep the game's.
 void GpuContext::Impl::CutoutAddr(DWORD fvf, const void* verts, UINT stride, UINT count, DWORD (&out)[8][2]) const {
-    // Where each texture coordinate set sits in the vertex (as Decl lays it out).
-    const DWORD pos = fvf & 0x0E;
-    UINT off = pos == 0x04 ? 16 : 12 + (pos >= 0x06 ? (pos - 0x04) / 2 : 0) * 4;
-    if (fvf & 0x10) off += 12;
-    if (fvf & 0x20) off += 4;
-    if (fvf & 0x40) off += 4;
-    if (fvf & 0x80) off += 4;
-    const DWORD sets = std::min<DWORD>((fvf >> 8) & 0xF, 8);
-    UINT setOff[8] = {};
-    bool set2d[8] = {};
-    static const UINT kSize[] = {8, 12, 16, 4};
-    for (DWORD i = 0; i < sets; i++) {
-        const DWORD f = (fvf >> (16 + 2 * i)) & 3;
-        setOff[i] = off;
-        set2d[i] = f == 0;
-        off += kSize[f];
-    }
+    const TexSets sets(fvf);
     for (DWORD i = 0; i < 8; i++) {
         DWORD want[2] = {addr[i][0], addr[i][1]};
         const DWORD set = tci[i];  // generated coordinates (high bits) and missing sets: the game's
-        if (cutoutStage[i] && set < sets && set2d[set] && setOff[set] + 8 <= stride && verts && count) {
+        if (cutoutStage[i] && set < sets.count && sets.floats[set] == 2 && sets.offset[set] + 8 <= stride && verts && count) {
             float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-            const auto* base = static_cast<const uint8_t*>(verts) + setOff[set];
+            const auto* base = static_cast<const uint8_t*>(verts) + sets.offset[set];
             for (UINT v = 0; v < count; v++) {
                 const float* uv = reinterpret_cast<const float*>(base + size_t(v) * stride);
                 for (int a = 0; a < 2; a++) {

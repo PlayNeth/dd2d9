@@ -5,7 +5,7 @@
 // references, and releasing the root destroys the structure. A member the game
 // still references stays usable on its own until released.
 // Direct3D 1 execute buffers: Pick (the triangle under a point, its offset and depth) and
-// D3DOP_SPAN (drawn on XP's driver path).
+// D3DOP_SPAN (which draws nothing).
 int RunExecute() {
     IDirectDraw* dd = nullptr;
     if (FAILED(DirectDrawCreate(nullptr, &dd, nullptr))) return 1;
@@ -175,8 +175,7 @@ int RunExecute() {
               hel.dwFlags, hel.dwMaxVertexCount);
     }
 
-    // The span is drawn on XP's driver path: executed unclipped, or (as here) clipped after a
-    // PROCESSVERTICES COPY. (Clipped otherwise it's skipped.)
+    // A span draws nothing, clipped after a PROCESSVERTICES COPY (XP's RGB device, 98's Voodoo3) or not.
     auto pixel = [&](int x, int y) {
         DDSURFACEDESC l = {};
         l.dwSize = sizeof(l);
@@ -199,8 +198,8 @@ int RunExecute() {
     dev->Execute(eb, vp, D3DEXECUTE_UNCLIPPED);
     dev->EndScene();
     const DWORD unclippedSpan = pixel(60, 60);
-    CHECK(tri == 0xFFFFFF && clippedSpan == 0x00FF00 && unclippedSpan == 0x00FF00,
-          "D3DOP_SPAN after a COPY: clipped 0x%06lx, unclipped 0x%06lx (both drawn), triangle 0x%06lx", clippedSpan,
+    CHECK(tri == 0xFFFFFF && clippedSpan == 0 && unclippedSpan == 0,
+          "D3DOP_SPAN after a COPY: clipped 0x%06lx, unclipped 0x%06lx (nothing), triangle 0x%06lx", clippedSpan,
           unclippedSpan, tri);
 
     // The extents of a clipped execute grow by the part of a triangle that is drawn, where

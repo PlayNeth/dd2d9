@@ -205,7 +205,9 @@ static HRESULT CheckPixelFormat(const DDSURFACEDESC2& in, DWORD C, bool primary,
     Format f;
     if (!z && !Format::FromDDPF(pf, &f)) {
         DD2D9_LOG("CreateSurface: unsupported pixel format (flags 0x%lx, %lu bpp)", pf.dwFlags, pf.dwRGBBitCount);
-        return DDERR_INVALIDPIXELFORMAT;
+        // (A texture of an unknown FOURCC asked for in video memory: as of the video formats below.)
+        const bool texture = (pf.dwFlags & DDPF_FOURCC) && (C & DDSCAPS_TEXTURE) && (in.ddsCaps.dwCaps & DDSCAPS_VIDEOMEMORY);
+        return texture ? DDERR_UNSUPPORTEDFORMAT : DDERR_INVALIDPIXELFORMAT;
     }
     // Formats that aren't colours (luminance, alpha-only, bump maps) are textures' alone:
     // ddraw.dll makes no other surface of them (XP SP3 and Windows 98: every luminance
@@ -294,6 +296,7 @@ static HRESULT CheckSurfaceDesc(DDSURFACEDESC2& in, int ddVersion, DWORD display
     }
     if ((C & DDSCAPS_FLIP) && (!complex || !(F & DDSD_BACKBUFFERCOUNT) || !in.dwBackBufferCount))
         return DDERR_INVALIDCAPS;
+    if (C2 & 0x08000000) return DDERR_INVALIDPARAMS;  // (unnamed; measured)
     if (C2 & 2) return DDERR_INVALIDCAPS;  // DX7's DDSCAPS2_RESERVED4 (kernel-mode video ports only)
     if (HRESULT hr = CheckCaps(C, C2, C3, C4, ddVersion); FAILED(hr)) return hr;
     if ((C & DDSCAPS_ALPHA) || (F & DDSD_ALPHABITDEPTH)) return DDERR_INVALIDPARAMS;
@@ -326,8 +329,6 @@ static HRESULT CheckSurfaceDesc(DDSURFACEDESC2& in, int ddVersion, DWORD display
                 return DDERR_INVALIDPIXELFORMAT;
         }
     }
-    // What this implementation doesn't have.
-    if (C & DDSCAPS_VIDEOPORT) return DDERR_INVALIDPARAMS;
     return DD_OK;
 }
 
@@ -408,6 +409,7 @@ HRESULT SurfaceMaker::SizeAndFormat(DWORD displayW, DWORD displayH, DWORD displa
 
 // The formats only the emulation layer has, or lacks: system memory for the first.
 HRESULT SurfaceMaker::MemoryForFormat() {
+    if (caps & kCapsExecuteBuffer) caps = (caps & ~DWORD(DDSCAPS_VIDEOMEMORY)) | DDSCAPS_SYSTEMMEMORY;  // (measured)
     // A Z buffer with stencil: in video memory any 16-bit layout, as the Voodoo3's driver takes
     // them on XP (15+1, depth and stencil sharing bits, the stencil outside the word; VMware's
     // refused 15+1), and in 32 bits 24 with 8 of stencil apart (as Direct3D enumerates it:
@@ -439,6 +441,7 @@ void SurfaceMaker::BaseDesc() {
     base.dwWidth = DWORD(w);
     base.dwHeight = DWORD(h);
     base.ddsCaps.dwCaps = caps;
+    base.ddsCaps.dwCaps2 &= ~DWORD(DDSCAPS2_MIPMAPSUBLEVEL);  // ddraw.dll's to give, not the game's
     fmt.ToDDPF(&base.ddpfPixelFormat);
 
     // Mip levels: as many as asked for (CheckSurfaceDesc saw they fit), or (without

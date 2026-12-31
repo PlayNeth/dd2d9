@@ -44,8 +44,9 @@ void GpuContext::Impl::ReleasePs() {
 
 // The key's stages from the texture stage states, and the coordinates' registers they read;
 // false where a stage needs the fixed pipeline.
-bool GpuContext::Impl::PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, PsKey* key,
+bool GpuContext::Impl::PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownCoords, DWORD tlFvf, PsKey* key,
                                 bool (&coordUsed)[8]) const {
+    static const uint8_t kLast[4] = {0, 2, 3, 0};  // (D3DFVF_TEXCOORDSIZEn: 2, 3, 4, 1)
     DWORD s = 0;
     for (; s < 8 && tss[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
         PsKey::Stage& st = key->st[s];
@@ -60,7 +61,8 @@ bool GpuContext::Impl::PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownC
         if (cop > D3DTOP_DOTPRODUCT3 || aop > D3DTOP_DOTPRODUCT3) break;  // (Direct3D 8's own: the fixed pipeline)
         st.colorOp = uint8_t(cop), st.colorArg1 = uint8_t(ca1), st.colorArg2 = uint8_t(ca2);
         st.alphaOp = uint8_t(aop), st.alphaArg1 = uint8_t(aa1), st.alphaArg2 = uint8_t(aa2);
-        if (hasTex && st.UsesTexture()) {
+        const bool premodulated = s && key->st[s - 1].colorOp == D3DTOP_PREMODULATE;  // (the stage before reads it)
+        if (hasTex && (st.UsesTexture() || premodulated)) {
             st.texType = kinds[s];  // (Direct3D 7 has no volume textures)
             // The coordinates: dd2d9's vertex shaders as TEXCOORDINDEX names them (a
             // variant of lit.vsa: each stage its own); the fixed pipeline's into the stage's own t#.
@@ -70,9 +72,14 @@ bool GpuContext::Impl::PsStages(const uint8_t (&kinds)[8], bool ourVs, bool ownC
                 const bool linear = smooth(minFilter[s]) || smooth(magFilter[s]) || (g_config.texLinear && !cutoutStage[s]);
                 st.pal = linear ? 2 : 1;
             }
-            const DWORD tt = t[D3DTSS_TEXTURETRANSFORMFLAGS];
-            const DWORD count = tt & 0xFF;
-            if ((tt & D3DTTFF_PROJECTED) && count >= 2 && count <= 4) st.projected = uint8_t(count - 1);
+            // PROJECTED: by the coordinate the count names; transformed vertices' by the last of
+            // three or four of their own, whatever the count (Windows 11's driver).
+            const DWORD tt = t[D3DTSS_TEXTURETRANSFORMFLAGS], count = tt & 0xFF;
+            if (tt & D3DTTFF_PROJECTED) {
+                const DWORD set = t[D3DTSS_TEXCOORDINDEX] & 7;
+                if (tlFvf) st.projected = set < ((tlFvf >> 8) & 0xF) ? kLast[(tlFvf >> (16 + 2 * set)) & 3] : uint8_t(0);
+                else if (count >= 2 && count <= 4) st.projected = uint8_t(count - 1);
+            }
             coordUsed[st.coord] = true;
         }
     }
@@ -137,7 +144,8 @@ void GpuContext::Impl::SendPsConsts() {
     }
 }
 
-bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
+bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords, DWORD tlFvf) {
+    if (!projected) tlFvf = 0;  // (read for PROJECTED alone)
     if (psEpoch != g_deviceStateEpoch) {
         psEpoch = g_deviceStateEpoch;
         psBound = reinterpret_cast<IDirect3DPixelShader9*>(~uintptr_t(0));  // (unknown)
@@ -155,13 +163,13 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
     // (most draws; d3d7-states' 3000 a frame change only textures and blend states).
     // (An 8-bit texture's filter and size: sampler states and the texture, not in psSerial.)
     const bool same = !anyPal && psSerialSeen == psSerial && psOurVsSeen == ourVs && psDepthSeen == depthT7 &&
-                      psOwnSeen == ownCoords && psFogWSeen == fogWSet &&
+                      psOwnSeen == ownCoords && psTlFvfSeen == tlFvf && psFogWSeen == fogWSet &&
                       !memcmp(psTexSeen, kinds, sizeof kinds) && psBound == psLast && fogOffSent == psLastFog &&
                       testOffSent == psLastTest;
     if (same) return psLastFog;
     const bool constsStale = psSerialSeen != psSerial || anyPal;
     psSerialSeen = psSerial;
-    psOurVsSeen = ourVs, psDepthSeen = depthT7, psOwnSeen = ownCoords, psFogWSeen = fogWSet;
+    psOurVsSeen = ourVs, psDepthSeen = depthT7, psOwnSeen = ownCoords, psTlFvfSeen = tlFvf, psFogWSeen = fogWSet;
     memcpy(psTexSeen, kinds, sizeof kinds);
     IDirect3DPixelShader9* ps = nullptr;
     bool fogHere = false, testHere = false;
@@ -174,7 +182,7 @@ bool GpuContext::Impl::UsePs(bool ourVs, bool depthT7, bool ownCoords) {
         PsKey key;
         memset(&key, 0, sizeof key);
         bool coordUsed[8] = {};
-        if (PsStages(kinds, ourVs, ownCoords, &key, coordUsed)) {
+        if (PsStages(kinds, ourVs, ownCoords, tlFvf, &key, coordUsed)) {
             key.specular = rsMirror[D3DRS_SPECULARENABLE] == TRUE;
             const int depth = TableFogDepth();
             if (depth == 1 && fogWSet < 0 && !ProjSaysW(&proj._11)) NoteFogPastZ();  // (Direct3D 7's own projection)

@@ -555,16 +555,6 @@ HRESULT Device::ExecTextureLoad(const uint8_t* rec, DWORD count) {
     return D3D_OK;
 }
 
-void Device::ExecSpans(ExecWalk& w, const uint8_t* rec, DWORD count, size_t recSize) {
-    std::vector<WORD>& idx = execIdx;  // (kept from Execute to Execute)
-    for (DWORD i = 0; i < count; i++) {
-        const D3DSPAN& sp = *reinterpret_cast<const D3DSPAN*>(rec + i * recSize);
-        idx.resize(sp.wCount);
-        for (WORD k = 0; k < sp.wCount; k++) idx[k] = WORD(sp.wFirst + k);
-        if (sp.wCount) ExecDraw(w, D3DPT_POINTLIST, idx.data(), sp.wCount);
-    }
-}
-
 void Device::ExecSetStatus(const uint8_t* rec) {
     const D3DSTATUS& s = *reinterpret_cast<const D3DSTATUS*>(rec);
     if (s.dwFlags & D3DSETSTATUS_STATUS) status = s.dwStatus;
@@ -675,13 +665,8 @@ HRESULT Device::ExecInstructions(ExecWalk& w) {
             recSize = sizeof(D3DBRANCH);
             break;
         }
-        case D3DOP_SPAN:
-            // Drawn only on XP's driver path (unclipped execution, or after a PROCESSVERTICES
-            // COPY), skipped when clipped (C §6). Each record (bSize bytes, a D3DSPAN first):
-            // wCount TL vertices from wFirst, one pixel each, drawn here as points.
+        case D3DOP_SPAN:  // bSize bytes a record; draws nothing (XP's and 98's devices, Windows 11's)
             recSize = ins->bSize;
-            if (recSize < sizeof(D3DSPAN) || !fits(recSize) || (w.flags == D3DEXECUTE_CLIPPED && !w.copied)) break;
-            ExecSpans(w, rec, count, recSize);
             break;
         case D3DOP_SETSTATUS:
             recSize = sizeof(D3DSTATUS);

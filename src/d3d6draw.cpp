@@ -125,6 +125,19 @@ int ClipPoly(PVert (&poly)[kMaxPoly], int n, WORD mask, DWORD ntex, bool volume)
     return n;
 }
 
+// A triangle cut by the planes `mask` names, in poly; its corners. Its texture coordinates go the
+// shorter way from the first corner's where WRAP0-7 (`wrap`) say so: before the cut, which halves
+// the way. (Out of line: EmitPVerts' loop is slower with it in.)
+[[gnu::noinline]] static int CutTriangle(PVert (&poly)[kMaxPoly], const PVert& a, const PVert& b, const PVert& c, WORD mask, const DWORD* wrap,
+                                         DWORD ntex) {
+    poly[0] = a, poly[1] = b, poly[2] = c;
+    for (DWORD s = 0; s < std::min<DWORD>(ntex, 8); s++)
+        for (int uv = 0; uv < 2; uv++)
+            if (wrap[s] & (1u << uv))
+                for (int k = 1; k < 3; k++) poly[k].tex[s][uv] = NearFirst(poly[k].tex[s][uv], a.tex[s][uv]);
+    return ClipPoly(poly, 3, mask, ntex);
+}
+
 namespace {
 
 // Output vertices: XYZRHW, diffuse, specular, ntex pairs of texture coordinates.
@@ -313,8 +326,7 @@ bool EmitPVerts(Device* d, D3DPRIMITIVETYPE t, const PVert* v, DWORD n, const WO
                     addProjected(c);
                     continue;
                 }
-                poly[0] = a, poly[1] = b, poly[2] = c;
-                const int pn = ClipPoly(poly, 3, ca | cb | cc, ntex);
+                const int pn = CutTriangle(poly, a, b, c, ca | cb | cc, &d->rs[128], ntex);
                 for (int j = 1; j + 1 < pn; j++) {
                     addProjected(poly[0]);
                     addProjected(poly[j]);

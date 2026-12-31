@@ -70,8 +70,10 @@ void Device7::TrackClipStatus(const GpuContext::DrawCall& c) {
     } else {
         if (!clip) return;
         orCodes = ClipCodes(c.fvf, v, c.stride, n, extents, &andCodes);
+        float planes[6][4];
+        const bool cut = extents && (orCodes >> 6) && CodedPlanes(rs_[D3DRENDERSTATE_CLIPPLANEENABLE] & 0x3F, planes);
         if (extents && orCodes)
-            CutExtents(View(), ext_).Primitives(
+            CutExtents(View(), ext_, cut ? planes : nullptr).Primitives(
                 type, c.indices, c.indices ? c.indexCount : n, n, [&](DWORD i) { return clipCodes_[i]; },
                 [&](DWORD i) { return clipPoints_[i]; });
     }
@@ -85,14 +87,19 @@ bool Device7::GuardBand() const {
     return caps_.dvGuardBandLeft != 0 || caps_.dvGuardBandTop != 0 || caps_.dvGuardBandRight != 0 || caps_.dvGuardBandBottom != 0;
 }
 
+bool Device7::InGuardBand(float x, float y) const {
+    return x >= caps_.dvGuardBandLeft && x <= caps_.dvGuardBandRight && y >= caps_.dvGuardBandTop && y <= caps_.dvGuardBandBottom;
+}
+
 // The user clip planes in `on` (CLIPPLANEENABLE's bits) a world-space point (homogeneous: a
-// world matrix may have a w column) is behind: D3DCLIP_GEN0-5. A plane (a, b, c, d) clips
-// where a x + b y + c z + d w < 0.
+// world matrix may have a w column) is behind: D3DCLIP_GEN0-5, the first one on GEN0, whichever
+// plane it is (XP, 98 and Windows 11). A plane (a, b, c, d) clips where a x + b y + c z + d w < 0.
 DWORD Device7::PlaneCodes(const float* wp, DWORD on) const {
-    DWORD code = 0;
-    for (DWORD k = 0; k < 6; k++)
-        if ((on & (1u << k)) && planes_[k][0] * wp[0] + planes_[k][1] * wp[1] + planes_[k][2] * wp[2] + planes_[k][3] * wp[3] < 0)
-            code |= D3DCLIP_GEN0 << k;
+    DWORD code = 0, bit = D3DCLIP_GEN0;
+    for (; on; on &= on - 1, bit <<= 1) {
+        const float* p = planes_[__builtin_ctz(on)];
+        if (p[0] * wp[0] + p[1] * wp[1] + p[2] * wp[2] + p[3] * wp[3] < 0) code |= bit;
+    }
     return code;
 }
 
@@ -274,7 +281,7 @@ static float VertexFog(const DWORD* rs, Vec3 P) {
 
 // Direct3D 7's lighting of a vertex on the CPU, as XP's front end does it for a HAL or software
 // device (V §8.5, §9): for ProcessVertices, and for the draws of a device with more lights
-// enabled than the GPU lights at once (Device7::LightOnCpu).
+// enabled than the GPU lights at once, or a spot light with a falloff (Device7::LightOnCpu).
 struct Lighter {
     struct L {
         const D3DLIGHT7* l;
@@ -288,7 +295,7 @@ struct Lighter {
     float power = 0.0f;
 
     // The enabled lights in camera space, the material and the states. draw: for a draw
-    // (specular only with SPECULARENABLE, the material's power as it is); else ProcessVertices
+    // (specular only with SPECULARENABLE, ShinePower's power); else ProcessVertices
     // (specular always, a power of 0 the last one above 0). May throw std::bad_alloc.
     void Setup(const Device7* d, bool forDraw) {
         dev = d;
@@ -306,10 +313,10 @@ struct Lighter {
         // Windows: z scaled by 0.375 gives full specular where a unit normal gives 57%).
         normalize = d->rs_[D3DRENDERSTATE_NORMALIZENORMALS] == TRUE;
         local = d->rs_[D3DRENDERSTATE_LOCALVIEWER] == TRUE;
-        // Power 0: ProcessVertices keeps the last power above 0 (Wine's test_specular_lighting on
-        // Windows); drawing takes 0 as it is (anything to the power 0: 1).
-        power = draw || d->mat_.dvPower > 0 ? d->mat_.dvPower : d->pvPower_;
-        specular = draw ? d->rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE : power > 0;
+        // Power 0: ProcessVertices keeps the last power above 0, on every device (Wine's
+        // test_specular_lighting on Windows); drawing, ShinePower's.
+        power = draw ? d->ShinePower() : d->mat_.dvPower > 0 ? d->mat_.dvPower : d->pvPower_;
+        specular = draw ? d->rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE && d->Shines() : power > 0;
     }
 
     // The lit colours of a vertex at P (camera space) with normal n (the model's; null: none),
@@ -364,7 +371,10 @@ struct Lighter {
                     const float rho = -Dot(Ld, l.dir);
                     const float ct = l.cosTheta, cp = l.cosPhi;
                     if (rho <= cp) continue;
-                    if (rho < ct && ct > cp) att *= powf((rho - cp) / (ct - cp), l.l->dvFalloff);
+                    if (rho < ct && ct > cp) {
+                        const float k = (rho - cp) / (ct - cp);
+                        att *= l.l->dvFalloff == 1.0f ? k : powf(k, l.l->dvFalloff);
+                    }
                 }
             }
             const Color la = FromCv(l.l->dcvAmbient), ld = FromCv(l.l->dcvDiffuse), ls = FromCv(l.l->dcvSpecular);
@@ -394,9 +404,8 @@ struct Lighter {
     }
 };
 
-// The vertices of a draw lit here (Lighter), for a device with more lights enabled than the
-// GPU lights at once: copied into lit_ with the lit diffuse and specular colours in place of
-// (or added to) their own, the rest as it is. D3D9 then draws them with its lighting off: it
+// The vertices of a draw lit here (Lighter; when: DrawCommon): copied into lit_ with the lit
+// diffuse and specular colours in place of (or added to) their own, the rest as it is. D3D9 then draws them with its lighting off: it
 // takes the colours from the vertices, transforms, fogs and textures as before. Only the
 // vertices the indices reach are lit (a vertex buffer's draw often names the whole buffer for
 // a few triangles): the count becomes the highest one's index + 1, the ones below the lowest
@@ -486,7 +495,7 @@ bool Device7::LitOnGpu(const GpuContext::DrawCall& c) {
     bool made = false, transformed = false;
     const DWORD sets = std::min<DWORD>((fvf >> 8) & 0xF, 8);
     for (DWORD s = 0; s < 8 && tss_[s][D3DTSS_COLOROP] != D3DTOP_DISABLE; s++) {
-        const DWORD tci = tss_[s][D3DTSS_TEXCOORDINDEX], set = tci & 7, gen = tci >> 16;
+        const DWORD tci = TexCoordIndex(s), set = tci & 7, gen = tci >> 16;
         if (tci != s && !g_config.gpuPs) return false;
         key.stages = uint8_t(s + 1);
         if (gen > 3) return false;  // (past D3DTSS_TCI_CAMERASPACEREFLECTIONVECTOR)
@@ -494,7 +503,8 @@ bool Device7::LitOnGpu(const GpuContext::DrawCall& c) {
         static const uint8_t kSize[4] = {2, 3, 4, 1};  // (D3DFVF_TEXCOORDSIZEn)
         key.size[s] = !gen && set < sets ? kSize[(fvf >> (16 + 2 * set)) & 3] : 4;
         key.transform[s] = (tss_[s][D3DTSS_TEXTURETRANSFORMFLAGS] & 0xFF) != D3DTTFF_DISABLE;
-        memcpy(texture[s * 4], &texm_[s]._11, sizeof(D3DMATRIX));
+        const D3DMATRIX tm = TextureMatrix(s);
+        memcpy(texture[s * 4], &tm._11, sizeof(D3DMATRIX));
         transformed |= key.transform[s] != 0;
         made |= gen || key.transform[s];
     }
@@ -538,7 +548,7 @@ bool Device7::LitOnGpu(const GpuContext::DrawCall& c) {
     for (int r = 0; r < 4; r++) set(4 + r, Wv[r][0], Wv[r][1], Wv[r][2], Wv[r][3]);
     for (int r = 0; r < 3; r++) set(8 + r, Nm[r][0], Nm[r][1], Nm[r][2], 0);
     const D3DMATERIAL7& m = mat_;
-    set(11, m.dvPower, 0, 0, 0);
+    set(11, ShinePower(), 0, 0, 0);
     // Each material colour's source (Lighter::Light's `source`): the vertex's diffuse or
     // specular where COLORVERTEX asks for one it has, else the material's.
     const bool colorVertex = rs_[D3DRENDERSTATE_COLORVERTEX] == TRUE;
@@ -568,7 +578,7 @@ bool Device7::LitOnGpu(const GpuContext::DrawCall& c) {
     set(22, st, en, dens, en != st ? 1.0f / (en - st) : 1e30f);  // (start = end: a step, lit.vsa)
     const bool fog = rs_[28] == TRUE && rs_[35] == D3DFOG_NONE && mode != D3DFOG_NONE && mode != 0xFFFFFFFF;
     BOOL* b = lp.b;
-    b[0] = rs_[D3DRENDERSTATE_LIGHTING] == TRUE, b[1] = rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE, b[2] = FALSE;
+    b[0] = rs_[D3DRENDERSTATE_LIGHTING] == TRUE, b[1] = rs_[D3DRENDERSTATE_SPECULARENABLE] == TRUE && Shines(), b[2] = FALSE;
     b[3] = key.normalize, b[4] = rs_[D3DRENDERSTATE_LOCALVIEWER] == TRUE;
     b[5] = fog, b[6] = mode == D3DFOG_LINEAR, b[7] = mode == D3DFOG_EXP, b[8] = mode == D3DFOG_EXP2;
     b[9] = rs_[D3DRENDERSTATE_RANGEFOGENABLE] == TRUE, b[10] = in.diffuse >= 0, b[11] = in.specular >= 0;
@@ -644,6 +654,7 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
         nms[k] = NormalMatrix(m);
     }
     const D3DVIEWPORT7& vp = dev->vp_;
+    const ViewRect view = dev->View();
     const bool clip = (op & D3DVOP_CLIP) != 0, light = (op & D3DVOP_LIGHT) != 0;
     const bool extents = (op & D3DVOP_EXTENTS) != 0, noCopy = (flags & D3DPV_DONOTCOPYDATA) != 0;
     Lighter lighter;
@@ -708,25 +719,29 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
             if (planesOn) code |= dev->PlaneCodes(wp, planesOn);
             orCodes |= code;
             andCodes &= code;
-            // kInClipSpace (no D3DCLIP_ flag): the vertex is stored in clip space (below).
-            if (!dstVb->clip_.empty()) dstVb->clip_[dstIndex + i] = WORD(code | (code ? kInClipSpace : 0));
         }
+        const float rhw = cw != 0 ? 1.0f / cw : 0.0f;
+        const float sx = cx * rhw * (vp.dwWidth * 0.5f) + vp.dwX + vp.dwWidth * 0.5f;
+        const float sy = -cy * rhw * (vp.dwHeight * 0.5f) + vp.dwY + vp.dwHeight * 0.5f;
+        // Past the viewport's sides alone and within the guard band: projected like the ones inside
+        // (XP, 98 and Windows 11), where it has a place on the screen.
+        const bool clipSpace = code && ((code & ~DWORD(kSides)) || !(cw > 0) || !dev->InGuardBand(sx, sy));
+        // kInClipSpace (no D3DCLIP_ flag): the vertex is stored in clip space.
+        if (clip && !dstVb->clip_.empty()) dstVb->clip_[dstIndex + i] = WORD(code | (clipSpace ? kInClipSpace : 0));
         float* po = reinterpret_cast<float*>(o);
-        if (code) {  // outside: clip space (V §8.5)
+        if (clipSpace) {  // outside: clip space (V §8.5)
             po[0] = fx;
             po[1] = fy;
             po[2] = cz;
             if (dstRhw) po[3] = cw;
         } else {
-            const float rhw = cw != 0 ? 1.0f / cw : 0.0f;
-            const float sx = cx * rhw * (vp.dwWidth * 0.5f) + vp.dwX + vp.dwWidth * 0.5f;
-            const float sy = -cy * rhw * (vp.dwHeight * 0.5f) + vp.dwY + vp.dwHeight * 0.5f;
             po[0] = sx;
             po[1] = sy;
             po[2] = cz * rhw * (vp.dvMaxZ - vp.dvMinZ) + vp.dvMinZ;
             // Without an rhw slot XP writes it anyway, into the next vertex (Wine's test).
             if (dstRhw || o + 16 <= dstVb->mem_.data() + dstVb->mem_.size()) po[3] = rhw;
-            if (extents) GrowExtents(dev->ext_, sx, sy), grew = true;
+            if (extents)  // (a vertex past a side: to its edge)
+                GrowExtents(dev->ext_, std::clamp(sx, view.x, view.x + view.w), std::clamp(sy, view.y, view.y + view.h)), grew = true;
         }
         // Colours.
         const DWORD srcDiffuse = in.diffuse >= 0 ? *reinterpret_cast<const DWORD*>(v + in.diffuse) : 0xFFFFFFFF;
@@ -739,8 +754,13 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
             Color s;
             lighter.Light(P, n, nms, weights, blend, in.diffuse >= 0 ? &srcDiffuse : nullptr,
                           in.specular >= 0 ? &srcSpecular : nullptr, &diffuse, &s);
-            if (fog) s.a = VertexFog(dev->rs_, P);  // the specular alpha: the material's, or the fog factor
-            specular = ToArgb(s);
+            // The highlight, its alpha the material's; without one the vertex's own specular (XP, 98
+            // and Windows 11). Fogged: the factor in the alpha of either.
+            if (lighter.specular) specular = ToArgb(s);
+            if (fog) {
+                s.a = VertexFog(dev->rs_, P);
+                specular = (specular & 0x00FFFFFF) | (ToArgb(s) & 0xFF000000);
+            }
         }
         // Vertex fog without lighting too (V §8.5 step 8): the factor in specular alpha.
         const bool fogged = !light && fog && out.specular >= 0;
@@ -758,6 +778,7 @@ static HRESULT Process(VertexBuffer7* dstVb, DWORD op, DWORD dstIndex, DWORD cou
     if (clip) {
         if (count) dev->clipStatus_ = MergeClipStatus(dev->clipStatus_, orCodes, andCodes);
         dstVb->hasClipCodes_ = true;
+        dstVb->clipPlanes_ = planesOn;
     } else if (dstVb->clip_.size() >= size_t(dstIndex) + count) {
         // Written in screen space now: not clipped (V §8.5 step 8), whatever an earlier
         // clipping ProcessVertices left there.

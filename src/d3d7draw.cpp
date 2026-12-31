@@ -182,13 +182,19 @@ HRESULT Device7::DrawCommon(GpuContext::DrawCall c, bool fromVB) try {
             blendSent_ = want;
         }
     }
-    // More lights than the GPU lights at once: lit here, D3D9's lighting off for the draw.
-    const bool cpuLit = lightsOver_ && rs_[D3DRENDERSTATE_LIGHTING] == TRUE && !rhw;
+    // More lights than the GPU lights at once, or a spot light's falloff: lit here, D3D9's
+    // lighting off for the draw. The falloff's on the CPU: D3D9 places its vertices then, as in
+    // the unlit passes a game may draw over them (ZFUNC EQUAL).
+    const bool lit = rs_[D3DRENDERSTATE_LIGHTING] == TRUE && !rhw, cpuLit = lit && (lightsOver_ || spotFalloff_);
+    if (const DWORD specular = lit && !Shines() ? DWORD(FALSE) : rs_[D3DRENDERSTATE_SPECULARENABLE]; specular != specularSent_) {
+        ctx_.SetRenderState(29, specular);
+        specularSent_ = specular;
+    }
     // gpups with table fog: the lighting shader too, whatever the lights, so the pixel
     // shader has each pixel's depth (gpups.cpp) and the fog is the same on every D3D9.
     const bool psFog = g_config.gpuPs && !rhw && rs_[D3DRENDERSTATE_FOGENABLE] == TRUE && rs_[35] != D3DFOG_NONE;
     c.zEnabled = rs_[7] != D3DZB_FALSE;
-    if ((cpuLit && g_config.gpuLights) || (psFog && !cpuLit)) {
+    if (lit && lightsOver_ ? g_config.gpuLights : psFog) {
         SendFog(fvf);  // (table fog's start and end, which D3D9 takes from its states with the shader too)
         if (LitOnGpu(c)) return D3D_OK;
     }
@@ -278,8 +284,8 @@ void Device7::HoldVB(VertexBuffer7* vb) {
 }
 
 // A transformed vertex buffer that ProcessVertices(D3DVOP_CLIP) left with clip codes: its
-// vertices outside the frustum or behind a user clip plane are in clip space (x and y as
-// (c + w) / 2, z, w), the others on the screen (V §8.5). XP's draw clips them by the codes (V §4
+// vertices past the near or far plane, the guard band or a user clip plane are in clip space (x
+// and y as (c + w) / 2, z, w), the others on the screen (V §8.5). XP's draw clips them by the codes (V §4
 // step 3a). Here: each primitive with a vertex in clip space, in clip space, clipped against the
 // near plane (z >= 0: whatever is behind the camera) and the user clip planes its vertices'
 // codes name (`planes`: in Direct3D's clip space, those in `planesOk` usable), then projected
@@ -496,6 +502,17 @@ DWORD Device7::ClipSpacePlanes(float (*out)[4]) const {
     return on;
 }
 
+// The same by the clip codes' numbers (PlaneCodes), `coded` having been on when they were made: the
+// bits of those still on in out[].
+DWORD Device7::CodedPlanes(DWORD coded, float (*out)[4]) const {
+    float all[6][4];
+    const DWORD on = ClipSpacePlanes(all);
+    DWORD bits = 0;
+    for (DWORD n = 0; coded; coded &= coded - 1, n++)
+        if (const int plane = __builtin_ctz(coded); on & (1u << plane)) memcpy(out[n], all[plane], sizeof all[0]), bits |= 1u << n;
+    return bits;
+}
+
 HRESULT Device7::DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWORD n, const WORD* idx, DWORD ni) {
     const IndexMemoScope memo;  // (SafeIndices's range below: gone with this call however it ends)
     // Not past the buffer's end (XP reads beyond it).
@@ -509,7 +526,7 @@ HRESULT Device7::DrawVB(D3DPRIMITIVETYPE t, VertexBuffer7* vb, DWORD start, DWOR
         // (ExpandClipped reads the vertices the indices name.)
         if (idx && !(idx = SafeIndices(idx, ni, n))) return DDERR_OUTOFMEMORY;
         float planes[6][4];
-        const DWORD planesOk = ClipSpacePlanes(planes);
+        const DWORD planesOk = CodedPlanes(vb->clipPlanes_, planes);
         D3DPRIMITIVETYPE ot;
         const int r = ExpandClipped(t, vb->fvf_ & ~DWORD(0xF001), mem, vb->stride_, vb->clip_.data() + start, n, idx, ni,
                                     vp_, planes, planesOk, &clipped_, &ot);

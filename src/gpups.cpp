@@ -182,8 +182,8 @@ class Builder {
             if (!st.texType) continue;
             Src coord = T(st.coord);
             if (st.projected) {  // divided by the coordinate the count names (texldp: w only)
-                const DWORD c = st.projected - 1;  // 1..3: y, z, w
-                e_.A(kRcp, kTmp, kMaskX, {T(st.coord, c == 1 ? kYyyy : c == 2 ? kZzzz : kWwww)});
+                const DWORD by = st.projected == 1 ? kYyyy : st.projected == 2 ? kZzzz : kWwww;
+                e_.A(kRcp, kTmp, kMaskX, {T(st.coord, by)});
                 e_.A(kMul, kBump, kMaskAll, {T(st.coord), R(kTmp, kXxxx)});
                 coord = R(kBump);
             }
@@ -350,7 +350,13 @@ class Builder {
             e_.A(kMul, kRes, kMaskAll, {R(kRes), C(kC4, kXxxx)});
             break;
         }
-        default: e_.A(kMov, kRes, m, {x()}); break;  // SELECTARG1, PREMODULATE (as Wine)
+        case D3DTOP_PREMODULATE:  // the first argument, times the next stage's texture (Windows 11's driver)
+            if (!alpha && s + 1 < k_.stages && k_.st[s + 1].texType) {
+                e_.A(kMul, kRes, m, {x(), R(kTexel0 + s + 1)});
+                break;
+            }
+            [[fallthrough]];
+        default: e_.A(kMov, kRes, m, {x()}); break;  // SELECTARG1
         }
     }
 

@@ -150,8 +150,9 @@ void GpuContext::Impl::GamePlanes() {
     planesSent = 0;
 }
 
-bool GpuContext::DrawLit(const LitParams& lp, const DrawCall& call) {
+bool GpuContext::DrawLit(const LitParams& lp, const DrawCall& c0) {
     Impl& p = *p_;
+    DrawCall call = c0;
     if (!p.dev || !call.primCount || !call.verts || !call.vertexCount) return true;
     LitKey* const variant = lp.variant;
     if (lp.nLights > (variant ? kLitVariantLights : kLitMaxLights)) return false;
@@ -187,6 +188,7 @@ bool GpuContext::DrawLit(const LitParams& lp, const DrawCall& call) {
                 return false;
     }
     if (p.wEmulate) p.wMixed = true;
+    if (p.wraps) p.WrapCoords(&call);
     if (MsaaType(p.gpu, p.dev) != D3DMULTISAMPLE_NONE) p.ClampCutouts(call.fvf, call.verts, call.stride, call.vertexCount);
     IDirect3DVertexDeclaration9* decl = p.Decl(call.fvf);
     if (!decl) return true;

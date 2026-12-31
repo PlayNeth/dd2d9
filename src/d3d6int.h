@@ -623,7 +623,6 @@ public:
     void ExecCopyVertices(ExecWalk& w, const D3DPROCESSVERTICES& p, const uint8_t* src, DWORD n);
     void ExecTransformVertices(ExecWalk& w, const D3DPROCESSVERTICES& p, DWORD op, const uint8_t* src, DWORD n);
     HRESULT ExecTextureLoad(const uint8_t* rec, DWORD count);
-    void ExecSpans(ExecWalk& w, const uint8_t* rec, DWORD count, size_t recSize);
     void ExecSetStatus(const uint8_t* rec);
     void ForgetSurface(Surface* s);     // a surface it refers to is being destroyed
     void InvalidateTexHandles();        // SetRenderTarget (B §3.5)

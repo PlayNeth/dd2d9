@@ -274,6 +274,9 @@ inline void* ImplFromIface(void* iface) {
     return h->magic == kMagic ? h->impl : nullptr;
 }
 
+// WRAPn: a texture coordinate the shorter way across the texture's edge from the primitive's first.
+inline float NearFirst(float at, float first) { return at - first > 0.5f ? at - 1.0f : first - at > 0.5f ? at + 1.0f : at; }
+
 // ---------------------------------------------------------------- pixel formats
 struct Format {
     DWORD bpp = 0;

@@ -964,10 +964,15 @@ bool GpuContext::Impl::BindTlVs(const DrawFacts& f) {
     return true;
 }
 
-void GpuContext::Draw(const DrawCall& c, const DrawSeg* segs, UINT segCount) {
+void GpuContext::Draw(const DrawCall& call, const DrawSeg* segs, UINT segCount) {
     Impl& p = *p_;
+    DrawCall c = call;
     if (!p.dev || !c.primCount || !c.verts || !c.vertexCount) return;
     if (segCount < 2) segs = nullptr, segCount = 0;
+    if (p.wraps) {  // (several: one after the other where one of them crosses the edge)
+        if (!segs) p.WrapCoords(&c);
+        else if (p.WrapCrosses(c, segs, segCount)) return DrawEach(*this, DrawFacts{c, segs, segCount, false});
+    }
     const bool tl = (c.fvf & 0x0E) == 0x04 && c.stride >= 16;
     DrawFacts f{c, segs, segCount, tl};
     p.flat2d = false;
@@ -1015,7 +1020,7 @@ void GpuContext::Draw(const DrawCall& c, const DrawSeg* segs, UINT segCount) {
     if (tl && !p.FixTransformed(*this, f)) return;
     if (TracingFrame()) p.TraceDraw(f);
     p.gpu.OpenScene();
-    f.tlB[7] = p.UsePs(f.useTlVs, f.useTlVs);  // (gpups: its table fog's depth, in t7)
+    f.tlB[7] = p.UsePs(f.useTlVs, f.useTlVs, false, tl ? c.fvf : 0);  // (gpups: its table fog's depth, in t7)
     if (f.useTlVs) {
         if (!p.BindTlVs(f)) return;
     } else {

@@ -152,11 +152,13 @@ struct ClipPoint {
 };
 
 // The extents grown by the drawn part of the primitives the clip volume cuts, as XP's clipper
-// grows them by the vertices it makes. code(i): vertex i's clip code; at(i): its ClipPoint. (User
-// clip planes: a vertex behind one doesn't count, but the part of a primitive one cuts away does.)
+// grows them by the vertices it makes. code(i): vertex i's clip code; at(i): its ClipPoint. The user
+// clip planes cut too, where they are given.
 class CutExtents {
 public:
-    CutExtents(const ViewRect& v, float (&ext)[4]) : v_(v), ext_(ext) {}
+    // planes: the user clip planes the codes from D3DCLIP_GEN0 on name, in Direct3D's clip space
+    // (null: none).
+    CutExtents(const ViewRect& v, float (&ext)[4], const float (*planes)[4] = nullptr) : v_(v), ext_(ext), planes_(planes) {}
     template <class Code, class At>
     void Primitives(D3DPRIMITIVETYPE type, const WORD* idx, DWORD count, DWORD vertices, const Code& code, const At& at) {
         // (The whole viewport already: nothing drawn in it makes them larger.)
@@ -168,7 +170,7 @@ public:
             const DWORD ca = code(a), cb = code(b), cc = code(c), any = ca | cb | cc;
             if (!any || (ca & cb & cc)) return;  // (inside: counted already; wholly outside: nothing)
             const ClipPoint p[3] = {at(a), at(b), at(c)};
-            Cut(p, n, any & 0x3F);
+            Cut(p, n, any & (planes_ ? 0xFFF : 0x3F));
         };
         switch (type) {
         case D3DPT_LINELIST: for (DWORD i = 0; i + 1 < count; i += 2) one(i, i + 1, i + 1, 2); break;
@@ -184,6 +186,7 @@ private:
     void Cut(const ClipPoint* p, int n, DWORD planes);
     const ViewRect v_;
     float (&ext_)[4];
+    const float (*const planes_)[4];
 };
 
 // The clip codes of transformed vertices (re/spec/d3d7-draw-vb.md §7.1): each against the
