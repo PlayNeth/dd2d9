@@ -899,8 +899,8 @@ int RunActivation() {
     SendMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
     Pump();
     // Alt+Tab's and Alt+Esc's key-up: set aside (a posted WM_ACTIVATEAPP(FALSE) with its own
-    // thread); Tab without Alt and Alt+F4 change nothing. (The first: still minimized from
-    // above, held back, the game told again.)
+    // thread); Tab without Alt and Alt+F4 change nothing. (Before the first the window is still
+    // minimized, from above.)
     struct Key {
         const char* name;
         WPARAM vk;
@@ -915,6 +915,9 @@ int RunActivation() {
     for (const Key& k : kKeys) {
         SetForegroundWindow(hwnd);
         SendMessageA(hwnd, WM_ACTIVATEAPP, TRUE, 0);
+        // Restored here: left minimized in front, dd2d9 restores it a quarter of a second later,
+        // as the key comes.
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         for (int i = 0; i < 10; i++) Pump(), Sleep(20);  // (a window manager restores it in its own time)
         g_appMsgs = 0;
         SendMessageA(hwnd, WM_SYSKEYUP, k.vk, k.lp);
