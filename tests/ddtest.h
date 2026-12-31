@@ -136,3 +136,5 @@ int RunOverlay();
 int RunMeasured();
 int RunDrawnLights();
 int RunDrawnPixels();
+int RunAskedLights();    // ddtest_asked.cpp
+int RunAskedTextures();
