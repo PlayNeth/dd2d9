@@ -58,17 +58,22 @@ void SleepUntilQpc(int64_t target) {
             waitable.h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
             if (!waitable.h) FineTimer();
         }
-        const HANDLE timer = waitable.h;
-        if (timer && ms > 0.6) {
+        if (waitable.h && ms > 0.6) {
             LARGE_INTEGER due;
             due.QuadPart = -int64_t((ms - 0.5) * 10000.0);  // relative, in 100 ns
-            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
-                WaitForSingleObject(timer, INFINITE);
+            if (SetWaitableTimer(waitable.h, &due, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(waitable.h, INFINITE);
                 continue;
             }
+            // (Refused: Sleep from here on, not a busy wait for the rest.)
+            CloseHandle(waitable.h);
+            waitable.h = nullptr;
+            FineTimer();
         }
-        if (!timer && ms > 2.0) Sleep(DWORD(ms - 1.5));
-        else YieldProcessor();
+        if (!waitable.h && ms > 2.0) Sleep(DWORD(ms - 1.5));
+        // The last of it: the processor offered to the process's other threads meanwhile (with cpus=1
+        // they share the game's one: its sound, a renderer's thread).
+        else if (!SwitchToThread()) YieldProcessor();
     }
 }
 
