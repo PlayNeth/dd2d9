@@ -623,10 +623,7 @@ for the DX6 vertex buffer.
 
 ## Not determined
 
-- Whether `HKLM\Software\Microsoft\Direct3D\Drivers` exists on a stock XP SP3 install. If it does, IDirect3D2 lists MMX
-  on every MMX CPU; if not, MMX is never listed by default (`EnumDevices_6dea76e5.c:58-91`). Needs a check on a real
-  XP registry.
-- Whether XP SP3 ships d3dref.dll (if so, the registry could expose Ref/Null).
+- `HKLM\Software\Microsoft\Direct3D\Drivers` exists on XP SP3, and Windows has no `d3dref.dll` (measured).
 - The effect of `~DIRECT3DI` releasing a surface-QI device through its outer (the surface) in a loop when the
   DirectDraw object dies while such a device lives (reading of `~DIRECT3DI_6deb5070.c:19-21` plus the device's
   forwarding Release; not traced at run time).

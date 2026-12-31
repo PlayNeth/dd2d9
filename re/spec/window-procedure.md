@@ -423,9 +423,7 @@ exclusive object).
 - The name of dwAppHackFlags bit 0x10 (skips SPI_SETSCREENSAVERRUNNING); which registry/app-compat entry sets it.
 - `FUN_73731bb1`'s return value (lost by the decompiler) in the WM_DISPLAYCHANGE multi-monitor branch (d4d2:9-10).
 - Whether XP ever delivers WM_POWER (0x48) to a Win32 window, which makes the suspend → deactivate rule reachable.
-- The exact message order Windows XP produces for "click the taskbar button of a minimized exclusive game" and for
-  Alt+Tab into it. The analysis above assumes WM_ACTIVATEAPP(TRUE) arrives while still iconic, which is why the
-  WM_SIZE rule exists. Worth confirming with a message trace on XP before implementing difference 2.
+- The messages of a game brought back from the taskbar are in `fmtprobe`'s section 68 (measured.md).
 - What `SetWindowPos` to the device rect does to a minimized window during the deactivation-time WM_DISPLAYCHANGE
   (it probably changes only the restored placement).
 - The return value of the hook for messages it handles before forwarding is always the game's. For swallowed ones it is

@@ -489,10 +489,9 @@ All per-vertex in camera space (normals through the inverse-transpose of world·
 
 * Which class (IDP2 / Device7 / TL) XP uses for the RGB and reference rasterizers (decided in
   Direct3DCreateDevice; CreateDevice spec). It decides whether §5 or §6 applies.
-* ProcessVertices with D3DVOP_CLIP into a D3DVBCAPS_DONOTCLIP destination (no clip-code array:
-  probably writes through a NULL-based pointer).
-* ProcessVertices/ProcessVerticesStrided with an XYZRHW source.
-* Exact specular threshold and pow/exp arguments (§9).
+* ProcessVertices with D3DVOP_CLIP into a D3DVBCAPS_DONOTCLIP destination crashes Windows (measured.md).
+* ProcessVertices with an XYZRHW source takes it for untransformed (measured.md).
+* What a material's power of 0 gives: measured.md.
 * With a guard band, extents of draws that needed no clipping can extend past the viewport into
   the guard band (no ClampExtents on that path, TransformClip_739a8d23.c:149–158); whether
   anything clamps them later was not found.

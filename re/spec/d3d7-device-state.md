@@ -638,7 +638,7 @@ The behaviours dd2d9's Direct3D 7 (`src/d3d7*.cpp`) implements, and how.
 | ZENABLE 7 | D3DRS_ZENABLE | D3DZB_USEW (2) only if the D3D9 device reports D3DPRASTERCAPS_WBUFFER; DXVK does not, so send D3DZB_TRUE |
 | FILLMODE 8, SHADEMODE 9, ZWRITEENABLE 14, ALPHATESTENABLE 15, LASTPIXEL 16, SRCBLEND 19, DESTBLEND 20, CULLMODE 22, ZFUNC 23, ALPHAREF 24, ALPHAFUNC 25, DITHERENABLE 26, ALPHABLENDENABLE 27, FOGENABLE 28, SPECULARENABLE 29, FOGCOLOR 34, FOGTABLEMODE 35, FOGSTART 36, FOGEND 37, FOGDENSITY 38, RANGEFOGENABLE 48, STENCIL* 52-59, TEXTUREFACTOR 60, WRAP0-7 128-135, CLIPPING 136, LIGHTING 137, AMBIENT 139, FOGVERTEXMODE 140, COLORVERTEX 141, LOCALVIEWER 142, NORMALIZENORMALS 143, *MATERIALSOURCE 145-148, VERTEXBLEND 151, CLIPPLANEENABLE 152 | same number | values identical (blend, cmp, stencil op, fill, shade, cull, fog mode, material source, vertex blend 0-3, wrap bits) |
 | ALPHAREF 24 | same | DX7 HALs used 0-255; D3D9 the same |
-| ZBIAS 47 | D3DRS_DEPTHBIAS (195, float) + maybe SLOPESCALEDEPTHBIAS | needs D3DPRASTERCAPS_DEPTHBIAS; the scale per ZBIAS unit (depends on depth format) is uncertain — Wine converts with a small negative factor; tune by test |
+| ZBIAS 47 | D3DRS_DEPTHBIAS (195, float) + maybe SLOPESCALEDEPTHBIAS | needs D3DPRASTERCAPS_DEPTHBIAS; the scale of a ZBIAS unit: the Voodoo3 has 2 steps of 16 bits, the RGB devices none (measured.md); dd2d9 -5e-6, Wine's |
 | COLORKEYENABLE 41 | emulated | design §1: key → alpha 0 at upload, ALPHATEST(GREATER, 0) while on, combined with the game's own alpha test |
 | COLORKEYBLENDENABLE 144 | emulated | same keyed-alpha texture; with blending on the keyed texels are transparent |
 | EDGEANTIALIAS 40 | optionally D3DRS_ANTIALIASEDLINEENABLE (176) | lines only; ignoring is acceptable |
@@ -736,7 +736,6 @@ presentation does this), or the game's DX7 state is silently changed.
   (CreateDevice spec). It decides whether ANTIALIAS/EDGEANTIALIAS etc. read 0 or 0xFFFFFFFF.
 - The surfaces DirectDraw announces to `CreateTexture` (so what SetTexture/Load do with non-texture surfaces).
 - The DirectDraw flag hiding non-DXT FOURCC formats in EnumTextureFormats, and the meaning of pixel-format flag 0x00200000.
-- The ZBIAS → DEPTHBIAS scale to use on D3D9.
 - The AMD 3DNow! (`x3d_ComputeSphereVisibility_73977180.c`) variant of ComputeSphereVisibility.
 - The priority/LOD re-send at the end of `stateInitialize` (lines 198-212): which caps bit enables it.
-- The exact catch-object slot in `CDirect3DDevice7::GetInfo` (S_FALSE for IDs 2/3 is inferred from the thrown value 1).
+- `GetInfo`'s answers by device: measured.md.

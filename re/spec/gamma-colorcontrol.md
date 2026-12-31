@@ -257,9 +257,7 @@ Ranked game-visible first. No difference found is likely to break a game. The cu
 
 ## Not determined
 
-- Whether XP's `DdSetGammaRamp` (GdiEntry15 → win32k/dxg) rejects "extreme" ramps the way GDI's `SetDeviceGammaRamp` does on XP.
-  If it does, games that fade to black through the gamma ramp would show no fade on XP but a fade under dd2d9. That code is in
-  the kernel, not ddraw.dll.
+- Extreme ramps are taken: black, white, twice as bright, upside down (measured.md).
 - Whether `FUN_737391bd`:288 (the surface invalidation inside the mode-change re-init) is reached on every SetDisplayMode. It is
   in the `param_2 != 0` branch, and `FUN_7373cc84`:49 passes 1, but the conditions at `FUN_737391bd`:228-234 weren't fully
   resolved. Either way the ramp ends up re-applied (`FUN_7373cc84`:74-77). Only the intermediate restore is in doubt.

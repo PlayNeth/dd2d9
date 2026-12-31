@@ -593,8 +593,7 @@ it only shows up with invalid parameters, unusual sequences or exact-return-code
 - Whether the HEL caps always include DDSCAPS_PALETTE (CreatePalette's DDERR_UNSUPPORTED path, IDirectDraw7_CreatePalette.c:173-174).
   It is presumably always set. The caps setup wasn't traced.
 - The English XP string for resource 0x67. The reference binary is Swedish. "Primary Display Driver" is assumed from English Windows and Wine.
-- Whether the EnumerateA thunk (FUN_7375c60a) returns the A callback's result. Ghidra shows it as void. If it does, a callback returning 0 stops the enumeration as it
-  does through ExA.
+- `DirectDrawEnumerateA`'s callback returning 0 stops the enumeration (measured.md).
 - What CLSID {B9DC4790-4AF1-11D1-8C4C-00C04FD930C5} was meant for (it gets a factory whose CreateInstance returns S_OK and creates nothing).
 - GetSurfaceFromDC (export 20) and the internal stubs (CompleteCreateSysmemSurface, DDGetAttachedSurfaceLcl, GetDDSurfaceLocal,
   DDInternalLock/Unlock, D3DParseUnknownCommand) weren't audited beyond their purpose. They are only used by d3dim, ddrawex and dxdiag.

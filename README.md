@@ -345,7 +345,8 @@ With DirectX 7 present a second part follows:
 - the words clears and draws leave in Z buffers of 16, 24 and 32 bits;
 - colour-key ranges in blits and overlays; overlays' bob, field flips, alpha flags and effects, and the colour controls; the video port container; Z buffers whose depth and stencil share bits; the device window's mouse messages; `DDSCAPS_OWNDC`; exclusive mode's activation and focus loss (the system's settings, the flip chain, Alt+Tab's key-up, a suspend request, `CheckFullscreen`); YUV surfaces and their fills; which windows a windowed primary's blits show in; the gamma calibrator (`fmtcal.dll` beside the probe, registered under `HKLM` while its section runs, which takes an administrator's rights); the primary copied to the clipboard on PrintScreen (`EnablePrintScreen`, set under `HKLM` while its section runs, and put back); GDI's palette of an 8-bit screen beside DirectDraw's palettes;
 - some 300 calls with missing or invalid arguments;
-- what Direct3D draws: every texture operation, blend factors, the alpha test, filtering, fog and lights with Direct3D 7, Direct3D 2's lights and fog, the pixels triangles, lines and points cover at fractions of a pixel, execute buffers, and the extents and clip status draws leave.
+- what Direct3D draws: every texture operation, blend factors, the alpha test, filtering, fog and lights with Direct3D 7, Direct3D 2's lights and fog, the pixels triangles, lines and points cover at fractions of a pixel, execute buffers, and the extents and clip status draws leave;
+- every state, flag and call of the interfaces' headers those left out: shading, depth, stencil, colour keys, every texture format, mipmaps, texture coordinates, bump and cube maps, vertex blending, clip planes, vertex buffers, state blocks, `CreateSurface` with each capability bit, copies between the formats, clippers and lists. [`re/spec/measured.md`](re/spec/measured.md) has what Windows answered and what dd2d9 does otherwise.
 
 Each section of the second part, and each of those calls, runs in a process of its own (`fmtprobe section N`, `fmtprobe try N`), so a `ddraw.dll` that crashes or hangs in one loses only that one, and the file says so. `fmtprobe only 40 41` runs just those sections. `tools/check-old-cpu.sh` checks that it keeps to a Pentium II's instructions, before it goes to such a machine. The probe runs on Windows 98 with DirectX 6 too (a Pentium Pro or later), where it leaves Direct3D 7 out; `fmtprobe dx6` (or a copy named `fmtprobe-dx6.exe`) does so anywhere, and writes `fmtprobe-dx6.txt`.
 
@@ -361,7 +362,7 @@ Each section of the second part, and each of those calls, runs in a process of i
 
 ### Reverse-engineering notes
 
-`re/` has the vtable map of XP SP3's `ddraw.dll` (5.3.2600.5512), with naming scripts for Ghidra and IDA. `re/spec/` describes, from its decompiled code, what each method checks and in which order, with the differences from dd2d9 that remain. [`CHANGELOG.md`](CHANGELOG.md) explains every change and which game or test showed the need for it (before 2.0.0: [`docs/CHANGELOG-1.x.md`](docs/CHANGELOG-1.x.md)).
+`re/` has the vtable map of XP SP3's `ddraw.dll` (5.3.2600.5512), with naming scripts for Ghidra and IDA. `re/spec/` describes, from its decompiled code, what each method checks and in which order, with the differences from dd2d9 that remain; `measured.md` there is what three versions of Windows did when asked, and `unmeasured.md` what is still open. [`CHANGELOG.md`](CHANGELOG.md) explains every change and which game or test showed the need for it (before 2.0.0: [`docs/CHANGELOG-1.x.md`](docs/CHANGELOG-1.x.md)).
 
 ---
 

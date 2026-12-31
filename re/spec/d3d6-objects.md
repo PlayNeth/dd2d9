@@ -287,6 +287,8 @@ Always E_NOTIMPL (no checks).
 
 ### 1.10 SetBackgroundDepth(lpDDS) / SetBackgroundDepth2 / GetBackgroundDepth(2)
 
+Measured: `Clear` of the Z buffer copies the surface into it on the RGB devices; the HALs clear to 1 all the same (measured.md).
+
 * SetBackgroundDepth (SetBackgroundDepth_6deac330.c): This NULL → DDERR_INVALIDOBJECT; **Release
   the previous surface, store the new one without AddRef** (20–24); D3D_OK. NULL clears.
   (Refcount bug: the viewport consumes the game's reference.)
@@ -632,7 +634,7 @@ Set-up, in order:
 6. The device's TL vertex buffer and clip-code buffer are grown for dwVertexCount: size = 4096 if
    dwVertexCount > 4096, else max(dwVertexCount, the driver's dwMaxVertexCount)
    (GrowTLandHbuffers_6deadbb9.c:10–18; E_OUTOFMEMORY possible). Vertex indices are indices into
-   this TL buffer (32-byte D3DTLVERTEX). (*Uncertain*: whether > 4096 vertices then overflow; the
+   this TL buffer (32-byte D3DTLVERTEX). (Measured: 4100 vertices draw, 8000 crash; the
    clamp reads as written.)
 
 Instruction loop (D3DINSTRUCTION = bOpcode, bSize, wCount, then data). **The runtime advances by
@@ -652,7 +654,7 @@ fixed structure sizes, not by bSize** (only D3DOP_SPAN uses bSize):
 | D3DOP_TEXTURELOAD 10 | D3DTEXTURELOAD {hDest, hSrc} (8) | §6.6 | 112–116 |
 | D3DOP_EXIT 11 | — | Stop: extent → dsStatus.drExtent (D3DFE_ConvertExtent, §1.7), dwStatus → dsStatus.dwStatus, return D3D_OK. | 67, 349–355 |
 | D3DOP_BRANCHFORWARD 12 | D3DBRANCH {dwMask, dwValue, bNegate, dwOffset} (16) | Only the **first** D3DBRANCH is evaluated (wCount only sets the skip size). Condition c = ((dwStatus & dwMask) == dwValue); branch if c ≠ bNegate (i.e. bNegate = FALSE: branch when equal). Branch: **dwOffset = 0 → behave as EXIT**; else continue at **the BRANCHFORWARD instruction header + dwOffset**. No branch: next instruction. | 118–131 |
-| D3DOP_SPAN 13 | D3DSPAN, wCount × bSize bytes | **Skipped (not drawn) in clipped execution**; drawn only on the driver path below. | 251–255 |
+| D3DOP_SPAN 13 | D3DSPAN, wCount × bSize bytes | Skipped in clipped execution, given to the driver on the path below; **drawn by none** (measured.md). | 251–255 |
 | D3DOP_SETSTATUS 14 | D3DSTATUS {dwFlags, dwStatus, drExtent} (24) | First record only: D3DSETSTATUS_STATUS (1) → dwStatus = value; D3DSETSTATUS_EXTENTS (2) → extents = drExtent (as floats). | 132–145 |
 | 0, ≥ 15 | — | **Stop silently with D3D_OK**; the status/extent are *not* written (Execute then copies a zero dsStatus). | 147–152, 252 |
 
@@ -669,7 +671,7 @@ driver's DrawPrimitives2 as one command stream; the driver draws without runtime
 ZVISIBLE handling, no software clip) and either consumes everything (the runtime then only walks
 to EXIT recording render-state values and evaluating BRANCHFORWARD, 288–348) or returns
 D3DERR_COMMAND_UNPARSED with an offset where the runtime resumes (matrix ops, PROCESSVERTICES …)
-(180–188). The net effect is in-order execution, unclipped. D3DOP_SPAN is drawn only this way.
+(180–188). The net effect is in-order execution, unclipped.
 
 Status: dwStatus (device+0x12e0) and the extents **persist across Executes** and are shared with
 IDirect3DDevice2/3 Get/SetClipStatus (SetClipStatus_6deb265b.c:28–29); Execute does not reset
@@ -950,8 +952,7 @@ not worth emulating.
 * STATETRANSFORM/MATRIXLOAD/MATRIXMULTIPLY: matrix handles as indices into a per-device table of
   D3DMATRIX; the device keeps the bound handle per WORLD/VIEW/PROJECTION and re-sends the
   transform when a bound handle is overwritten. Feed the projection through ·M.
-* SPAN: draw only in the driver-path cases (UNCLIPPED or after COPY); otherwise skip. D3DSPAN
-  draws horizontal runs of TL vertices (*format: not determined here*; rare).
+* SPAN: skip it: no device measured draws any (measured.md).
 * ZVISIBLE: skip drawing and clear ZNOTVISIBLE.
 * Write dsStatus back only on EXIT/BRANCH-exit; on an unknown opcode write zeros.
 
@@ -996,11 +997,8 @@ viewport mapping (Mclip) and DX5/6 lighting, so share the execute-buffer CPU fro
 
 ## Not determined
 
-* Whether TL-buffer sizes above 4096 vertices overflow (GrowTLandHbuffers clamp, §6.2 step 6) or
-  CBufferVB keeps a larger earlier allocation; the driver's dwMaxVertexCount on XP DP2 HALs.
-* The exact D3DSPAN format handling (driver side).
-* Directional1C vs Directional2 differences (not read); the v1 light specular details; the
-  behaviour of D3DLIGHT dltType 5/invalid when lit (probable fault).
+* The driver's dwMaxVertexCount on XP DP2 HALs.
+* Directional1C vs Directional2 differences (not read).
 * The device's viewport method at vtable +0x78 (what it sends to the driver) and SetClipStatus's
   exact fields beyond the extents (device scope).
 * D3DOP_TEXTURELOAD's behaviour for mismatched mip chains / sizes (the loop that walks the chains
