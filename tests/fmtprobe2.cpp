@@ -27,7 +27,15 @@
 //     of an 8-bit screen beside DirectDraw's palettes, and a palette's entries read back
 //     (their peFlags);
 //   - what Direct3D draws: texture stages, blends, fog, lights, the pixels covered, execute
-//     buffers (fmtprobe_drawing.cpp).
+//     buffers (fmtprobe_drawing.cpp);
+//   - everything of the interfaces no section had asked, from their headers' lists of states,
+//     flags and calls: shading, depth, ZBIAS, stencil, patterns (fmtprobe_raster.cpp); colour keys,
+//     formats, mipmaps, coordinates, bump and cube maps, stages (fmtprobe_textures.cpp); vertex
+//     blending, clip planes, lights, vertex buffers, state blocks (fmtprobe_vertices.cpp); Direct3D
+//     2 and 3's blend modes, states and lights (fmtprobe_old3d.cpp); execute buffers' instructions
+//     (fmtprobe_execute.cpp); surfaces by capability, copies, clippers, lists, gamma, a game
+//     brought back (fmtprobe_more.cpp).
+// What the last of these were answered with: re/spec/measured.md; what isn't asked and why: unmeasured.md.
 // Each section runs in a process of its own too ("fmtprobe section N", appending to the file),
 // so that one a ddraw.dll crashes or hangs in costs only itself.
 #include "fmtprobe2.h"
@@ -1114,6 +1122,38 @@ static const Section kSections[] = {
     {"Direct3D 2's lights and fog", OldLights, 300},
     {"execute buffers", ExecuteBuffers, 120},
     {"extents and clip status", Extents, 120},
+    {"shading and culling", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnShades(dd7); }); }, 900},
+    {"depth, ZBIAS and stencil", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnDepth(dd7); }); }, 900},
+    {"lines, patterns, blend factors, dithering", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnPatterns(dd7); }); }, 900},
+    {"colour-keyed textures", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnKeys(dd7); }); }, 900},
+    {"texture formats", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnFormats(dd7); }); }, 900},
+    {"mipmaps", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnMipmaps(dd7); }); }, 900},
+    {"texture addresses and coordinates", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnAddresses(dd7); }); }, 900},
+    {"bump maps and cube maps", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnBumps(dd7); }); }, 900},
+    {"textures changed", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnChanges(dd7); }); }, 900},
+    {"vertex blending, clip planes", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnBlends(dd7); }); }, 900},
+    {"more lights and vertex fog", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { DrawnLights(dd7); }); }, 900},
+    {"ProcessVertices, each way to draw", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { VertexProcessing(dd7); }); }, 900},
+    {"state blocks, spheres", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { StateBlocks(dd7); }); }, 900},
+    {"Direct3D 2 and 3: texture blend modes and states", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OldBlends(dd7); }); }, 900},
+    {"Direct3D 2 and 3: the older render states", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OldRenderStates(dd7); }); }, 900},
+    {"Direct3D 2 and 3: lights and light states", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OldMoreLights(dd7); }); }, 900},
+    {"Direct3D 2 and 3: calls", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OldCalls(dd7); }); }, 900},
+    {"execute buffers: every instruction", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { ExecuteCodes(dd7); }); }, 900},
+    {"surfaces: each capability, FOURCC, emulation only", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { SurfaceBits(dd7); }); }, 900},
+    {"copies: formats, raster operations, flags, overlaps", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { MoreCopies(dd7); }); }, 900},
+    {"lists and calls", [] { WithObjects(ListsAndCalls); }, 300},
+    {"clippers", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { ClipLists(dd7); }); }, 300},
+    {"gamma ramps Windows may refuse", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { ScreenRamps(dd7); }); }, 300},
+    {"a game minimized and brought back", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { GameRestored(dd7); }); }, 300},
+    {"ProcessVertices, unchecked", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { VertexProcessingOdd(dd7); }); }, 300},
+    {"execute buffers of many vertices", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { ExecuteMany(dd7); }); }, 300},
+    {"lights of no type", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OddLight(dd7); }); }, 300},
+    {"a device outliving DirectDraw", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { Outliving(dd7); }); }, 300},
+    {"the specular and the light states' fog again",
+     [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { LightsAgain(dd7); OldFogAgain(dd7); ExecuteFog(dd7); }); }, 600},
+    {"arguments out of range, Direct3D 7", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OddArguments(dd7); }); }, 300},
+    {"arguments out of range, Direct3D 2 and 3", [] { WithObjects([](IDirectDraw7* dd7, IDirectDraw*) { OldOddCalls(dd7); }); }, 300},
 };
 
 int SectionIndex(void (*run)()) {

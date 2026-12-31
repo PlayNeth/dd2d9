@@ -622,6 +622,7 @@ int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR cmd, int) {
     const auto found =
         reinterpret_cast<CreateExFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleA("ddraw.dll"), "DirectDrawCreateEx")));
     if (!strncmp(cmd, "try ", 4)) return FmtprobeTry(cmd + 4, found);
+    if (!strcmp(cmd, "window")) return FmtprobeWindow();
     char path[MAX_PATH];
     GetModuleFileNameA(nullptr, path, MAX_PATH);
     char* name = strrchr(path, '\\') + 1;

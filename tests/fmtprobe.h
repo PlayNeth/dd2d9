@@ -12,6 +12,8 @@ void FmtprobeMore(const char* path);
 void FmtprobeOnly(const char* numbers, const char* path);
 // "fmtprobe section N": section N of the second part, appended to the file at `path`.
 int FmtprobeSection(const char* number, const char* path, CreateExFn createEx);
+// "fmtprobe window": a window for another process to bring to the front, until it is closed.
+int FmtprobeWindow();
 // "fmtprobe try N": call N of the second part's list made, its result returned (the
 // process's exit code).
 int FmtprobeTry(const char* number, CreateExFn createEx);

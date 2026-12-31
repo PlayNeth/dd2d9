@@ -134,14 +134,16 @@ executable('d3d7test', 'tests/d3d7test.cpp', 'tests/d3d7test_texture.cpp', 'test
 # What a ddraw.dll and its driver answer (see the comments of fmtprobe.cpp and fmtprobe2.cpp). Built
 # without SSE (the project's -msse2 undone): it is run on machines of the time, a Pentium II
 # among them, where dd2d9 itself doesn't run. (Marked for Windows 4.0: XP and 98 don't start a program
-# marked for a later one, as the linker's own 6.0 is. And with Windows' own printf: the toolchain's
-# is built with SSE2.)
-old_cpu = ['-march=pentium', '-mno-sse2', '-mno-sse', '-mno-mmx', '-mfpmath=387', '-D__USE_MINGW_ANSI_STDIO=0']
+# marked for a later one, as the linker's own 6.0 is. With Windows' own printf, and without
+# exceptions: the toolchain's printf and what throws and catches are built with SSE2.)
+old_cpu = ['-fno-exceptions', '-march=pentium', '-mno-sse2', '-mno-sse', '-mno-mmx', '-mfpmath=387', '-D__USE_MINGW_ANSI_STDIO=0']
 old_windows = ['-Wl,--major-os-version=4', '-Wl,--minor-os-version=0', '-Wl,--major-subsystem-version=4',
                '-Wl,--minor-subsystem-version=0']
 executable('fmtprobe', 'tests/fmtprobe.cpp', 'tests/fmtprobe2.cpp', 'tests/fmtprobe_exclusive.cpp',
   'tests/fmtprobe_tries.cpp', 'tests/fmtprobe_surfaces.cpp', 'tests/fmtprobe_screen.cpp',
-  'tests/fmtprobe_drawing.cpp', 'tests/old_cpu.cpp',
+  'tests/fmtprobe_drawing.cpp', 'tests/fmtprobe_raster.cpp', 'tests/fmtprobe_textures.cpp',
+  'tests/fmtprobe_vertices.cpp', 'tests/fmtprobe_old3d.cpp', 'tests/fmtprobe_execute.cpp',
+  'tests/fmtprobe_more.cpp', 'tests/old_cpu.cpp',
   dependencies : [cpp.find_library('ddraw'), cpp.find_library('dxguid'), cpp.find_library('gdi32'),
                   cpp.find_library('advapi32')],
   cpp_args : old_cpu,

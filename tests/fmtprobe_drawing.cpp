@@ -10,66 +10,8 @@
 //     light flag outlives it (re/spec/d3d6-objects.md §6.4);
 //   - the extents execute buffers, GetClipStatus and TransformVertices give.
 // Values are printed as the target holds them.
-#include "fmtprobe2.h"
+#include "fmtprobe_scene.h"
 
-static const Rgb kA8888 = {"8-8-8-8", 32, 0xFF0000, 0xFF00, 0xFF, 0xFF000000};
-
-// What a target is tried in, in this order (a Voodoo3 draws in 16 bits only).
-static const Rgb* const kTargets[] = {&kX888, &k565, nullptr};
-static const char* FormatName(const Rgb* f) { return f ? f->name : "the display's format"; }
-
-struct DeviceKind {
-    const char* name;
-    const GUID* guid;
-    bool hardware;
-};
-
-static DWORD Bits(float f) {
-    DWORD d;
-    memcpy(&d, &f, 4);
-    return d;
-}
-
-static D3DMATRIX Identity() {
-    D3DMATRIX m;
-    memset(&m, 0, sizeof(m));
-    m._11 = m._22 = m._33 = m._44 = 1.0f;
-    return m;
-}
-
-// A square target's pixels, read at once (a lock for each pixel is slow on a card).
-struct Picture {
-    static constexpr int kMost = 128;
-    int size, bytes;
-    DWORD g;  // the green mask
-    DWORD px[kMost * kMost];
-
-    template <class Surface, class Desc> HRESULT Read(Surface* s, int n) {
-        Desc d;
-        memset(&d, 0, sizeof(d));
-        d.dwSize = sizeof(d);
-        size = n;
-        memset(px, 0, sizeof(px));
-        const HRESULT hr = s->Lock(nullptr, &d, DDLOCK_WAIT | DDLOCK_READONLY, nullptr);
-        if (FAILED(hr)) return hr;
-        bytes = int(d.ddpfPixelFormat.dwRGBBitCount / 8);
-        g = d.ddpfPixelFormat.dwGBitMask;
-        for (int y = 0; y < n; y++)
-            for (int x = 0; x < n; x++)
-                memcpy(&px[y * n + x], static_cast<const BYTE*>(d.lpSurface) + y * d.lPitch + x * bytes, size_t(bytes));
-        s->Unlock(nullptr);
-        return hr;
-    }
-    DWORD At(int x, int y) const { return px[y * size + x]; }
-};
-static Picture g_picture;
-
-// ---------------------------------------------------------------- Direct3D 7
-
-struct Stage {
-    DWORD cop, ca1, ca2, aop, aa1, aa2;
-    int tex;  // -1: none
-};
 struct StageCase {
     const char* name;
     Stage st[2];
@@ -78,55 +20,6 @@ struct StageCase {
 
 static const DWORD kDiffuse = 0x60A05030, kSpecular = 0x00304050, kFactor = 0x9020B070;
 static const DWORD kTex[2] = {0x8040C020, 0xC08020E0};
-
-struct Tl {
-    float x, y, z, rhw;
-    DWORD diffuse, specular;
-    float u, v;
-};
-static const DWORD kTlFvf = D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_SPECULAR | D3DFVF_TEX1;
-
-// What the Direct3D 7 cases draw with.
-struct Scene {
-    IDirectDraw7* dd;
-    IDirect3DDevice7* dev;
-    IDirectDrawSurface7* rt;
-    int size;
-
-    void Rs(D3DRENDERSTATETYPE s, DWORD v) const { dev->SetRenderState(s, v); }
-    void Ts(DWORD stage, D3DTEXTURESTAGESTATETYPE s, DWORD v) const { dev->SetTextureStageState(stage, s, v); }
-    void SetStage(DWORD n, const Stage& s) const {
-        Ts(n, D3DTSS_COLOROP, s.cop);
-        Ts(n, D3DTSS_COLORARG1, s.ca1);
-        Ts(n, D3DTSS_COLORARG2, s.ca2);
-        Ts(n, D3DTSS_ALPHAOP, s.aop);
-        Ts(n, D3DTSS_ALPHAARG1, s.aa1);
-        Ts(n, D3DTSS_ALPHAARG2, s.aa2);
-    }
-    // Vertex colours alone.
-    void Plain() const {
-        const DWORD T = D3DTA_TEXTURE, D = D3DTA_DIFFUSE;
-        SetStage(0, {D3DTOP_SELECTARG2, T, D, D3DTOP_SELECTARG2, T, D, -1});
-        SetStage(1, {D3DTOP_DISABLE, T, D, D3DTOP_DISABLE, T, D, -1});
-        dev->SetTexture(0, nullptr);
-        dev->SetTexture(1, nullptr);
-    }
-    HRESULT Quad(float x, float y, float w, float h, DWORD diffuse, DWORD specular, float z = 0.5f, float rhw = 1.0f) const {
-        Tl q[4] = {{x, y, z, rhw, diffuse, specular, 0, 0}, {x + w, y, z, rhw, diffuse, specular, 1, 0},
-                   {x, y + h, z, rhw, diffuse, specular, 0, 1}, {x + w, y + h, z, rhw, diffuse, specular, 1, 1}};
-        return dev->DrawPrimitive(D3DPT_TRIANGLESTRIP, kTlFvf, q, 4, 0);
-    }
-    void Viewport(int x, int y, int w) const {
-        D3DVIEWPORT7 vp = {DWORD(x), DWORD(y), DWORD(w), DWORD(w), 0.0f, 1.0f};
-        dev->SetViewport(&vp);
-    }
-    void Clear(DWORD c = 0) const { dev->Clear(0, nullptr, D3DCLEAR_TARGET, c, 1.0f, 0); }
-    bool Read() const {
-        const HRESULT hr = g_picture.Read<IDirectDrawSurface7, DDSURFACEDESC2>(rt, size);
-        if (FAILED(hr)) P("    (the target could not be read: 0x%08lx)\n", hr);
-        return SUCCEEDED(hr);
-    }
-};
 
 static HRESULT CALLBACK HasA8888(DDPIXELFORMAT* f, void* found) {
     if ((f->dwFlags & DDPF_RGB) && f->dwRGBBitCount == 32 && f->dwRGBAlphaBitMask) *static_cast<bool*>(found) = true;
@@ -505,43 +398,6 @@ static void Lighting(const Scene& s) {
             P("      %-44s 0x%08lx  %08lx\n", ways[i].name, drawn[i], g_picture.At(i % 8 * 16 + 8, i / 8 * 16 + 8));
 }
 
-// A Direct3D 7 device of `k` on a target of the first format it takes: 8-8-8-8 (`alpha`), then kTargets.
-static bool Open(IDirectDraw7* dd, IDirect3D7* d3d, const DeviceKind& k, int size, bool alpha, Scene* s) {
-    const DWORD caps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | (k.hardware ? DDSCAPS_VIDEOMEMORY : DDSCAPS_SYSTEMMEMORY);
-    HRESULT hr = E_FAIL;
-    for (int i = alpha ? -1 : 0; i < 3; i++) {
-        const Rgb* const f = i < 0 ? &kA8888 : kTargets[i];
-        s->dd = dd;
-        s->size = size;
-        s->dev = nullptr;
-        s->rt = Make(dd, caps, size, size, f, &hr);
-        if (s->rt) hr = d3d->CreateDevice(*k.guid, s->rt, &s->dev);
-        if (s->dev) {
-            P("\n  %s device, a target of %s:\n", k.name, FormatName(f));
-            s->Viewport(0, 0, size);
-            s->Rs(D3DRENDERSTATE_ZENABLE, FALSE);
-            s->Rs(D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
-            s->Rs(D3DRENDERSTATE_LIGHTING, FALSE);
-            s->Rs(D3DRENDERSTATE_DITHERENABLE, FALSE);
-            s->Plain();
-            return true;
-        }
-        if (s->rt) s->rt->Release();
-        s->rt = nullptr;
-    }
-    P("\n  %s device: none (0x%08lx)\n", k.name, hr);
-    return false;
-}
-static void Close(Scene* s) {
-    if (s->dev) s->dev->Release();
-    if (s->rt) s->rt->Release();
-}
-
-static const DeviceKind kDevices7[] = {{"RGB", &IID_IDirect3DRGBDevice, false},
-                                       {"Reference", &IID_IDirect3DRefDevice, false},
-                                       {"HAL", &IID_IDirect3DHALDevice, true},
-                                       {"T&L HAL", &IID_IDirect3DTnLHalDevice, true}};
-
 void DrawnColours(IDirectDraw7* dd) {
     P("\nWhat Direct3D 7 draws:\n");
     IDirect3D7* d3d = nullptr;
@@ -667,17 +523,6 @@ void DrawnPixels(IDirectDraw7* dd) {
 }
 
 // ---------------------------------------------------------------- Direct3D 2's lights
-
-// A 64x64 target for the older devices, in format `f` (the display's: null).
-static HRESULT OldTarget(IDirectDraw* dd, bool hardware, const Rgb* f, IDirectDrawSurface** rt) {
-    DDSURFACEDESC d = {};
-    d.dwSize = sizeof(d);
-    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | (f ? DDSD_PIXELFORMAT : 0);
-    d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | (hardware ? DDSCAPS_VIDEOMEMORY : DDSCAPS_SYSTEMMEMORY);
-    d.dwWidth = d.dwHeight = 64;
-    if (f) SetFormat(&d.ddpfPixelFormat, *f);
-    return dd->CreateSurface(&d, rt, nullptr);
-}
 
 struct Old {
     IDirect3D2* d3d;
@@ -821,11 +666,6 @@ static void OldLightsOn(IDirectDraw* dd, const DeviceKind& k) {
     o.d3d->Release();
 }
 
-static const DeviceKind kOldDevices[] = {{"RGB", &IID_IDirect3DRGBDevice, false},
-                                         {"MMX", &IID_IDirect3DMMXDevice, false},
-                                         {"Ramp", &IID_IDirect3DRampDevice, false},
-                                         {"HAL", &IID_IDirect3DHALDevice, true}};
-
 void OldLights() {
     P("\nDirect3D 2's lights and fog (SetLight, the draw, the pixel):\n");
     IDirectDraw* dd = nullptr;
@@ -837,39 +677,6 @@ void OldLights() {
 }
 
 // ---------------------------------------------------------------- execute buffers
-
-struct Buffer {
-    BYTE* base;
-    BYTE* p;
-    void Put(const void* what, size_t n) {
-        memcpy(p, what, n);
-        p += n;
-    }
-    void Op(BYTE op, size_t size, WORD count) {
-        const D3DINSTRUCTION i = {op, BYTE(size), count};
-        Put(&i, sizeof(i));
-    }
-    void Vertices(DWORD flags, WORD start, DWORD count) {
-        D3DPROCESSVERTICES v;
-        memset(&v, 0, sizeof(v));
-        v.dwFlags = flags, v.wStart = v.wDest = start, v.dwCount = count;
-        Put(&v, sizeof(v));
-    }
-    void State(BYTE op, DWORD state, DWORD value) {
-        const DWORD s[2] = {state, value};
-        Op(op, sizeof(D3DSTATE), 1);
-        Put(s, sizeof(s));
-    }
-    void Quad(WORD first) {
-        Op(D3DOP_TRIANGLE, sizeof(D3DTRIANGLE), 2);
-        for (WORD t = 0; t < 2; t++) {
-            D3DTRIANGLE r;
-            memset(&r, 0, sizeof(r));
-            r.v1 = WORD(first + t), r.v2 = WORD(first + 1 + t), r.v3 = WORD(first + 2 + t);
-            Put(&r, sizeof(r));
-        }
-    }
-};
 
 static void ExecuteOn(IDirectDraw* dd, IDirect3D* d3d, const DeviceKind& k) {
     IDirectDrawSurface* rt = nullptr;
