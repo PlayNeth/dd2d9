@@ -3,6 +3,35 @@
 Each entry says what changed and, for behaviour fixes, the game or test that showed it,
 so a later change doesn't undo it without knowing why.
 
+## 2.5.3
+Everything of `ddraw.dll`'s and Direct3D's that earlier versions had only read or worked out was asked of Windows XP SP3, of Windows 98
+with a Voodoo3 and of Windows 11 (`fmtprobe`'s sections 45 to 75; the answers are in `re/spec/measured.md`). Where dd2d9 did
+otherwise, and a game could see it, it now does as they do:
+- **Fog set by the light states of Direct3D 2 and 3 is linear between its start and end, whatever its mode is.** dd2d9 made
+  `D3DFOG_EXP` and `D3DFOG_EXP2` of the modes so named. With an end before the start there is no fog before the start, and with both
+  alike none before and all of it from there on. A lit vertex of Direct3D 1 or 2 isn't fogged with no mode set.
+- **Texture coordinates wrap (`WRAPU`, `WRAPV`, `WRAP0` to `WRAP7`) on every Direct3D 9.** The state was left to it, and Wine's
+  has none, so a texture ran backwards across the seam of a cylinder or a sphere. dd2d9 does it itself now.
+- **Projected textures are divided by the coordinate their count names.** They were divided by the one before it since
+  2.0.0, with the texture stages done by dd2d9's shaders; transformed vertices take their own last coordinate. `D3DTTFF_COUNT1` goes through
+  the texture's matrix.
+- **A material with a power of 0 has no highlight of its own**: that of the last power above 0, or none. It was white all over.
+- A spot light's falloff never makes it brighter than the light is: some drivers' own (Intel's) let it. dd2d9 works out
+  the light of the vertices then.
+- 1-, 2- and 4-bit palettized textures have their pixels in the right order: each two, four or eight neighbours were swapped.
+- `SetLOD` holds on a hardware device for textures that aren't minified too, as `MAXMIPLEVEL`.
+- A texture mapped by the reflection vector with `D3DRENDERSTATE_LOCALVIEWER` off is mapped by the normal, on Wine's Direct3D 9 too.
+- `D3DTOP_PREMODULATE` multiplies by the next stage's texture.
+- `ProcessVertices` passes a vertex's own specular colour on where no highlight is made, and projects a vertex that is past
+  a side of the viewport but not far past it.
+- The clip status counts the user clip planes in the order they are enabled, and the extents are of what they leave.
+- Direct3D 1 to 3: clearing the Z buffer with a background depth surface copies it in, on the software devices; `D3DOP_SPAN` draws
+  nothing.
+- `CreateSurface` takes `DDSCAPS_VIDEOPORT`, puts an execute buffer in system memory, and refuses the `dwCaps2` bit Windows
+  refuses; a texture of an unknown FOURCC in video memory is `DDERR_UNSUPPORTEDFORMAT`. `GetInfo` answers `S_FALSE` on a hardware device.
+- Tests: `ddtest mesh` and `ddtest texops` hold all this against what Windows drew and answered. `fmtprobe` has 31 sections more, and
+  `re/spec/unmeasured.md` lists what no machine at hand can answer.
+
 ## 2.5.2
 - **MDK's Direct3D versions (`MDKD3D.EXE`, `MDKA3D3D.EXE`) no longer crash at the start.** The hardware device's
   description named fields no driver of the time did (its transform, lighting and clipping caps, and the most
